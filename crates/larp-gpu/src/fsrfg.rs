@@ -228,9 +228,27 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
 /// The swap chain's colour space is left at DXGI's default, which for a
 /// half-float picture is linear scRGB: the one picture format of ours that
 /// is high dynamic range.
+fn hdr_with(picture: DXGI_FORMAT, hdr_active: bool) -> bool {
+    picture == DXGI_FORMAT_R16G16B16A16_FLOAT || (picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active)
+}
+
 fn hdr(picture: DXGI_FORMAT) -> bool {
-    picture == DXGI_FORMAT_R16G16B16A16_FLOAT
-        || (picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_mode() == crate::hdr::HDR_MODE_PQ)
+    hdr_with(picture, crate::hdr::hdr_active())
+}
+
+/// The transfer function and `minMaxLuminance` of the picture. For HDR10
+/// (PQ) the runtime turns a pixel into luminance as `linear * 10000 / max`
+/// (`PQCorrectedHdrToLuminance`), so `max` is the display's own peak, from
+/// `display` (`crate::hdr::display_info`: min, max, max full-frame nits);
+/// the whole PQ range only when the display says nothing.
+fn transfer_and_luminance(picture: DXGI_FORMAT, hdr_active: bool, display: Option<[f32; 3]>) -> (u32, [f32; 2]) {
+    if picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active {
+        (TRANSFER_PQ, display.map_or([0.0, 10000.0], |[min, max, _]| [min, max]))
+    } else if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        (TRANSFER_SCRGB, [0.0, 80.0])
+    } else {
+        (TRANSFER_SRGB, [0.0, 0.0])
+    }
 }
 
 /// `ffxCreateContextDescFrameGenerationSwapChainWrapDX12`.
@@ -716,8 +734,7 @@ impl Context {
         }
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
-        let is_scrgb = f.format == DXGI_FORMAT_R16G16B16A16_FLOAT;
-        let is_pq = hdr(f.format) && !is_scrgb;
+        let (transfer, luminance) = transfer_and_luminance(f.format, crate::hdr::hdr_active(), crate::hdr::display_info());
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -725,21 +742,8 @@ impl Context {
             outputs,
             count: 1,
             reset: f.reset,
-            // scRGB's 1.0 is 80 nits; HDR10 PQ reports [0, 1000] nits.
-            transfer: if is_scrgb {
-                TRANSFER_SCRGB
-            } else if is_pq {
-                TRANSFER_PQ
-            } else {
-                TRANSFER_SRGB
-            },
-            luminance: if is_scrgb {
-                [0.0, 80.0]
-            } else if is_pq {
-                [0.0, 1000.0]
-            } else {
-                [0.0, 0.0]
-            },
+            transfer,
+            luminance,
             rect,
             frame,
         };
@@ -749,5 +753,27 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    use super::*;
+
+    #[test]
+    fn hdr_and_transfer_distinguish_scrgb_hdr10_pq_and_sdr() {
+        assert!(hdr_with(DXGI_FORMAT_R16G16B16A16_FLOAT, false));
+        assert!(hdr_with(DXGI_FORMAT_R10G10B10A2_UNORM, true));
+        assert!(!hdr_with(DXGI_FORMAT_R10G10B10A2_UNORM, false));
+        assert!(!hdr_with(DXGI_FORMAT_R8G8B8A8_UNORM, true));
+
+        let display = Some([0.05, 800.0, 400.0]);
+        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R16G16B16A16_FLOAT, true, None), (TRANSFER_SCRGB, [0.0, 80.0]));
+        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, true, None), (TRANSFER_PQ, [0.0, 10000.0]));
+        // HDR10: the display's own min and peak, as AMD's PQ-to-luminance expects.
+        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, true, display), (TRANSFER_PQ, [0.05, 800.0]));
+        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, false, display), (TRANSFER_SRGB, [0.0, 0.0]));
+        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R8G8B8A8_UNORM, true, display), (TRANSFER_SRGB, [0.0, 0.0]));
     }
 }

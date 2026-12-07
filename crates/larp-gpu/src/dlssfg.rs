@@ -1634,6 +1634,10 @@ fn queue_shown(
     if each == 0 {
         return false;
     }
+    // The title's frame is submitted; what follows presents it and the
+    // frames generated from it (the SDK's `MarkEndOfFrameRendering`).
+    #[cfg(windows)]
+    crate::antilag::end_of_frame();
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
@@ -1974,9 +1978,14 @@ fn shown_pacing() {
 }
 
 /// Presents a picture of ours on `swap_chain`, under [`SHOWING`] and not
-/// under [`PRESENTING`].
-fn present_on(swap_chain: &IDXGISwapChain3) {
+/// under [`PRESENTING`]; `interpolated`: it is a generated one (Anti-Lag 2 is
+/// told which, just before).
+fn present_on(swap_chain: &IDXGISwapChain3, interpolated: bool) {
     let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+    #[cfg(windows)]
+    crate::antilag::frame_type(interpolated);
+    #[cfg(not(windows))]
+    let _ = interpolated;
     let started = Instant::now();
     // SAFETY: our swap chain, whose current buffer a list on the queue writes.
     crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
@@ -2008,11 +2017,12 @@ fn pacer() {
                         let due = p.waiting.front().is_some_and(|(at, _)| *at <= Instant::now());
                         let (_, shown) = if due { p.waiting.pop_front()? } else { return None };
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown)
+                        let interpolated = matches!(shown, Shown::Generated(_));
+                        p.show(host, shown).map(|chain| (chain, interpolated))
                     });
                     drop(presenting);
-                    if let Some(chain) = chain {
-                        present_on(&chain);
+                    if let Some((chain, interpolated)) = chain {
+                        present_on(&chain, interpolated);
                     }
                     drop(showing);
                     held(&PRESENTING)
