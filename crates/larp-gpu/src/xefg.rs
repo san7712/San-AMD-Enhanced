@@ -167,15 +167,28 @@ pub(crate) fn status() -> Option<(String, u32)> {
     (each > 1).then(|| (VERSION.get().cloned().unwrap_or_default(), each))
 }
 
+/// Resolve one SDK component from `LARP_XESS_PATH` or next to the executable (`bin\xess` or `bin`).
+fn sdk_path(name: &str) -> Result<std::path::PathBuf, String> {
+    let path = if let Some(folder) = std::env::var_os("LARP_XESS_PATH").filter(|p| !p.is_empty()) {
+        std::path::PathBuf::from(folder).join(name)
+    } else {
+        let exe = std::env::current_exe().map_err(|e| format!("XeSS: executable path unavailable ({e})"))?;
+        let bin = exe.parent().ok_or("XeSS: executable has no parent directory")?;
+        let nested = bin.join("xess").join(name);
+        if nested.is_file() { nested } else { bin.join(name) }
+    };
+    path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    let dir = std::env::var("LARP_XESS_PATH").ok().filter(|p| !p.trim().is_empty()).ok_or("LARP_XESS_PATH unset")?;
     let open = |name: &str| -> Result<_, String> {
-        let path = format!(r"{}\{name}", dir.trim_end_matches(['\\', '/']));
-        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        use std::os::windows::ffi::OsStrExt;
+        let path = sdk_path(name)?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: a terminated path.
         let module = unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
-        if module.is_null() { Err(format!("no {path}")) } else { Ok(module) }
+        if module.is_null() { Err(format!("no {}", path.display())) } else { Ok(module) }
     };
     let xell = open("libxell.dll")?;
     let fg = open("libxess_fg.dll")?;
