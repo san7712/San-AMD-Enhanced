@@ -206,7 +206,9 @@ pub(crate) fn mode_for(wanted: bool, generating: bool, paired: bool) -> u32 {
 
 /// `LARP_ANTILAG2_FG=1`: Anti-Lag 2 stays on while frames are generated,
 /// with the SDK's frame generation signals ([`end_of_frame`],
-/// [`frame_type`]). Off by default (experimental).
+/// [`frame_type`]). Off by default: `dlssfg`'s half-interval hold on
+/// `Shown::Kept` creates a positive feedback loop with `amdxc64.dll`'s
+/// pacer (~192 ms sleep clamp).
 fn paired() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_ANTILAG2_FG").is_ok_and(|v| v.trim() == "1"))
@@ -323,12 +325,53 @@ pub fn tick_start() {
     }
     // The frame's delay, outside GIVING: the driver may sleep here.
     if let Some(api) = api(false) {
+        let t0 = std::time::Instant::now();
         let hr = api.delay();
+        let waited_us = t0.elapsed().as_micros() as u64;
+        record_delay(waited_us, generating());
         if hr.is_err() {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(?hr, "Anti-Lag 2: the driver refused a tick's delay (said once)"));
         } else {
             PACED.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn record_delay(waited_us: u64, fg: bool) {
+    use std::sync::atomic::AtomicU64;
+    static TICKS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_US: AtomicU64 = AtomicU64::new(0);
+    static MAX_US: AtomicU64 = AtomicU64::new(0);
+    static LAST_LOG: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    TICKS.fetch_add(1, Relaxed);
+    TOTAL_US.fetch_add(waited_us, Relaxed);
+    MAX_US.fetch_max(waited_us, Relaxed);
+    if let Ok(mut last) = LAST_LOG.try_lock() {
+        let now = std::time::Instant::now();
+        let due = match *last {
+            Some(prev) => now.duration_since(prev) >= std::time::Duration::from_secs(5),
+            None => {
+                *last = Some(now);
+                false
+            }
+        };
+        if due {
+            *last = Some(now);
+            let ticks = TICKS.swap(0, Relaxed);
+            let total_us = TOTAL_US.swap(0, Relaxed);
+            let max_us = MAX_US.swap(0, Relaxed);
+            if ticks > 0 {
+                let avg_ms = (total_us as f64) / (ticks as f64 * 1000.0);
+                let max_ms = (max_us as f64) / 1000.0;
+                tracing::info!(
+                    ticks,
+                    fg,
+                    avg_delay_ms = format_args!("{avg_ms:.2}"),
+                    max_delay_ms = format_args!("{max_ms:.2}"),
+                    "Anti-Lag 2 pacing (5 s)"
+                );
+            }
         }
     }
 }

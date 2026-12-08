@@ -997,7 +997,7 @@ struct Presenting {
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
-    waiting: VecDeque<(Instant, Shown)>,
+    waiting: VecDeque<(Instant, Shown, bool)>,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
@@ -1223,7 +1223,7 @@ impl Presenting {
     /// pictures are let go and the title's own picture stays, to be shown
     /// first (it is due).
     fn catch_up(&mut self) {
-        self.waiting.retain(|(_, shown)| match shown {
+        self.waiting.retain(|(_, shown, _)| match shown {
             Shown::Generated(_) => {
                 DROPPED.fetch_add(1, Relaxed);
                 false
@@ -1634,10 +1634,6 @@ fn queue_shown(
     if each == 0 {
         return false;
     }
-    // The title's frame is submitted; what follows presents it and the
-    // frames generated from it (the SDK's `MarkEndOfFrameRendering`).
-    #[cfg(windows)]
-    crate::antilag::end_of_frame();
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
@@ -1874,7 +1870,7 @@ fn queue_shown(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.waiting.push_back((Instant::now(), Shown::Kept));
+        p.waiting.push_back((Instant::now(), Shown::Kept, true));
         drop(presenting);
         WAITING.notify_one();
         return true;
@@ -1889,19 +1885,19 @@ fn queue_shown(
     // picture is presented at once (by the pacer, which alone presents) and
     // nothing else waits for it.
     if generator == Generator::Fsr && crate::fsrfg::proxy() {
-        p.waiting.push_back((Instant::now(), Shown::Kept));
+        p.waiting.push_back((Instant::now(), Shown::Kept, true));
         drop(presenting);
         WAITING.notify_one();
         return true;
     }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.waiting.push_back((now, Shown::Generated(0)));
+    p.waiting.push_back((now, Shown::Generated(0), true));
     let step = p.interval / (each + 1);
     for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+        p.waiting.push_back((now + step * k, Shown::Generated(k as usize), false));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.waiting.push_back((now + step * each, Shown::Kept, false));
     drop(presenting);
     WAITING.notify_one();
     true
@@ -1979,13 +1975,18 @@ fn shown_pacing() {
 
 /// Presents a picture of ours on `swap_chain`, under [`SHOWING`] and not
 /// under [`PRESENTING`]; `interpolated`: it is a generated one (Anti-Lag 2 is
-/// told which, just before).
-fn present_on(swap_chain: &IDXGISwapChain3, interpolated: bool) {
+/// told which, just before); `end_of_frame`: first picture of a title frame.
+fn present_on(swap_chain: &IDXGISwapChain3, interpolated: bool, end_of_frame: bool) {
     let _zone = larp_tracy::zone!("frame generation: swap chain Present");
     #[cfg(windows)]
-    crate::antilag::frame_type(interpolated);
+    {
+        if end_of_frame {
+            crate::antilag::end_of_frame();
+        }
+        crate::antilag::frame_type(interpolated);
+    }
     #[cfg(not(windows))]
-    let _ = interpolated;
+    let _ = (interpolated, end_of_frame);
     let started = Instant::now();
     // SAFETY: our swap chain, whose current buffer a list on the queue writes.
     crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
@@ -2000,7 +2001,7 @@ fn pacer() {
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
-        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _, _)| *at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
@@ -2014,15 +2015,15 @@ fn pacer() {
                     let showing = held(&SHOWING);
                     let mut presenting = held(&PRESENTING);
                     let chain = presenting.as_mut().and_then(|p| {
-                        let due = p.waiting.front().is_some_and(|(at, _)| *at <= Instant::now());
-                        let (_, shown) = if due { p.waiting.pop_front()? } else { return None };
+                        let due = p.waiting.front().is_some_and(|(at, _, _)| *at <= Instant::now());
+                        let (_, shown, eof) = if due { p.waiting.pop_front()? } else { return None };
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         let interpolated = matches!(shown, Shown::Generated(_));
-                        p.show(host, shown).map(|chain| (chain, interpolated))
+                        p.show(host, shown).map(|chain| (chain, interpolated, eof))
                     });
                     drop(presenting);
-                    if let Some((chain, interpolated)) = chain {
-                        present_on(&chain, interpolated);
+                    if let Some((chain, interpolated, eof)) = chain {
+                        present_on(&chain, interpolated, eof);
                     }
                     drop(showing);
                     held(&PRESENTING)
