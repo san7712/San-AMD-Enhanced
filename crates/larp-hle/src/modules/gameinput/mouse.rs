@@ -50,11 +50,16 @@ static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 /// The poll after a wheel notch's press shows none ([`wheel_press`]).
 static WHEEL_GAP: AtomicBool = AtomicBool::new(false);
-static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
-/// Buttons that went down since the last poll: a click whose up message
+/// The mouse buttons from the window's messages. The bits under
+/// [`PRESSED_SHIFT`] are the buttons held now; the same bits above it are the
+/// buttons that went down since the last poll, so a click whose up message
 /// came before the poll (the window's messages handled in a burst after a
-/// stall) still shows down to it once ([`mouse_down`]).
-static MOUSE_PRESSED: AtomicU32 = AtomicU32::new(0);
+/// stall) still shows down to it once. One word, so a down message and a
+/// poll can't interleave ([`mouse_down`], [`polled_mouse_buttons`]).
+static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+const PRESSED_SHIFT: u32 = 16;
+/// The held half of [`MOUSE_BUTTONS`].
+const HELD: u32 = (1 << PRESSED_SHIFT) - 1;
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
@@ -382,7 +387,6 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
             ClipCursor(std::ptr::null());
             while ShowCursor(1) < 0 {}
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
-            MOUSE_PRESSED.store(0, Ordering::Relaxed);
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
@@ -667,17 +671,19 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
     ((vx * gain).clamp(-1.0, 1.0), (vy * gain).clamp(-1.0, 1.0))
 }
 
-/// A mouse button went down (its window message).
+/// A mouse button went down (its window message): held, and pressed since
+/// the last poll, in one step.
 fn mouse_down(bit: u32) {
-    MOUSE_BUTTONS.fetch_or(bit, Ordering::Relaxed);
-    MOUSE_PRESSED.fetch_or(bit, Ordering::Relaxed);
+    MOUSE_BUTTONS.fetch_or(bit | bit << PRESSED_SHIFT, Ordering::Relaxed);
 }
 
 /// The mouse buttons a poll sees: held now, or pressed since the last poll.
+/// Reading them and taking the presses is one step, so a press the poll sees
+/// held is taken with it and can't show again after its up.
 fn polled_mouse_buttons(captured: bool) -> u32 {
-    let pressed = MOUSE_PRESSED.swap(0, Ordering::Relaxed);
+    let state = MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
     if captured {
-        MOUSE_BUTTONS.load(Ordering::Relaxed) | pressed
+        (state | state >> PRESSED_SHIFT) & HELD
     } else {
         0
     }
