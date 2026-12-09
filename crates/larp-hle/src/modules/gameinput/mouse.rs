@@ -389,6 +389,67 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     }
 }
 
+/// Normalized client coordinates `(nx, ny)` in `[0..=1]` for mouse messages
+/// whose `lparam` carries client-area `(x, y)` pixels.
+///
+/// The presenter swap chain uses `DXGI_SCALING_STRETCH`, so normalized client
+/// coordinates `[0..=1]` match normalized swap-chain output coordinates `[0..=1]`
+/// even when the window and buffer aspect ratios differ (ultrawide/16:10
+/// aspect compensation happens inside `overlay::squeeze`, which is already
+/// reflected in `overlay::MiddleLayout::rect`).
+#[cfg(windows)]
+fn client_norm(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) -> Option<(f32, f32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut rc = RECT::default();
+    // SAFETY: valid stack `RECT` passed to Win32 `GetClientRect`.
+    if unsafe { GetClientRect(hwnd, &mut rc) } == 0 {
+        return None;
+    }
+    let w = (rc.right - rc.left) as f32;
+    let h = (rc.bottom - rc.top) as f32;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let x = (lparam as u32 & 0xFFFF) as i16 as f32;
+    let y = ((lparam as u32 >> 16) & 0xFFFF) as i16 as f32;
+    Some(((x / w).clamp(0.0, 1.0), (y / h).clamp(0.0, 1.0)))
+}
+
+/// Routes mouse clicks and wheel notches to the F10 settings overlay while it
+/// is open. Returns `true` when consumed so clicks/scrolls do not leak to the
+/// title window.
+#[cfg(windows)]
+fn dispatch_f10_mouse(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    match message {
+        wm::WM_LBUTTONDOWN => {
+            if let Some((nx, ny)) = client_norm(hwnd, lparam) {
+                crate::settings::on_mouse_click(nx, ny);
+                return true;
+            }
+            false
+        }
+        wm::WM_RBUTTONDOWN => {
+            crate::settings::on_mouse_right_click();
+            true
+        }
+        wm::WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16) as i16;
+            crate::settings::on_mouse_wheel(delta);
+            true
+        }
+        _ => false,
+    }
+}
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -402,12 +463,30 @@ pub fn handle_window_message(
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
     if !mnk_enabled() {
+        if CAPTURED.load(Ordering::Relaxed) {
+            set_capture(hwnd, false);
+        }
+        if crate::settings::is_open() {
+            return dispatch_f10_mouse(hwnd, message, wparam, lparam);
+        }
         return false;
     }
     if !REGISTERED.load(Ordering::Relaxed) {
         register_raw_mouse(hwnd);
     }
 
+    if crate::settings::is_open() {
+        if CAPTURED.load(Ordering::Relaxed) {
+            set_capture(hwnd, false);
+        }
+        if matches!(
+            message,
+            wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MOUSEWHEEL
+        ) && unsafe { wm::GetForegroundWindow() == hwnd }
+        {
+            return dispatch_f10_mouse(hwnd, message, wparam, lparam);
+        }
+    }
     match message {
         wm::WM_KILLFOCUS => {
             set_capture(hwnd, false);

@@ -123,6 +123,9 @@ static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
 fn put(place: Place, panel: Panel) {
+    if place == Place::Middle {
+        clear_middle_layout();
+    }
     let slot = &SLOTS[place as usize];
     {
         let mut held = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
@@ -152,8 +155,90 @@ pub fn show(panel: Panel) {
     put(Place::Middle, panel);
 }
 
+/// Normalized layout of the currently shown middle overlay (`Place::Middle`) in
+/// output coordinates `[0..=1]`, updated whenever the middle panel redraws so
+/// mouse hit-testing matches the rendered pixels across all resolutions and
+/// ultrawide aspect-squeeze ratios.
+///
+/// The swap chain uses `DXGI_SCALING_STRETCH` (`host.rs`), stretching the full
+/// output buffer onto the full window client rectangle independently on X and Y.
+/// Aspect-mismatched monitors (`16:10`, `21:9`, `32:9`) are compensated by
+/// pre-squeezing the overlay inside the output buffer (`squeeze_of` / `squeeze`)
+/// and centering it there. Because [`record_middle_layout`] records the squeezed
+/// bounds, normalized output coordinates `[0..=1]` equal normalized window client
+/// coordinates `[0..=1]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MiddleLayout {
+    /// `[x0, y0, x1, y1]` of the drawn panel/picture inside the output (`0..=1`).
+    pub rect: [f32; 4],
+    /// Grid metrics for a text `Panel` (classic menu); `None` for painted overlays.
+    pub grid: Option<PanelGrid>,
+}
+
+/// Normalized row/column geometry of a classic text `Panel` inside `MiddleLayout::rect`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelGrid {
+    pub columns: u16,
+    pub margin_u: f32,
+    pub col_w_u: f32,
+    pub rows: Vec<(f32, f32)>,
+}
+
+static MIDDLE_LAYOUT: Mutex<Option<MiddleLayout>> = Mutex::new(None);
+
+/// Layout of the currently visible middle overlay, if one has been drawn.
+pub fn middle_layout() -> Option<MiddleLayout> {
+    MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Clears the cached middle layout so clicks arriving between a menu state
+/// transition and the next present redraw miss safely instead of hitting stale rows.
+pub fn clear_middle_layout() {
+    *MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn compute_panel_grid(panel: &Panel, look: &Look) -> PanelGrid {
+    let (w, h) = size(panel, look);
+    let fw = (w.max(1)) as f32;
+    let fh = (h.max(1)) as f32;
+    let mut y = top(panel, look);
+    let mut rows = Vec::with_capacity(panel.rows.len());
+    for row in &panel.rows {
+        let rh = row_height(&row.band, look);
+        rows.push((y as f32 / fh, (y + rh) as f32 / fh));
+        y += rh;
+    }
+    PanelGrid {
+        columns: panel.columns,
+        margin_u: look.margin as f32 / fw,
+        col_w_u: CELL_W as f32 / fw,
+        rows,
+    }
+}
+
+fn record_middle_layout(output: (u32, u32), pic: (u32, u32), grid: Option<PanelGrid>) {
+    if output.0 == 0 || output.1 == 0 || pic.0 > output.0 || pic.1 > output.1 {
+        clear_middle_layout();
+        return;
+    }
+    let x = (output.0 - pic.0) / 2;
+    let y = (output.1 - pic.1) / 2;
+    let ow = output.0 as f32;
+    let oh = output.1 as f32;
+    *MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(MiddleLayout {
+        rect: [
+            x as f32 / ow,
+            y as f32 / oh,
+            (x + pic.0) as f32 / ow,
+            (y + pic.1) as f32 / oh,
+        ],
+        grid,
+    });
+}
+
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
+    clear_middle_layout();
     take_away(Place::Middle);
 }
 
@@ -733,22 +818,31 @@ fn picture_timed(
     place: Place,
     drawn: u64,
     look_of: impl FnOnce(&Panel) -> Option<Look>,
-) -> Option<(u64, Picture, Look, u64, u64)> {
+) -> Option<(u64, Picture, Look, Option<PanelGrid>, u64, u64)> {
     let gather_start = Instant::now();
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
-        let (number, panel) = panel.as_ref()?;
+        let Some((number, panel)) = panel.as_ref() else {
+            if place == Place::Middle {
+                clear_middle_layout();
+            }
+            return None;
+        };
         if *number == drawn {
             return None;
         }
         (*number, panel.clone())
     };
+    if place == Place::Middle {
+        clear_middle_layout();
+    }
     let look = look_of(&panel)?;
+    let grid = (place == Place::Middle).then(|| compute_panel_grid(&panel, &Look::menu(1)));
     let gather_ns = gather_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
     let paint_start = Instant::now();
     let pic = raster(&panel, look);
     let paint_ns = paint_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-    Some((number, pic, look, gather_ns, paint_ns))
+    Some((number, pic, look, grid, gather_ns, paint_ns))
 }
 
 pub(crate) use copy::{record, record_timed};
@@ -1064,6 +1158,9 @@ mod copy {
             inset: 0,
         });
         if d.output != output {
+            if place == Place::Middle {
+                super::clear_middle_layout();
+            }
             d.output = output;
             d.ring.clear();
             d.active = None;
@@ -1091,8 +1188,7 @@ mod copy {
             *gather_ns = gather_ns.saturating_add(lock_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
             p
         };
-
-        if let Some((number, picture, look, pic_gather_ns, pic_paint_ns)) = pic {
+        if let Some((number, picture, look, grid, pic_gather_ns, pic_paint_ns)) = pic {
             // `lock_start.elapsed()` already covers `picture_timed`; add only its
             // internal gather split? No, subtract `pic_paint_ns` from `gather_ns` so
             // gather and paint don't double-count!
@@ -1177,6 +1273,9 @@ mod copy {
                 d.active = None;
                 d.fallback = Some((resource, footprint));
             }
+            if place == Place::Middle {
+                super::record_middle_layout((width, height), (picture.width, picture.height), grid);
+            }
             d.number = number;
             d.inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
             *upload_copy_ns = upload_copy_ns.saturating_add(upload_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
@@ -1203,6 +1302,9 @@ mod copy {
         if f.Width + inset > width || f.Height + inset > height {
             if let Some((tok, prev)) = token {
                 tok.store(prev, Ordering::Release);
+            }
+            if place == Place::Middle {
+                super::clear_middle_layout();
             }
             return None;
         }
@@ -1269,5 +1371,86 @@ mod tests {
         assert!(should_log_slow(2000, &last));
         assert!(!should_log_slow(2500, &last));
         assert_eq!(SLOW_OVERLAY_THRESHOLD_NS, 15_000_000);
+    }
+
+    static MIDDLE_LAYOUT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn show_and_hide_clear_stale_middle_layout() {
+        let _guard = MIDDLE_LAYOUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::record_middle_layout((1920, 1080), (1920, 1080), None);
+        assert!(super::middle_layout().is_some());
+        super::show(Panel { columns: 20, rows: vec![row(&[(0, "menu")])] });
+        assert!(super::middle_layout().is_none(), "show() must clear stale middle layout until redraw");
+        super::record_middle_layout((1920, 1080), (1920, 1080), None);
+        assert!(super::middle_layout().is_some());
+        super::hide();
+        assert!(super::middle_layout().is_none(), "hide() must clear middle layout");
+    }
+
+    #[test]
+    fn middle_layout_accounts_for_ultrawide_and_letterbox_squeeze() {
+        let _guard = MIDDLE_LAYOUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 3840x2160 swap chain stretched onto 5120x1440 (32:9): squeeze fx = 0.5 -> 1920x2160 centered.
+        super::record_middle_layout((3840, 2160), (1920, 2160), None);
+        let uw = super::middle_layout().expect("ultrawide layout");
+        assert!((uw.rect[0] - 0.25).abs() < 1e-5);
+        assert!((uw.rect[1] - 0.0).abs() < 1e-5);
+        assert!((uw.rect[2] - 0.75).abs() < 1e-5);
+        assert!((uw.rect[3] - 1.0).abs() < 1e-5);
+
+        // 3840x2160 swap chain stretched onto 1920x1200 (16:10): squeeze fy = 0.9 -> 3840x1944 centered.
+        super::record_middle_layout((3840, 2160), (3840, 1944), None);
+        let lb = super::middle_layout().expect("letterbox layout");
+        assert!((lb.rect[0] - 0.0).abs() < 1e-5);
+        assert!((lb.rect[1] - 0.05).abs() < 1e-5);
+        assert!((lb.rect[2] - 1.0).abs() < 1e-5);
+        assert!((lb.rect[3] - 0.95).abs() < 1e-5);
+        super::clear_middle_layout();
+    }
+
+    #[test]
+    fn failed_middle_redraw_clears_stale_middle_layout() {
+        let _guard = MIDDLE_LAYOUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let panel = Panel {
+            columns: 40,
+            rows: vec![row(&[(0, "Settings"), (30, "Value")]), row(&[(0, "Row 1"), (30, "On")])],
+        };
+        super::show(panel);
+        let draw_for = |w: u32, h: u32| {
+            move |p: &Panel| {
+                let s = super::scale(p, w, h);
+                (s > 0).then_some(())?;
+                Some((super::raster(p, super::Look::menu(s)), 0))
+            }
+        };
+        // Valid panel at 1920x1080 populates MIDDLE_LAYOUT.
+        let drawn = super::picture(super::Place::Middle, 0, (1920, 1080), (1.0, 1.0), draw_for(1920, 1080));
+        assert!(drawn.is_some(), "panel fits at 1920x1080");
+        assert!(super::middle_layout().is_some(), "valid redraw must record MIDDLE_LAYOUT");
+
+        // Same panel at an output size where it no longer fits (scale == 0):
+        // redraw fails and MUST clear the stale MIDDLE_LAYOUT instead of leaving it behind.
+        let failed = super::picture(super::Place::Middle, 0, (100, 60), (1.0, 1.0), draw_for(100, 60));
+        assert!(failed.is_none(), "panel must not fit at 100x60");
+        assert!(
+            super::middle_layout().is_none(),
+            "failed middle redraw must clear stale MIDDLE_LAYOUT"
+        );
+
+        // Same invariant for painted overlays: valid draw followed by a failing size clears MIDDLE_LAYOUT.
+        super::show_painted(std::sync::Arc::new(|w, h| {
+            (w >= 64 && h >= 36).then(|| (w, h, vec![[0u8, 0, 0, 255]; (w * h) as usize]))
+        }));
+        let painted_ok = super::picture(super::Place::Middle, 0, (128, 72), (1.0, 1.0), |_| None);
+        assert!(painted_ok.is_some());
+        assert!(super::middle_layout().is_some());
+        let painted_fail = super::picture(super::Place::Middle, 0, (32, 18), (1.0, 1.0), |_| None);
+        assert!(painted_fail.is_none());
+        assert!(
+            super::middle_layout().is_none(),
+            "failed painted middle redraw must clear stale MIDDLE_LAYOUT"
+        );
+        super::hide();
     }
 }
