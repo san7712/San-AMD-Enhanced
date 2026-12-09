@@ -152,8 +152,8 @@ impl Generator {
 /// The count last given to [`ask`].
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
-/// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 0 the
-/// default.
+/// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 5 XeSS
+/// ([`crate::xefg`], none of the layer's), 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
@@ -248,31 +248,46 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR; `None`: the default, DLSS where it
-/// can generate, else FSR), from any thread at any time; taken at the
-/// title's next present.
+/// Asks for a generator (1 DLSS, 2 FSR, 5 XeSS; `None`: the default, DLSS
+/// where it can generate, else FSR), from any thread at any time; taken at
+/// the title's next present. XeSS's is a swap chain of its own, made at the
+/// start only ([`crate::xefg`]): named later, nothing generates until the
+/// next start.
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1 | 2)) => n,
+            Some(n @ (1 | 2 | 5)) => n,
             _ => 0,
         },
         Relaxed,
     );
 }
 
+/// XeSS is the generator named in the menu ([`ask_generator`] 5).
+pub(crate) fn xess_named() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == 5
+}
+
+/// The count last given to [`ask`].
+pub(crate) fn asked_count() -> u32 {
+    asked()
+}
+
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
-    // Intel's swap chain generates in this run (`crate::xefg`, chosen in the launcher at the start): the F10 entries
-    // for frame generation wait until a run without it.
     if crate::xefg::presents() {
+        if !crate::xefg::generating_named() {
+            return "XeSS Frame Generation runs this session (its swap chain); another generator takes over from the next start".into();
+        }
         return match crate::xefg::status() {
-            Some((version, shown)) => {
-                format!("Intel XeSS {version} {shown}x generates (chosen in the launcher); these entries count in a run without it.")
-            }
-            None => "Intel XeSS frame generation is on (chosen in the launcher), waiting for the upscaler's frames; these entries count in a run without it.".to_owned(),
+            Some((version, shown)) => format!("Intel XeSS {version} ({shown}x)"),
+            None if asked() == 0 && !crate::xefg::by_variable() => String::new(),
+            None => "XeSS Frame Generation waiting for inputs".into(),
         };
+    }
+    if xess_named() {
+        return crate::xefg::why_not_live();
     }
     let asked = asked();
     if asked == 0 {
@@ -326,6 +341,10 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
+    // XeSS's generates through its own swap chain, never the layer's presenting.
+    if xess_named() {
+        return (generator, 0);
+    }
     match OFFERED[generator.index()].get() {
         Some(Ok(most)) if can(generator) => (generator, asked().min(*most)),
         _ => (generator, 0),

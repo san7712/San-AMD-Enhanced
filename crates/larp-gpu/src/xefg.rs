@@ -1,5 +1,7 @@
-//! Intel XeSS frame generation (`LARP_XESS_FG=<2..4>`, the multiplier: 2x to 4x, within what the card offers) from
-//! Intel's `libxess_fg.dll` and `libxell.dll` in `LARP_XESS_PATH`. Unlike [`crate::dlssfg`], whose own pacer shows
+//! Intel XeSS frame generation from Intel's `libxess_fg.dll` and `libxell.dll` (`bin\xess`, or `LARP_XESS_PATH`):
+//! named as the frame generator in the menu (`frame_generator = xess`, read at the start, the multiplier then the
+//! menu's frame generation, changed while it runs), or `LARP_XESS_FG=<2..4>` (a fixed multiplier, over the menu);
+//! 2x to 4x within what the card offers. Unlike [`crate::dlssfg`], whose own pacer shows
 //! the frames it generates, XeSS FG is a swap chain: Intel's proxy is made in place of ours ([`swap_chain`]) and
 //! generates and paces the frames itself at each present. It needs Intel's latency library (XeLL) beside it, whose
 //! markers carry each frame's present id.
@@ -141,15 +143,59 @@ struct Api {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
-/// The multiplier asked for (`LARP_XESS_FG`: 2 to 4; anything else: off).
-fn asked() -> u32 {
+/// `LARP_XESS_FG`'s multiplier: 2 to 4; anything else, 0 (the menu decides).
+fn by_env() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0))
+    *ASKED.get_or_init(|| multiplier(std::env::var("LARP_XESS_FG").ok().as_deref()))
 }
 
-/// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
+/// The multiplier fixed by `LARP_XESS_FG` (the menu's frame generation then changes nothing).
+pub(crate) fn by_variable() -> bool {
+    by_env() > 0
+}
+
+/// XeSS generates by what was asked: by `LARP_XESS_FG`, or as the menu's named generator.
+pub(crate) fn generating_named() -> bool {
+    by_variable() || crate::dlssfg::xess_named()
+}
+
+/// The multiplier asked for now: `LARP_XESS_FG`'s, else the menu's frame generation (1: off), at most 4x.
+fn asked() -> u32 {
+    match by_env() {
+        0 => (crate::dlssfg::asked_count() + 1).min(4),
+        n => n,
+    }
+}
+
+/// For the menu, with XeSS named but its swap chain not made: why.
+pub(crate) fn why_not_live() -> String {
+    match API.get() {
+        Some(Err(why)) => format!("XeSS Frame Generation not there: {why}"),
+        Some(Ok(_)) => "XeSS Frame Generation could not make its swap chain (see the log)".into(),
+        None => "XeSS Frame Generation starts with the next start (it presents through its own swap chain)".into(),
+    }
+}
+
+fn multiplier(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok())
+        .filter(|n| (2..=4).contains(n))
+        .unwrap_or(0)
+}
+
+#[test]
+fn xefg_multiplier_is_opt_in_and_bounded() {
+    for value in [None, Some("0"), Some("1"), Some("5x"), Some("on")] {
+        assert_eq!(multiplier(value), 0);
+    }
+    assert_eq!(multiplier(Some(" 2X ")), 2);
+    assert_eq!(multiplier(Some("4")), 4);
+}
+
+/// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs): by
+/// `LARP_XESS_FG`, or its swap chain made for the menu's choice.
 pub(crate) fn on() -> bool {
-    asked() > 0
+    by_variable() || presents()
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation).
@@ -264,6 +310,9 @@ struct Running {
     tagged: bool,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
+    /// The frames interpolated to each now (multiplier - 1), and the most the card offers.
+    interpolated: u32,
+    most: u32,
     meter: Meter,
 }
 
@@ -351,7 +400,8 @@ pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
-    if !on() {
+    // Read at the start: the menu's file is applied before the title makes its swap chain.
+    if !generating_named() {
         return None;
     }
     let api = api()?;
@@ -401,8 +451,18 @@ pub(crate) fn swap_chain(
     }
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
-    unsafe { (api.properties)(fg, &mut props) };
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
+    if unsafe { (api.properties)(fg, &mut props) } != SUCCESS
+        || props.max_supported_interpolations == 0
+    {
+        tracing::warn!("XeSS frame generation: the SDK reported no supported interpolation count");
+        if !chain.is_null() {
+            // SAFETY: release the proxy reference returned by the SDK.
+            drop(unsafe { IDXGISwapChain4::from_raw(chain) });
+        }
+        return None;
+    }
+    // At least one: frame generation off in the menu pauses it ([`tag`]) rather than asking for none.
+    let interpolated = (asked().max(2) - 1).min(props.max_supported_interpolations);
     // SAFETY: as above.
     unsafe { (api.set_interpolated)(fg, interpolated) };
     tracing::info!(
@@ -412,7 +472,18 @@ pub(crate) fn swap_chain(
         multiplier = interpolated + 1,
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    *held() = Some(Running {
+        fg,
+        xell,
+        id: 0,
+        flags,
+        enabled: false,
+        tagged: false,
+        slept: None,
+        interpolated,
+        most: props.max_supported_interpolations,
+        meter: Meter::new(),
+    });
     SHOWN_EACH.store(0, Relaxed);
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
     unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()
@@ -444,7 +515,22 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hu
         }
     }
     r.tagged = false;
-    let Some(input) = crate::dlssfg::take_for_xefg() else {
+    let input = crate::dlssfg::take_for_xefg();
+    // Off in the menu (frame generation off, or another generator named): presented as it is.
+    let multiplier = asked();
+    if !generating_named() || multiplier < 2 {
+        set_enabled(api, r, false);
+        return;
+    }
+    let interpolated = (multiplier - 1).min(r.most);
+    if interpolated != r.interpolated {
+        // SAFETY: a live context.
+        if unsafe { (api.set_interpolated)(r.fg, interpolated) } == SUCCESS {
+            tracing::info!(multiplier = interpolated + 1, "XeSS frame generation: multiplier changed");
+            r.interpolated = interpolated;
+        }
+    }
+    let Some(input) = input else {
         r.meter.untagged += 1;
         set_enabled(api, r, false);
         return;

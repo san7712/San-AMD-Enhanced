@@ -104,7 +104,7 @@
     "setting.first_person.label": "First-person view",
     "setting.frame_generation.about": "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one). Needs DLSS or FSR upscaling.",
     "setting.frame_generation.label": "Frame generation",
-    "setting.frame_generator.about": "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, or AMD FSR's. Either works with either upscaler.",
+    "setting.frame_generator.about": "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, or Intel XeSS's (any card, 2x off Intel cards; from the next start, as it presents through its own swap chain). Each works with each upscaler.",
     "setting.frame_generator.label": "Frame generator",
     "setting.frame_rate.about": "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
     "setting.frame_rate.label": "Frame-rate cap",
