@@ -100,14 +100,21 @@ enum Place {
 
 const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
 
-/// A place's panel: whether it shows, and the panel with its number (one
-/// more at each show, over all places).
+/// A place's panel: whether it shows, its latest revision number, and the
+/// panel with its number (one more at each content change, over all places).
 struct Slot {
     shown: AtomicBool,
+    number: AtomicU64,
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 3] = [const {
+    Slot {
+        shown: AtomicBool::new(false),
+        number: AtomicU64::new(0),
+        panel: Mutex::new(None),
+    }
+}; 3];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -117,11 +124,20 @@ static NUMBER: AtomicU64 = AtomicU64::new(0);
 
 fn put(place: Place, panel: Panel) {
     let slot = &SLOTS[place as usize];
-    let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    slot.shown.store(true, Ordering::Release);
-    SHOWN.store(true, Ordering::Release);
+    {
+        let mut held = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+        let unchanged = held.as_ref().is_some_and(|(_, existing)| *existing == panel);
+        if !unchanged {
+            let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+            *held = Some((number, panel));
+            slot.number.store(number, Ordering::Release);
+        }
+    }
+    if !slot.shown.load(Ordering::Acquire) {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        slot.shown.store(true, Ordering::Release);
+        SHOWN.store(true, Ordering::Release);
+    }
 }
 
 fn take_away(place: Place) {
@@ -382,26 +398,65 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (x0, y0) = (px(left), px(top));
                 let x1 = px(left + glyph[0].len() as u32 * big).min(width);
                 let y1 = px(top + GLYPH_H * big).min(height);
-                for y in y0..y1 {
-                    let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
-                    for x in x0..x1 {
-                        let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
-                        let mut cover = 0.0f32;
-                        for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
-                            let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                            for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                                if glyph[gy][gx] {
-                                    cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
-                                }
+                let k_round = k.round();
+                if (k - k_round).abs() < 1e-4 && k_round >= 1.0 {
+                    // Exact integer scale: every glyph pixel maps cleanly to a `ki x ki` block.
+                    let ki = k_round as u32;
+                    for (gy, grow) in glyph.iter().enumerate() {
+                        let py0 = y0 + gy as u32 * ki;
+                        if py0 >= y1 {
+                            break;
+                        }
+                        let py1 = (py0 + ki).min(y1);
+                        for (gx, &on) in grow.iter().enumerate() {
+                            if !on {
+                                continue;
+                            }
+                            let px0 = x0 + gx as u32 * ki;
+                            if px0 >= x1 {
+                                break;
+                            }
+                            let px1 = (px0 + ki).min(x1);
+                            for py in py0..py1 {
+                                let row = (py * width) as usize;
+                                pixels[row + px0 as usize..row + px1 as usize].fill(colour);
                             }
                         }
-                        let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
-                        if cover > 0.0 {
-                            let at = (y * width + x) as usize;
-                            let under = pixels[at];
-                            pixels[at] = std::array::from_fn(|n| {
-                                (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
-                            });
+                    }
+                } else {
+                    let inv_k = 1.0 / k;
+                    for y in y0..y1 {
+                        let (v0, v1) = ((y - y0) as f32 * inv_k, (y + 1 - y0) as f32 * inv_k);
+                        let gy0 = v0 as usize;
+                        let gy1 = glyph.len().min(v1.ceil() as usize);
+                        let inv_area = 1.0 / ((inv_k) * (v1 - v0));
+                        let row = (y * width) as usize;
+                        for x in x0..x1 {
+                            let (u0, u1) = ((x - x0) as f32 * inv_k, (x + 1 - x0) as f32 * inv_k);
+                            let gx0 = u0 as usize;
+                            let gx1 = glyph[0].len().min(u1.ceil() as usize);
+                            let mut cover = 0.0f32;
+                            for gy in gy0..gy1 {
+                                let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                                let grow = &glyph[gy];
+                                for gx in gx0..gx1 {
+                                    if grow[gx] {
+                                        cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                                    }
+                                }
+                            }
+                            let cover = (cover * inv_area).clamp(0.0, 1.0);
+                            if cover > 0.0 {
+                                let at = row + x as usize;
+                                let under = pixels[at];
+                                let a = (cover * 256.0 + 0.5) as u32;
+                                let inv = 256 - a;
+                                pixels[at] = [
+                                    ((u32::from(under[0]) * inv + u32::from(colour[0]) * a + 128) >> 8) as u8,
+                                    ((u32::from(under[1]) * inv + u32::from(colour[1]) * a + 128) >> 8) as u8,
+                                    ((u32::from(under[2]) * inv + u32::from(colour[2]) * a + 128) >> 8) as u8,
+                                ];
+                            }
                         }
                     }
                 }
@@ -553,6 +608,25 @@ fn rgba16f_lut() -> &'static [u16; 256] {
     })
 }
 
+/// Precomputed ST.2084 (PQ) 10-bit LUT indexed by `sqrt(nits / 10_000) * 4096`.
+/// Eliminates per-pixel `powf()` calls in HDR PQ overlay encoding (< 0.5 LSB error).
+fn pq_sqrt_lut() -> &'static [u16; 4097] {
+    static LUT: OnceLock<[u16; 4097]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let s = i as f32 / 4096.0;
+            let y = s * s;
+            if y <= 0.0 {
+                0
+            } else {
+                let p = y.powf(0.159_301_76);
+                let pq = ((0.835_937_5 + 18.851_562 * p) / (1.0 + 18.6875 * p)).powf(78.843_75);
+                (pq.clamp(0.0, 1.0) * 1023.0).round() as u16
+            }
+        })
+    })
+}
+
 /// Encodes `picture` into a cached CPU byte buffer `dst`, rows `pitch` bytes
 /// apart, as `texel`s. Never touches write-combined GPU upload memory directly.
 pub(crate) fn encode_to_vec(picture: &Picture, texel: Texel, dst: &mut Vec<u8>, pitch: usize) {
@@ -585,34 +659,37 @@ pub(crate) fn encode_to_vec(picture: &Picture, texel: Texel, dst: &mut Vec<u8>, 
         Texel::Rgb10a2 => {
             if crate::hdr::hdr_mode() == crate::hdr::HDR_MODE_PQ {
                 let lin = srgb_linear_lut();
-                let pw = crate::hdr::paper_white();
-                let to_pq = |nits: f32| -> u32 {
-                    if nits <= 0.0 {
-                        return 0;
+                let pq_lut = pq_sqrt_lut();
+                let pw = crate::hdr::paper_white() / 10_000.0;
+                let to_pq = |y: f32| -> u32 {
+                    if y <= 0.0 {
+                        0
+                    } else {
+                        let idx = (y.min(1.0).sqrt() * 4096.0 + 0.5) as usize;
+                        u32::from(pq_lut[idx.min(4096)])
                     }
-                    let y = (nits / 10_000.0).clamp(0.0, 1.0);
-                    let p = y.powf(0.159_301_76);
-                    let pq = ((0.835_937_5 + 18.851_562 * p) / (1.0 + 18.6875 * p)).powf(78.843_75);
-                    (pq.clamp(0.0, 1.0) * 1023.0).round() as u32
                 };
-                // Small direct-mapped cache for repeated solid/band/text colors.
-                let mut cache = [(u32::MAX, 0u32); 16];
+                // 256-entry direct-mapped cache for solid/band/anti-aliased text colors.
+                let mut cache = [(u32::MAX, 0u32); 256];
                 for y in 0..height {
                     let row = &picture.pixels[y * width..(y + 1) * width];
                     let out = &mut dst[y * pitch..y * pitch + row_bytes];
                     for (&[r, g, b], px) in row.iter().zip(out.chunks_exact_mut(4)) {
                         let key = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-                        let slot = (usize::from(r) ^ (usize::from(g) << 2) ^ (usize::from(b) << 4)) & 15;
+                        let slot = (usize::from(r).wrapping_mul(37)
+                            ^ usize::from(g).wrapping_mul(17)
+                            ^ usize::from(b))
+                            & 255;
                         let v = if cache[slot].0 == key {
                             cache[slot].1
                         } else {
                             let lr = lin[usize::from(r)];
                             let lg = lin[usize::from(g)];
                             let lb = lin[usize::from(b)];
-                            let n_r = (0.6274039 * lr + 0.3292830 * lg + 0.0433131 * lb) * pw;
-                            let n_g = (0.0690973 * lr + 0.9195404 * lg + 0.0113623 * lb) * pw;
-                            let n_b = (0.0163914 * lr + 0.0880133 * lg + 0.8955953 * lb) * pw;
-                            let packed = to_pq(n_r) | (to_pq(n_g) << 10) | (to_pq(n_b) << 20) | (3 << 30);
+                            let y_r = (0.6274039 * lr + 0.3292830 * lg + 0.0433131 * lb) * pw;
+                            let y_g = (0.0690973 * lr + 0.9195404 * lg + 0.0113623 * lb) * pw;
+                            let y_b = (0.0163914 * lr + 0.0880133 * lg + 0.8955953 * lb) * pw;
+                            let packed = to_pq(y_r) | (to_pq(y_g) << 10) | (to_pq(y_b) << 20) | (3 << 30);
                             cache[slot] = (key, packed);
                             packed
                         };
@@ -900,8 +977,15 @@ mod copy {
         height: u32,
         track_ring: bool,
     ) -> Option<Recorded> {
+        if !super::SHOWN.load(Ordering::Acquire) {
+            return None;
+        }
         let texel = texel(format)?;
-        let mut gather_ns = super::perf::take_gather_ns();
+        let mut gather_ns = if SLOTS[Place::Corner as usize].shown.load(Ordering::Acquire) {
+            super::perf::take_gather_ns()
+        } else {
+            0
+        };
         let mut paint_encode_ns = 0u64;
         let mut upload_copy_ns = 0u64;
         let mut record_ns = 0u64;
@@ -935,6 +1019,9 @@ mod copy {
                     tokens.push(t);
                 }
             }
+        }
+        if buffers.is_empty() {
+            return None;
         }
         Some(Recorded {
             buffers,
@@ -984,19 +1071,26 @@ mod copy {
             d.number = 0;
             d.inset = 0;
         }
-        let look_of = |panel: &Panel| match place {
-            Place::Middle => {
-                let s = scale(panel, width, height);
-                (s > 0).then(|| Look::menu(s))
-            }
-            Place::Corner | Place::Top => {
-                let look = Look::corner(corner_scale(height));
-                let (w, h) = size(panel, &look);
-                (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
-            }
+        let slot_num = SLOTS[place as usize].number.load(Ordering::Acquire);
+        let unchanged = slot_num != 0 && slot_num == d.number && (d.active.is_some() || d.fallback.is_some());
+        let pic = if unchanged {
+            None
+        } else {
+            let look_of = |panel: &Panel| match place {
+                Place::Middle => {
+                    let s = scale(panel, width, height);
+                    (s > 0).then(|| Look::menu(s))
+                }
+                Place::Corner | Place::Top => {
+                    let look = Look::corner(corner_scale(height));
+                    let (w, h) = size(panel, &look);
+                    (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
+                }
+            };
+            let p = picture_timed(place, d.number, look_of);
+            *gather_ns = gather_ns.saturating_add(lock_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+            p
         };
-        let pic = picture_timed(place, d.number, look_of);
-        *gather_ns = gather_ns.saturating_add(lock_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
 
         if let Some((number, picture, look, pic_gather_ns, pic_paint_ns)) = pic {
             // `lock_start.elapsed()` already covers `picture_timed`; add only its
