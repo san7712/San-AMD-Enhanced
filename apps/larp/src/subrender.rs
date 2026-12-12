@@ -578,13 +578,57 @@ const EMA_P11_B: usize = 505;
 static LPT_EMA_US: [std::sync::atomic::AtomicU32; 512] =
     [const { std::sync::atomic::AtomicU32::new(0) }; 512];
 
+static LPT_WORKERS: AtomicUsize = AtomicUsize::new(BUILT);
+static LPT_WAVE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LPT_WAVE_HOISTED_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LPT_WAVE_POPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static ACTIVE_DYN_HOISTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static DYN_HOIST_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DYN_UNREADY_SKIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
-    static TLS_DYN_HOISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Non-zero wave epoch while this worker owns a hoisted slot (either wave-start
+    /// hoisted in `lpt_lock_and_wake` or mid-wave hoisted in `lpt_worker_lock_and_pick`).
+    static TLS_DYN_HOISTED_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn lpt_max_hoisted(count: usize) -> usize {
+    let workers = LPT_WORKERS.load(Ordering::Relaxed).max(BUILT);
+    workers.saturating_sub(2).min(count.saturating_sub(2))
+}
+
+#[inline]
+fn lpt_release_hoisted_slot() {
+    let prev_epoch = TLS_DYN_HOISTED_EPOCH.with(|c| c.replace(0));
+    if prev_epoch != 0 && prev_epoch == LPT_WAVE_EPOCH.load(Ordering::Acquire) {
+        let _ = ACTIVE_DYN_HOISTED.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some(v.saturating_sub(1))
+        });
+    }
+}
+
+/// `LARP_LPT_HOIST_DEP`:
+///   "0"/"off"  -> never hoist `dep_sem != 0` phases
+///   "cap6"     -> hoist ready `dep_sem != 0` phases, capped to `<= workers - 2`
+///                 (keeping >= 2 workers draining strict FIFO!)
+///   "ready"    -> hoist all ready (`sem_val < 0`) `dep_sem != 0` phases (still capped to `workers - 2`)
+fn lpt_dep_cfg() -> (bool, usize, &'static str) {
+    static DEP_CFG: OnceLock<(bool, usize, &'static str)> = OnceLock::new();
+    *DEP_CFG.get_or_init(|| {
+        let s = std::env::var("LARP_LPT_HOIST_DEP")
+            .ok()
+            .unwrap_or_else(|| "cap6".to_string())
+            .trim()
+            .to_ascii_lowercase();
+        match s.as_str() {
+            "0" | "off" | "false" | "no" => (false, 128, "off"),
+            "cap5" => (true, 5, "cap5"),
+            "cap7" => (true, 7, "cap7"),
+            "ready" => (true, 128, "ready"),
+            _ => (true, 6, "cap6"),
+        }
+    })
 }
 
 fn lpt_dynamic_pop_enabled() -> bool {
@@ -731,6 +775,8 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
         return res;
     }
     crate::rage_opt::bump_frame_epoch();
+    LPT_WAVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    LPT_WAVE_HOISTED_N.store(0, Ordering::Release);
     LPT_WAVE_POPS.store(0, Ordering::Release);
     ACTIVE_DYN_HOISTED.store(0, Ordering::Release);
 
@@ -746,26 +792,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
             if count > 1 && count <= 120 && (read_idx + count) % 128 == write_idx % 128 {
                 let mut tasks: [(usize, u32, u8); 128] = [(0, 0, 0); 128];
                 let use_ema = matches!(mode, LptMode::Dynamic | LptMode::All);
-                // `LARP_LPT_HOIST_DEP`:
-                //   "0"/"off"  -> never hoist `dep_sem != 0` phases
-                //   "cap6"     -> hoist ready `dep_sem != 0` phases but cap total hoisted
-                //                 ahead of FIFO task[0] to 6 (keeping 2 workers draining FIFO!)
-                //   "ready"    -> hoist all ready (`sem_val < 0`) `dep_sem != 0` phases
-                static DEP_CFG: OnceLock<(bool, usize, &'static str)> = OnceLock::new();
-                let &(allow_dep, cap_hoist, dep_mode_name) = DEP_CFG.get_or_init(|| {
-                    let s = std::env::var("LARP_LPT_HOIST_DEP")
-                        .ok()
-                        .unwrap_or_else(|| "cap6".to_string())
-                        .trim()
-                        .to_ascii_lowercase();
-                    match s.as_str() {
-                        "0" | "off" | "false" | "no" => (false, 128, "off"),
-                        "cap5" => (true, 5, "cap5"),
-                        "cap7" => (true, 7, "cap7"),
-                        "ready" => (true, 128, "ready"),
-                        _ => (true, 6, "cap6"),
-                    }
-                });
+                let (allow_dep, cap_hoist, dep_mode_name) = lpt_dep_cfg();
                 let mut dep_total = 0u32;
                 let mut dep_ready = 0u32;
                 let mut dep_neg = 0u32;
@@ -856,6 +883,8 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 }
 
                 let mut out: [usize; 128] = [0; 128];
+                let max_hoisted = lpt_max_hoisted(count);
+                let mut hoisted_at_start = 0usize;
                 match mode {
                     LptMode::Off => {}
                     LptMode::All => {
@@ -863,11 +892,12 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                         for j in 0..count {
                             out[j] = tasks[j].0;
                         }
+                        hoisted_at_start = max_hoisted;
                     }
                     LptMode::Dynamic => {
-                        // Hoist heavy ready phases (>= 1.2 ms EMA) descending, optionally
-                        // capped to `cap_hoist` ahead of FIFO task[0] so at least 2 workers
-                        // always drain FIFO from t=0 (preventing any hidden FIFO dep stall).
+                        // Hoist heavy ready phases (>= 1.2 ms EMA) descending, always
+                        // capped to `min(cap_hoist, workers - 2)` ahead of FIFO task[0]
+                        // so at least 2 workers always drain strict FIFO from t=0.
                         const HEAVY_US: u32 = 1_200;
                         let mut heavy: [(usize, u32, u8); 128] = [(0, 0, 0); 128];
                         let mut heavy_n = 0usize;
@@ -878,7 +908,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                             }
                         }
                         heavy[..heavy_n].sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-                        let take_n = heavy_n.min(cap_hoist);
+                        let take_n = heavy_n.min(cap_hoist).min(max_hoisted);
                         let mut chosen = [false; 128];
                         let mut out_len = 0usize;
                         for j in 0..take_n {
@@ -886,6 +916,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                             out[out_len] = heavy[j].0;
                             out_len += 1;
                         }
+                        hoisted_at_start = out_len;
                         for j in 0..count {
                             if !chosen[j] {
                                 out[out_len] = tasks[j].0;
@@ -896,7 +927,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                     LptMode::TopN(n) => {
                         let mut chosen = [false; 128];
                         let mut out_len = 0usize;
-                        for _ in 0..n.min(count) {
+                        for _ in 0..n.min(max_hoisted) {
                             let mut best_j: Option<usize> = None;
                             let mut best_w = 0u32;
                             for j in 0..count {
@@ -910,6 +941,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                             out[out_len] = tasks[bj].0;
                             out_len += 1;
                         }
+                        hoisted_at_start = out_len;
                         for j in 0..count {
                             if !chosen[j] {
                                 out[out_len] = tasks[j].0;
@@ -922,6 +954,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 for j in 0..count {
                     ring.add((read_idx + 1 + j) % 128).write(out[j]);
                 }
+                LPT_WAVE_HOISTED_N.store(hoisted_at_start as u32, Ordering::Release);
             }
         }
     }
@@ -995,6 +1028,9 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B640) };
     let res = lock_fn(mutex);
 
+    // Defensive cleanup in case a previous hoisted pop exited before `lpt_exec_task`.
+    lpt_release_hoisted_slot();
+
     if base == 0 || lpt_mode() == LptMode::Off || !lpt_dynamic_pop_enabled() {
         return res;
     }
@@ -1002,7 +1038,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     // SAFETY: we exclusively hold `queue_mutex` right before `0x43c42b1` pops `ring[(read_idx + 1) % 128]`.
     unsafe {
         let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
-        if count <= 1 || count > 120 {
+        if count == 0 || count > 120 {
             return res;
         }
         let read_idx = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
@@ -1014,16 +1050,28 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         }
 
         let pop_idx = LPT_WAVE_POPS.fetch_add(1, Ordering::Relaxed);
-        // Preserve the initial 8-worker wave dispatch ([top-6 ready] + [2 FIFO head]).
-        if pop_idx < 8 {
+        let hoisted_at_start = LPT_WAVE_HOISTED_N.load(Ordering::Acquire);
+        let wave_epoch = LPT_WAVE_EPOCH.load(Ordering::Acquire);
+        if pop_idx < hoisted_at_start {
+            // Account for wave-start hoisted tasks in `ACTIVE_DYN_HOISTED` so the
+            // remaining `>= 2` FIFO workers cannot also hoist while these are in flight.
+            ACTIVE_DYN_HOISTED.fetch_add(1, Ordering::AcqRel);
+            TLS_DYN_HOISTED_EPOCH.with(|c| c.set(wave_epoch));
+            return res;
+        }
+        let workers = LPT_WORKERS.load(Ordering::Relaxed).max(BUILT) as u32;
+        // Preserve the initial wave dispatch ([top-K ready] + [>= 2 FIFO head]).
+        if pop_idx < workers || count <= 1 {
             return res;
         }
         // Always reserve >= 2 workers to drain FIFO head in strict FIFO order (deadlock-proof).
-        if ACTIVE_DYN_HOISTED.load(Ordering::Acquire) >= 6 {
+        let max_hoisted = workers.saturating_sub(2);
+        if ACTIVE_DYN_HOISTED.load(Ordering::Acquire) >= max_hoisted {
             return res;
         }
 
         let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
+        let (allow_dep, _, _) = lpt_dep_cfg();
         let head_phase = (head_ptr as *const usize).read();
         let (head_ready, head_w) = lpt_eval_phase(head_phase, base, use_ema);
 
@@ -1036,6 +1084,9 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
                 break;
             }
             let phase = (ptr as *const usize).read();
+            if !allow_dep && phase != 0 && (phase as *const usize).read() != 0 {
+                continue;
+            }
             let (ready, w) = lpt_eval_phase(phase, base, use_ema);
             if ready && w > best_w {
                 best_w = w;
@@ -1056,7 +1107,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             }
             ring.add(slot0).write(best_ptr);
             ACTIVE_DYN_HOISTED.fetch_add(1, Ordering::AcqRel);
-            TLS_DYN_HOISTED.with(|c| c.set(true));
+            TLS_DYN_HOISTED_EPOCH.with(|c| c.set(wave_epoch));
             if !head_ready {
                 DYN_UNREADY_SKIP.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -2226,11 +2277,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
             }
         }
     }
-    if TLS_DYN_HOISTED.with(|c| c.replace(false)) {
-        let _ = ACTIVE_DYN_HOISTED.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-            Some(v.saturating_sub(1))
-        });
-    }
+    lpt_release_hoisted_slot();
     res
 }
 
@@ -2586,6 +2633,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
     match place(s, base, tls, threads) {
         Ok(replayed) => {
+            LPT_WORKERS.store(threads, Ordering::Release);
             install_lpt_scheduler(s, base);
             tracing::info!(
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
