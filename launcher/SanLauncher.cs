@@ -1681,12 +1681,12 @@ public class SanLauncherWindow : Window
 
         if (string.Equals(fsrVersion, "4", StringComparison.OrdinalIgnoreCase))
         {
-            detail = "Pinned via LARP_FSR_VERSION=4 (Upscaler DLL " + (string.IsNullOrEmpty(dllVerStr) ? "4.x" : dllVerStr) + ")";
+            detail = "Pinned to FSR 4 (Upscaler DLL " + (string.IsNullOrEmpty(dllVerStr) ? "4.x" : dllVerStr) + ")";
             return "AMD FSR 4 (Pinned)";
         }
         if (string.Equals(fsrVersion, "3.1", StringComparison.OrdinalIgnoreCase))
         {
-            detail = "Pinned via LARP_FSR_VERSION=3.1 (Upscaler DLL " + (string.IsNullOrEmpty(dllVerStr) ? "3.1" : dllVerStr) + ")";
+            detail = "Pinned to FSR 3.1 (Upscaler DLL " + (string.IsNullOrEmpty(dllVerStr) ? "3.1" : dllVerStr) + ")";
             return "AMD FSR 3.1 (Pinned)";
         }
         if (major >= 4 && IsRdna4Gpu())
@@ -1696,7 +1696,7 @@ public class SanLauncherWindow : Window
         }
         if (IsRdna2Gpu())
         {
-            detail = "RDNA 2 (RX 6000) guardrail: FSR 3.1 + LARP_HEAP_FIRST_LANE=1 + LARP_COMPILER_GUARD=1";
+            detail = "RDNA 2 (RX 6000) guardrail: FSR 3.1 + safe shader compiler mode";
             return "AMD FSR 3.1 (RDNA 2 Safe)";
         }
         if (IsRdna3Gpu())
@@ -4263,7 +4263,7 @@ public class SanLauncherWindow : Window
         Grid gpuGrid = new Grid { Margin = new Thickness(0, 8, 0, 4) };
         gpuGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         gpuGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(290) });
-        TextBlock gpuLab = new TextBlock { Text = "Graphics Adapter (D3D12 / LARP_ADAPTER)", FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+        TextBlock gpuLab = new TextBlock { Text = "Graphics Adapter (DirectX 12)", FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
         gpuLab.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
         gpuGrid.Children.Add(gpuLab);
         cmbSetupAdapter = MakeCombo(BuildAdapterChoices());
@@ -4283,7 +4283,7 @@ public class SanLauncherWindow : Window
         Grid thGrid = new Grid { Margin = new Thickness(0, 6, 0, 10) };
         thGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         thGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(195) });
-        TextBlock thLab = new TextBlock { Text = "Shader Compile Threads (LARP_PRELOAD_THREADS)", FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+        TextBlock thLab = new TextBlock { Text = "Shader Compile Threads", FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
         thLab.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
         thGrid.Children.Add(thLab);
         cmbSetupThreads = MakeCombo(PreloadThreadChoices);
@@ -4699,7 +4699,7 @@ public class SanLauncherWindow : Window
                     dispCard.Children.Add(MakeTitledComboRow(
                         "Frame Rate Cap",
                         "Limits maximum frame rate for steadier frame times.",
-                        "Env: LARP_FRAME_RATE",
+                        "Caps maximum frame rate at launch.",
                         (object[])FpsChoices,
                         fpsCap,
                         delegate(string v) { fpsCap = v; SaveLauncherConfig(); RefreshAll(); }));
@@ -4710,7 +4710,7 @@ public class SanLauncherWindow : Window
                     dispCard.Children.Add(MakeTitledComboRow(
                         "Startup Display Mode",
                         "Window presentation mode when the game launches.",
-                        "Env: LARP_DISPLAY_MODE",
+                        "Controls whether the game starts in Borderless, Windowed, or Fullscreen mode.",
                         new object[] { new ComboChoice("borderless", "Borderless Fullscreen"), new ComboChoice("windowed", "Windowed"), new ComboChoice("fullscreen", "Fullscreen") },
                         displayMode,
                         delegate(string v) { displayMode = v; SaveLauncherConfig(); }));
@@ -4721,7 +4721,7 @@ public class SanLauncherWindow : Window
                     dispCard.Children.Add(MakeTitledToggleRow(
                         "Hardware Ray Tracing",
                         "Enables hardware-accelerated ray-traced lighting and shadows on supported GPUs.",
-                        "Env: LARP_HW_RT",
+                        "Uses your GPU's hardware ray-tracing cores when supported.",
                         hwRt,
                         delegate(bool b) { hwRt = b; SaveLauncherConfig(); RefreshAll(); }));
                     dispCount++;
@@ -4743,7 +4743,7 @@ public class SanLauncherWindow : Window
                     dispCard.Children.Add(MakeTitledComboRow(
                         "FSR Version",
                         "Choose FSR 3.1 (RDNA 2/3 safe) or FSR 4 (RDNA 4 / ML upscaling) or Auto.",
-                        "Env: LARP_FSR_VERSION / LARP_FSR_FG_VERSION",
+                        "Selects AMD FSR 3.1 or FSR 4 for upscaling and FSR frame generation.",
                         new object[]
                         {
                             new ComboChoice("auto", "Auto (FSR 4 on RDNA 4, FSR 3.1 on RDNA 2/3)"),
@@ -4760,7 +4760,7 @@ public class SanLauncherWindow : Window
                     dispCard.Children.Add(MakeTitledToggleRow(
                         "Native HDR10",
                         "Outputs native 10-bit HDR10 when Windows HDR is active.",
-                        "settings.ini: hdr / Env: LARP_HDR",
+                        "Enables native 10-bit HDR10 output when Windows HDR is turned on.",
                         hdrEnabled,
                         delegate(bool b)
                         {
@@ -4773,14 +4773,14 @@ public class SanLauncherWindow : Window
                     dispCard.Children.Add(MakeTitledComboRow(
                         "HDR Paper White (nits)",
                         "UI/HUD brightness on HDR10 displays (settings.ini: hdr_paper_white).",
-                        "settings.ini: hdr_paper_white / Env: LARP_HDR_PAPER_WHITE",
+                        "Controls UI and HUD brightness in HDR10 mode.",
                         new object[] { "default", "80", "100", "120", "150", "203", "250", "300", "400", "500" },
                         GetF10Value("hdr_paper_white"),
                         delegate(string v) { SetF10Value("hdr_paper_white", v); }));
                     dispCard.Children.Add(MakeTitledComboRow(
                         "HDR Peak Brightness (nits)",
                         "Display peak nits reported for HDR tone mapping (settings.ini: hdr_peak_nits).",
-                        "settings.ini: hdr_peak_nits / Env: LARP_HDR_MAX_NITS",
+                        "Sets the display peak brightness reported for HDR tone mapping.",
                         new object[] { "default", "400", "600", "800", "1000", "1500", "2000", "4000" },
                         GetF10Value("hdr_peak_nits"),
                         delegate(string v) { SetF10Value("hdr_peak_nits", v); }));
@@ -4826,7 +4826,7 @@ public class SanLauncherWindow : Window
                     dispCard.Children.Add(MakeTitledToggleRow(
                         "Smooth Frame Pacing",
                         "Evens out frame presentation intervals to reduce micro-stutter.",
-                        "Env: LARP_EVEN_PACING",
+                        "Reduces frame-time jitter by pacing frame presentation evenly.",
                         evenPacing,
                         delegate(bool b) { evenPacing = b; SaveLauncherConfig(); RefreshAll(); }));
                     dispCount++;
@@ -4989,7 +4989,7 @@ public class SanLauncherWindow : Window
                     advInner.Children.Add(MakeTitledComboRow(
                         "Dynamic VRAM Governor",
                         "Auto enables dynamic VRAM management on <=10.5 GiB GPUs to prevent OOM crashes.",
-                        "Env: LARP_DYNAMIC_VRAM (Auto = unset, On = 1, Off = 0)",
+                        "Automatically scales texture streaming under tight VRAM budgets.",
                         new object[]
                         {
                             new ComboChoice("Auto", "Auto (<=10.5 GB GPUs)"),
@@ -5016,7 +5016,7 @@ public class SanLauncherWindow : Window
                     advInner.Children.Add(MakeTitledComboRow(
                         "Shader Compile Threads",
                         "Controls CPU concurrency during shader precompilation and warmup.",
-                        "Env: LARP_PRELOAD_THREADS",
+                        "Limits or maximizes CPU threads used when compiling shaders.",
                         (object[])PreloadThreadChoices,
                         preloadThreads,
                         delegate(string v) { preloadThreads = v; SaveLauncherConfig(); RefreshAll(); }));
@@ -5027,7 +5027,7 @@ public class SanLauncherWindow : Window
                     advInner.Children.Add(MakeTitledComboRow(
                         "PSO Wait Limit",
                         "Maximum milliseconds to wait for a missing pipeline state before deferring.",
-                        "Env: LARP_PIPELINE_WAIT_MS",
+                        "Caps how long a frame waits for a new shader pipeline before deferring.",
                         new object[] { new ComboChoice("1", "1 ms (Recommended)"), new ComboChoice("8", "8 ms"), new ComboChoice("0", "0 ms (Unset)") },
                         psoWait,
                         delegate(string v) { psoWait = v; SaveLauncherConfig(); RefreshAll(); }));
@@ -5038,7 +5038,7 @@ public class SanLauncherWindow : Window
                     advInner.Children.Add(MakeTitledToggleRow(
                         "Precompile Pipelines Before Menu",
                         "Holds startup until queued pipelines finish compiling to reduce in-world stutter.",
-                        "Env: LARP_PIPELINE_HOLD=all",
+                        "Waits for cached pipelines to finish compiling before entering gameplay.",
                         holdAll,
                         delegate(bool b) { holdAll = b; SaveLauncherConfig(); }));
                     advCount++;
@@ -5048,7 +5048,7 @@ public class SanLauncherWindow : Window
                     advInner.Children.Add(MakeTitledToggleRow(
                         "Async Shader Compile",
                         "Compiles newly encountered shaders on background threads during gameplay.",
-                        "Env: LARP_COMPILE_ASYNC",
+                        "Keeps frame times smooth by compiling new shaders asynchronously.",
                         asyncCompile,
                         delegate(bool b) { asyncCompile = b; SaveLauncherConfig(); }));
                     advCount++;
@@ -5058,7 +5058,7 @@ public class SanLauncherWindow : Window
                     advInner.Children.Add(MakeTitledToggleRow(
                         "Skip Empty Command Lists",
                         "Avoids submitting empty D3D12 command lists to reduce driver overhead.",
-                        "Env: LARP_SKIP_EMPTY_LISTS",
+                        "Skips no-op GPU command lists to save CPU submission overhead.",
                         skipEmpty,
                         delegate(bool b) { skipEmpty = b; SaveLauncherConfig(); }));
                     advCount++;
@@ -5068,7 +5068,7 @@ public class SanLauncherWindow : Window
                     advInner.Children.Add(MakeTitledComboRow(
                         "BVH Atomic Fences",
                         "Controls synchronization fences around ray-tracing acceleration structure builds.",
-                        "Env: LARP_BVH_FENCES",
+                        "Adjusts ray-tracing acceleration structure fence synchronization.",
                         new object[] { new ComboChoice("Auto", "Auto"), new ComboChoice("0", "Off (0)"), new ComboChoice("1", "On (1)") },
                         bvhFences,
                         delegate(string v) { bvhFences = v; SaveLauncherConfig(); }));
@@ -5079,7 +5079,7 @@ public class SanLauncherWindow : Window
                     advInner.Children.Add(MakeTitledToggleRow(
                         "Startup Performance Overlay",
                         "Shows the built-in performance overlay automatically when the game starts.",
-                        "Env: LARP_PERF_OVERLAY",
+                        "Opens the F9 performance overlay automatically at launch.",
                         perfOverlay,
                         delegate(bool b) { perfOverlay = b; SaveLauncherConfig(); }));
                     advCount++;
@@ -5089,7 +5089,7 @@ public class SanLauncherWindow : Window
                     advInner.Children.Add(MakeTitledToggleRow(
                         "GPU Crash Breadcrumbs (DRED)",
                         "Records D3D12 device-removed diagnostics to help identify GPU faults.",
-                        "Env: LARP_D3D12_DRED",
+                        "Off by default for maximum performance; enable only when diagnosing GPU crashes.",
                         dredEnabled,
                         delegate(bool b) { dredEnabled = b; SaveLauncherConfig(); }));
                     advCount++;
@@ -5099,7 +5099,7 @@ public class SanLauncherWindow : Window
                     advInner.Children.Add(MakeTitledToggleRow(
                         "Disable Title Watchdog",
                         "Disables the 30-second stall watchdog during slow shader builds or debugging.",
-                        "Env: LARP_TITLE_WATCHDOG=0",
+                        "Prevents the 30-second hang watchdog from terminating long stalls.",
                         disableWatchdog,
                         delegate(bool b) { disableWatchdog = b; SaveLauncherConfig(); }));
                     advCount++;
@@ -5109,7 +5109,7 @@ public class SanLauncherWindow : Window
                     advInner.Children.Add(MakeTitledToggleRow(
                         "Silence Startup Advisor",
                         "Suppresses non-critical startup configuration advisories in the console log.",
-                        "Env: LARP_NO_ADVISOR",
+                        "Hides non-critical startup hardware advisories from play.log.",
                         silentAdvisor,
                         delegate(bool b) { silentAdvisor = b; SaveLauncherConfig(); }));
                     advCount++;
@@ -5241,9 +5241,9 @@ public class SanLauncherWindow : Window
                 if (opt.Key == "upscaler" && !searching && category == "Picture")
                 {
                     f10Card.Children.Add(MakeTitledComboRow(
-                        "FSR Version (LARP_FSR_VERSION)",
+                        "FSR Version",
                         "Pin AMD FSR 3.1 or FSR 4 (RDNA 4) for upscaling and FSR frame generation.",
-                        "Env: LARP_FSR_VERSION / LARP_FSR_FG_VERSION",
+                        "Selects AMD FSR 3.1 or FSR 4 for upscaling and FSR frame generation.",
                         new object[]
                         {
                             new ComboChoice("auto", "Auto (FSR 4 on RDNA 4, FSR 3.1 on RDNA 2/3)"),
@@ -5259,8 +5259,8 @@ public class SanLauncherWindow : Window
                 {
                     f10Card.Children.Add(MakeTitledToggleRow(
                         "Anti-Lag 2 Frame Gen Signals (Opt-In)",
-                        "Keeps Anti-Lag 2 active while Frame Generation runs (LARP_ANTILAG2_FG=1). Default OFF — may trigger driver pacer clamping on some setups.",
-                        "Env: LARP_ANTILAG2_FG (default OFF)",
+                        "Keeps Anti-Lag 2 active while Frame Generation runs. Default OFF — may trigger driver pacer clamping on some setups.",
+                        "Opt-in only (default OFF): pairs Anti-Lag 2 signals with Frame Generation.",
                         antiLag2Fg,
                         delegate(bool b) { antiLag2Fg = b; SaveLauncherConfig(); }));
                     f10Count++;
@@ -5426,7 +5426,7 @@ public class SanLauncherWindow : Window
                     pnlPlayStatusPills.Children.Add(MakeStatusPill(
                         "RDNA 2 Safe Mode",
                         "WarnSoft", "WarnAmber", "WarnAmber",
-                        "Active automatically for RX 6000 (RDNA 2): uses FSR 3.1 with LARP_HEAP_FIRST_LANE=1 and LARP_COMPILER_GUARD=1 for stability."));
+                        "Active automatically for RX 6000 (RDNA 2): uses FSR 3.1 and safe shader compiler mode for stability."));
                 }
                 else if (IsRdna3Gpu())
                 {
@@ -5441,7 +5441,7 @@ public class SanLauncherWindow : Window
                     pnlPlayStatusPills.Children.Add(MakeStatusPill(
                         "Intel Arc Safe",
                         "WarnSoft", "WarnAmber", "WarnAmber",
-                        "Active automatically for Intel GPUs: sets LARP_NATIVE_WAVE32=0 to prevent shader GRF register spilling."));
+                        "Active automatically for Intel GPUs: disables native Wave32 to prevent shader register spilling."));
                 }
 
                 bool vramGovActive = string.Equals(dynamicVram, "On", StringComparison.OrdinalIgnoreCase) ||
@@ -5449,7 +5449,7 @@ public class SanLauncherWindow : Window
                 if (vramGovActive)
                 {
                     string vramTip = string.Equals(dynamicVram, "On", StringComparison.OrdinalIgnoreCase)
-                        ? "Dynamic VRAM Governor is forced On (LARP_DYNAMIC_VRAM=1)."
+                        ? "Dynamic VRAM Governor is forced On."
                         : "Auto VRAM Governor will engage automatically because detected VRAM is <=10.5 GiB.";
                     pnlPlayStatusPills.Children.Add(MakeStatusPill(
                         "Auto VRAM Governor",
@@ -6864,7 +6864,7 @@ public class SanLauncherWindow : Window
             }
 
             if (txtWarmupLog != null) txtWarmupLog.Clear();
-            AppendWarmupLog("Starting shader & pipeline warmup (LARP_PIPELINE_HOLD=all, threads=" + preloadThreads + ")...");
+            AppendWarmupLog("Starting shader & pipeline warmup (full pipeline cache, threads=" + preloadThreads + ")...");
             SetWarmupUiState(true, "Pipelines completed: 0 / " + listedTarget.ToString("N0", CultureInfo.InvariantCulture) + " (0%)  \u2022  Elapsed: 00:00", "ETA: Calculating...", 0, "FgPrimary");
             SetStatusText(lblPlayFeedback, "Warming up shaders & pipelines...", "WarnAmber");
             SetStatusText(lblSetupFeedback, "Warming up shaders & pipelines...", "WarnAmber");
