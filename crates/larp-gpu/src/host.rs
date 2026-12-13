@@ -14366,7 +14366,8 @@ fn buffers() -> u32 {
             }
         }
     });
-    resolve_swap_buffers(override_count, crate::dlssfg::active_or_asked())
+    let count = resolve_swap_buffers(override_count, crate::dlssfg::active_or_asked());
+    crate::xefg::ensure_min_buffers(count, crate::xefg::is_requested() || crate::xefg::presents())
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -14389,8 +14390,21 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
+/// Drops after `Presenter::swap_chain` so Intel's proxy swapchain COM reference is released
+/// before `xefgSwapChainDestroy` / `xellDestroyContext` run.
+struct XefgShutdownGuard;
+
+impl Drop for XefgShutdownGuard {
+    fn drop(&mut self) {
+        if crate::xefg::presents() {
+            crate::xefg::shutdown();
+        }
+    }
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    _xefg_guard: XefgShutdownGuard,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -14402,6 +14416,14 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        if crate::xefg::presents() {
+            settle_now(WHY_SYNC);
+        }
+    }
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -15037,6 +15059,7 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::xefg::before_resize();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -15360,6 +15383,7 @@ impl Host {
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                _xefg_guard: XefgShutdownGuard,
                 width,
                 height,
                 format,

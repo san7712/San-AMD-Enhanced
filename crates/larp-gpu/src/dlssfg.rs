@@ -287,7 +287,7 @@ pub fn status() -> String {
             None => "XeSS Frame Generation waiting for inputs".into(),
         };
     }
-    if xess_named() {
+    if xess_named() && (asked() != 0 || crate::xefg::by_variable()) {
         return crate::xefg::why_not_live();
     }
     let asked = asked();
@@ -366,7 +366,10 @@ pub fn generated_each() -> u32 {
 
 /// True when frame generation is requested or currently running (including XeFG).
 pub(crate) fn active_or_asked() -> bool {
-    ASKED.load(Relaxed) != 0 || GENERATED_EACH.load(Relaxed) != 0 || crate::xefg::presents()
+    ASKED.load(Relaxed) != 0
+        || GENERATED_EACH.load(Relaxed) != 0
+        || crate::xefg::is_requested()
+        || crate::xefg::presents()
 }
 
 /// The generator that generates now.
