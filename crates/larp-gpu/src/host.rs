@@ -8485,6 +8485,7 @@ impl Host {
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
+        crate::mips::prepare_burst(&ops);
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
@@ -8673,16 +8674,14 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
-        for (handle, hosted) in &shows {
+        for (_, hosted) in &shows {
             hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
         }
+        crate::texevents::handles_sent(&shows);
+        let handles: Vec<u64> = shows.into_iter().map(|(h, _)| h).collect();
+        // A loaded handle's upload is on the queue ahead of anything
+        // sent from here on (`crate::mips::level_image`).
+        crate::mips::sent(&handles);
         keep_small(number, (lease, list), Vec::new());
         if !crate::perf_flags::wddm_batch() {
             self.card_sent(crate::queues::GRAPHICS);
@@ -8693,7 +8692,6 @@ impl Host {
         }
         drop(seen);
         drop(ops);
-        let handles: Vec<u64> = shows.into_iter().map(|(h, _)| h).collect();
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
         for slot in slots {

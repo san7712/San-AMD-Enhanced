@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -572,6 +572,111 @@ pub(crate) fn take() -> Vec<Op> {
     let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
     OPS_PENDING.store(false, std::sync::atomic::Ordering::Relaxed);
     std::mem::take(&mut *q)
+}
+
+/// Bounded worker queue for parallel pre-creation during large mip bursts.
+struct BurstHelper {
+    to: std::sync::mpsc::SyncSender<Vec<Arc<Hosted>>>,
+    stop_said: std::sync::atomic::AtomicBool,
+}
+
+impl BurstHelper {
+    fn start(name: &'static str) -> Option<Self> {
+        let (to, from) = std::sync::mpsc::sync_channel::<Vec<Arc<Hosted>>>(1);
+        let run = move || {
+            larp_tracy::thread_name(name);
+            let mut panics = 0u64;
+            while let Ok(batch) = from.recv() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    for h in batch {
+                        let _ = h.texture(crate::texevents::Maker::Drain);
+                    }
+                }))
+                .is_err()
+                {
+                    panics += 1;
+                    if panics == 1 {
+                        tracing::error!("{name}: its work panicked; it goes on with the next (said once)");
+                    }
+                }
+            }
+        };
+        match std::thread::Builder::new().name(name.into()).spawn(run) {
+            Ok(_) => Some(Self { to, stop_said: Default::default() }),
+            Err(e) => {
+                tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
+                None
+            }
+        }
+    }
+
+    fn give(&self, batch: Vec<Arc<Hosted>>) {
+        if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = self.to.try_send(batch)
+            && !self.stop_said.swap(true, Relaxed)
+        {
+            tracing::error!("larp-mips-burst: its thread stopped: its work is left undone from here on (said once)");
+        }
+    }
+}
+
+/// Help the drain resolve large bursts without waiting for a single
+/// worker to create every texture. The drain visits ops front to back,
+/// so the helpers work from the back. Hosted::texture uses a OnceLock.
+/// The drain still resolves every reference and owns the command order.
+/// Adapted from larpcity/larp#5698.
+pub(crate) fn prepare_burst(ops: &[Op]) {
+    const MIN_BATCH: usize = 64;
+    if ops.len() < MIN_BATCH {
+        return;
+    }
+    let mut seen = crate::host::FastSet::default();
+    let mut pending = Vec::new();
+    let mut note = |h: &Arc<Hosted>| {
+        if h.made().is_none() && !h.unmade() && seen.insert(Arc::as_ptr(h) as usize) {
+            pending.push(h.clone());
+        }
+    };
+    for op in ops.iter().rev() {
+        match op {
+            Op::Copy { from, into, .. } => {
+                note(into);
+                note(from);
+            }
+            Op::Upload { into, .. } => note(into),
+            Op::Shows { hosted, .. } => note(hosted),
+        }
+    }
+    if pending.len() < MIN_BATCH {
+        return;
+    }
+
+    // One bounded queue per helper. On a small CPU, a full queue or a
+    // failed thread start, normal inline resolution covers the remainder.
+    static HELPERS: OnceLock<Vec<BurstHelper>> = OnceLock::new();
+    let helpers = HELPERS.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        (0..burst_workers(cpus))
+            .filter_map(|_| BurstHelper::start("larp-mips-burst"))
+            .collect()
+    });
+    let share = pending.len().div_ceil(helpers.len() + 1);
+    for (helper, chunk) in helpers.iter().zip(pending.chunks(share)) {
+        helper.give(chunk.to_vec());
+    }
+}
+
+fn burst_workers(cpus: usize) -> usize {
+    (cpus / 2).saturating_sub(1).min(3)
+}
+
+#[test]
+fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
+    assert_eq!(burst_workers(1), 0);
+    assert_eq!(burst_workers(2), 0);
+    assert_eq!(burst_workers(4), 1);
+    assert_eq!(burst_workers(6), 2);
+    assert_eq!(burst_workers(12), 3);
+    assert_eq!(burst_workers(64), 3);
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1979,6 +2084,8 @@ pub struct Loaded {
     /// chunks are read before its place), and their size.
     pub memory: usize,
     pub size: u64,
+    /// Maximum prefix the title's CPU row reader can address for this width.
+    pub row_prefix_len: usize,
 }
 
 /// A loaded handle's own part of its record.
@@ -1991,11 +2098,22 @@ struct Loading {
     /// The layer's resource objects at the handle that live
     /// (`crate::resource` `at_handle`).
     objects: u32,
+    /// Original placed bytes (including padding), or a later reconstruction.
+    row_prefix: Option<Arc<[u8]>>,
+    /// Detect an object published and released during a readback.
+    row_epoch: u64,
     /// Its upload while the drain has not sent it ([`sent`]): where
     /// [`level_image`] reads its levels; and whether the drain has sent its
     /// upload and exchange (its texture is in its resting state from then).
     unsent: Option<Unsent>,
     sent: bool,
+}
+
+impl Loading {
+    fn invalidate_rows(&mut self) {
+        self.row_prefix = None;
+        self.row_epoch = self.row_epoch.wrapping_add(1);
+    }
 }
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
@@ -2032,6 +2150,14 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
     let texture = l.texture;
+    let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
+        &[]
+    } else {
+        // SAFETY: the title's storage read filled this range before placement.
+        unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) }
+    };
+    let prefix_len = l.row_prefix_len.min(bytes.len());
+    let row_prefix = (prefix_len != 0).then(|| Arc::from(&bytes[..prefix_len]));
     let range = Range {
         kind: Kind::Whole,
         texinfo: l.texture,
@@ -2055,15 +2181,19 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading {
+            field: false,
+            told: false,
+            objects: 0,
+            row_prefix,
+            row_epoch: 0,
+            unsent: None,
+            sent: false,
+        })),
     };
     let mut ops = Vec::new();
     match (&shape, &hosted) {
-        (Some(shape), Some(hosted)) if l.memory != 0 && l.size != 0 => {
-            // SAFETY: the texture's bytes, which the title's own constructor
-            // gave the card as its memory: committed and readable, written
-            // by the storage read before the place.
-            let bytes = unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
+        (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let _ = hosted.texture(crate::texevents::Maker::Thread);
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
@@ -2233,6 +2363,15 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
     // so it lives meanwhile).
     match hosted.texture(crate::texevents::Maker::Slot) {
         Some(texture) => {
+            // The reference acquired above pins the record. Invalidate before
+            // publishing the object, even if it starts in a read-only layout.
+            with_mips(|m| {
+                if let Ok(r) = record(m, handle)
+                    && let Some(l) = r.loaded.as_mut()
+                {
+                    l.invalidate_rows();
+                }
+            });
             add(OBJECTS_MADE, 1);
             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
         }
@@ -2338,17 +2477,21 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// The drain sent the uploads queued ahead of `handle`'s exchange
-/// (`Host::mips_send`, after its list is on the graphics queue): a loaded
-/// handle's levels are read on the card from here on ([`level_image`]),
-/// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
+/// Uploaded levels can be read on the card after their command list
+/// is submitted. Apply the exchanges in order under one lock per batch
+/// (larpcity/larp#5698), without deferring a mark past a later upload.
+pub(crate) fn sent(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
     with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+        for &handle in handles {
+            if let Ok(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                l.unsent = None;
+                l.sent = true;
+            }
         }
     });
 }
@@ -2363,37 +2506,33 @@ pub(crate) fn sent(handle: u64) {
 /// None, with the premise said: not a live loaded handle, a texture with a
 /// resource object (its state is the title's lists'), a level not held.
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
+    read_level(handle, level, false).ok()
+}
+
+/// Row reconstruction needs the failure reason for its per-handle warning.
+/// Other CPU readers only need the existing per-kind diagnostic.
+fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
         Image(CpuImage),
         Card(Arc<Hosted>, Plan),
     }
     let got = with_mips(|m| {
-        let r = match record(m, handle) {
-            Ok(r) => r,
-            Err(kind) => {
-                premise(kind, || format!("level_image({handle:#x}, {level})"));
-                return None;
-            }
-        };
+        let r = record(m, handle).map_err(|kind| unread(kind, detail, || format!("level_image({handle:#x}, {level})")))?;
         let texinfo = r.range.texinfo;
         let Some(l) = r.loaded.as_ref() else {
-            premise(OTHER_KIND, || format!("level_image({handle:#x}, {level}) of a mip handle"));
-            return None;
+            return Err(unread(OTHER_KIND, detail, || format!("level_image({handle:#x}, {level}) of a mip handle")));
         };
         if l.objects > 0 {
-            premise(READ_OBJECT, || {
+            return Err(unread(READ_OBJECT, detail, || {
                 format!("level {level} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object")
-            });
-            return None;
+            }));
         }
         let Some((_, shape, hosted)) = r.shown.clone() else {
-            premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
-            return None;
+            return Err(unread(NOT_READ, detail, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture")));
         };
         let Some(plan) = plan(&shape, &hosted, level) else {
-            premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
-            return None;
+            return Err(unread(NOT_READ, detail, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it")));
         };
         match &l.unsent {
             Some(u) => {
@@ -2401,10 +2540,9 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                 let mut at = Vec::with_capacity(plan.parts.len());
                 for &(sub, _) in &plan.parts {
                     let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
-                        premise(NOT_READ, || {
+                        return Err(unread(NOT_READ, detail, || {
                             format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
-                        });
-                        return None;
+                        }));
                     };
                     at.push((sub, f));
                 }
@@ -2412,53 +2550,74 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                 // (the buffer is kept under the lock held here).
                 let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
                 add(IMAGES_UPLOAD, 1);
-                Some(Got::Image(plan.image(bytes)))
+                Ok(Got::Image(plan.image(bytes)))
             }
-            None if l.sent => Some(Got::Card(hosted, plan)),
-            None => {
-                premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"));
-                None
-            }
+            None if l.sent => Ok(Got::Card(hosted, plan)),
+            None => Err(unread(NOT_READ, detail, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"))),
         }
     })?;
     let (hosted, plan) = match got {
-        Got::Image(image) => return Some(image),
+        Got::Image(image) => return Ok(image),
         Got::Card(hosted, plan) => (hosted, plan),
     };
     let began = std::time::Instant::now();
-    let read = crate::host::host()
-        .zip(hosted.made())
-        .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+    let host = crate::host::host();
+    let texture = hosted.made();
+    let read = host.zip(texture).and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
-        premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
-        return None;
+        let cause = if host.is_none() {
+            "there is no host"
+        } else if texture.is_none() && hosted.unmade() {
+            "host texture creation failed"
+        } else if texture.is_none() {
+            "its texture is not made"
+        } else {
+            "the copy or its wait failed"
+        };
+        return Err(unread(NOT_READ, detail, || {
+            format!("level {level} of loaded handle {handle:#x} could not be read back from the card ({cause})")
+        }));
     };
     add(IMAGES_CARD, 1);
     // SAFETY: the read-back buffer's bytes hold each footprint.
     let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
-    Some(plan.image(bytes))
+    Ok(plan.image(bytes))
 }
 
-/// The first `len` bytes of loaded handle `handle`'s memory as the title
-/// placed them (fewer where the texture is smaller), for title code that
-/// reads a texture's memory itself, with no layout object (`apps/larp`
-/// `mips.rs` `rows_from_memory`): the plain images ([`level_image`]) of the
-/// levels that begin there, each put back by the layout the bytes came in
-/// (`larp_formats::texture::Layout::tile`). What the layout leaves
-/// between levels is zero. None, with the premise said: not a live loaded
-/// handle, a level's image not to be had, a layout with no address for an
-/// element.
-pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
-    let _zone = larp_tracy::zone!("mips: a loaded texture's memory rebuilt");
-    let layout = with_mips(|m| match record(m, handle) {
-        Ok(r) if r.loaded.is_some() => r.shown.as_ref().map(|(_, shape, _)| shape.layout().clone()),
-        _ => None,
-    });
-    let Some(layout) = layout else {
-        premise(NOT_READ, || format!("the memory of loaded handle {handle:#x} asked for: it has no texture"));
-        return None;
+/// The start of a loaded texture's memory for the linear CPU row reader.
+/// A short placement can still contain a complete row terminated early.
+/// Otherwise, if the prefix is unavailable, rebuild the requested levels
+/// with their original layout. Only successful reads are cached.
+pub fn memory_start(handle: u64, len: usize) -> Result<Arc<[u8]>, String> {
+    enum Source {
+        Saved(Arc<[u8]>),
+        Rebuild(Arc<Shape>, u64),
+    }
+    let source = with_mips(|m| {
+        let r = record(m, handle).map_err(|kind| unread(kind, true, || format!("reading rows of handle {handle:#x}")))?;
+        let Some(l) = &r.loaded else {
+            return Err(unread(OTHER_KIND, true, || format!("reading rows of mip handle {handle:#x}")));
+        };
+        if let Some(bytes) = &l.row_prefix
+            && bytes.len() >= len.min(r.range.size as usize)
+        {
+            return Ok(Source::Saved(bytes.clone()));
+        }
+        if l.objects > 0 {
+            return Err(unread(READ_OBJECT, true, || format!("loaded handle {handle:#x} has a resource object")));
+        }
+        let Some((_, shape, _)) = &r.shown else {
+            return Err(unread(NOT_READ, true, || format!("loaded handle {handle:#x} has no texture")));
+        };
+        Ok(Source::Rebuild(shape.clone(), l.row_epoch))
+    })?;
+    let (shape, epoch) = match source {
+        Source::Saved(bytes) => return Ok(bytes),
+        Source::Rebuild(shape, epoch) => (shape, epoch),
     };
+    let _zone = larp_tracy::zone!("mips: a loaded texture's memory rebuilt");
+    let layout = shape.layout();
     let len = len.min(layout.size as usize);
     let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
     let slices = if three_d { 1 } else { layout.slices };
@@ -2466,26 +2625,39 @@ pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
     for level in 0..layout.desc.mips.min(layout.mips.len() as u32) {
         let mut image = None;
         for slice in 0..slices {
-            if place(&layout, level, slice).0 >= len as u64 {
+            if place(layout, level, slice).0 >= len as u64 {
                 continue;
             }
-            if image.is_none() {
-                image = Some(level_image(handle, level)?);
-            }
-            let i = image.as_ref()?;
+            let i: &CpuImage = match image {
+                Some(ref i) => i,
+                None => image.insert(read_level(handle, level, true)?),
+            };
             let slice_bytes = i.row_bytes as usize * i.rows as usize;
             let rows = if three_d { i.bytes.get(..) } else { i.bytes.get(slice as usize * slice_bytes..) };
             let put = rows.map(|rows| layout.tile(&mut tiled, level, slice, rows, i.row_bytes as usize, slice_bytes));
             if !matches!(put, Some(Ok(()))) {
-                premise(NOT_READ, || {
+                return Err(unread(NOT_READ, true, || {
                     format!("the memory of loaded handle {handle:#x} asked for: level {level} of slice {slice} is not put back by its layout ({put:?})")
-                });
-                return None;
+                }));
             }
         }
     }
-    tiled.truncate(len);
-    Some(tiled)
+    let bytes: Arc<[u8]> = Arc::from(&tiled[..len]);
+    // Readback ran without the handles' lock. Never repopulate the cache
+    // if an object could have changed the texture in the meantime.
+    with_mips(|m| {
+        let r = record(m, handle).map_err(|kind| unread(kind, true, || format!("finishing row read of handle {handle:#x}")))?;
+        let Some(l) = &mut r.loaded else {
+            return Err(unread(OTHER_KIND, true, || format!("finishing row read of mip handle {handle:#x}")));
+        };
+        if l.row_epoch != epoch {
+            return Err(unread(READ_OBJECT, true, || format!("loaded handle {handle:#x} changed during row readback")));
+        }
+        if l.row_prefix.as_ref().is_none_or(|old| old.len() < bytes.len()) {
+            l.row_prefix = Some(bytes.clone());
+        }
+        Ok(bytes)
+    })
 }
 
 /// A level's subresources, one per slice, and their footprints packed in a
@@ -2709,6 +2881,19 @@ fn premise(kind: usize, what: impl FnOnce() -> String) {
     }
 }
 
+/// Always count and report the premise. Format repeated failures only
+/// when the caller needs the reason for a specific handle.
+fn unread(kind: usize, detail: bool, what: impl FnOnce() -> String) -> String {
+    if !detail {
+        premise(kind, what);
+        return String::new();
+    }
+    let what = what();
+    let whole = format!("{}: {what}", PREMISE_NAMES[kind]);
+    premise(kind, || what);
+    whole
+}
+
 // Per-frame counts (diagnostics builds).
 const HANDED_WHOLE: usize = 0;
 const HANDED_IN_PLACE: usize = 1;
@@ -2881,5 +3066,45 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+
+    #[test]
+    fn an_object_invalidates_saved_bytes_even_after_release() {
+        let bytes = [42u8; 32];
+        let handle = hand_out_loaded(&Loaded {
+            texture: 0,
+            desc: [0; 14],
+            memory: bytes.as_ptr() as usize,
+            size: bytes.len() as u64,
+            row_prefix_len: bytes.len(),
+        });
+        field_names(handle, true);
+        let held = memory_start(handle, bytes.len()).unwrap();
+        // Simulate publication without requiring a D3D device.
+        with_mips(|m| {
+            let l = record(m, handle).unwrap().loaded.as_mut().unwrap();
+            l.objects += 1;
+            l.invalidate_rows();
+        });
+        let why = memory_start(handle, bytes.len()).unwrap_err();
+        assert!(why.starts_with(PREMISE_NAMES[READ_OBJECT]), "{why}");
+        object_gone(handle);
+        let why = memory_start(handle, bytes.len()).unwrap_err();
+        assert!(why.contains("no texture"), "{why}");
+        field_names(handle, false);
+        assert_eq!(&*held, &bytes);
+    }
+
+    #[test]
+    fn an_unknown_handle_reports_its_address_and_reason() {
+        let why = memory_start(0x1234, 64).expect_err("no handle");
+        assert!(why.starts_with(PREMISE_NAMES[UNKNOWN]), "{why}");
+        assert!(why.contains("0x1234"), "{why}");
+        assert!(level_image(0x1234, 0).is_none());
     }
 }
