@@ -168,6 +168,9 @@ public class SanLauncherWindow : Window
         }
     }
 
+    private const double MinRecommendedPagefileGb = 16.0;
+    private const double MinRecommendedAvailCommitGb = 8.0;
+
     private const string DefaultAppVersion = "1.3.0";
 
     private readonly string baseDir;
@@ -203,6 +206,12 @@ public class SanLauncherWindow : Window
     private string streamBudget = "Auto";
     private string promptStyle = "auto";
     private string controlsMode = "auto";
+    private string inputMode = "auto"; // "auto", "kbm", "xbox", "playstation"
+    private string controlsIniCustomPath = "";
+    private string dsTriggers = "0"; // "0"=Off, "1"=Weak, "2"=Medium, "3"=Strong
+    private string dsLightbar = "dynamic"; // "dynamic" or 6-hex-digit RGB
+    private string fsrVersion = "auto"; // "auto", "3.1", "4"
+    private bool antiLag2Fg = false; // opt-in LARP_ANTILAG2_FG (default OFF)
     private string bvhFences = "Auto";
     private bool hwRt = true;
     private bool hdrEnabled = false;
@@ -294,6 +303,8 @@ public class SanLauncherWindow : Window
     private WrapPanel pnlPlayStatusPills;
     private Border cardPlayUpdateBanner;
     private TextBlock lblPlayUpdateBannerText;
+    private Border cardPlayPagefileBanner;
+    private TextBlock lblPlayPagefileBannerText;
     private readonly List<Button> playConsoleBtns = new List<Button>();
     private readonly List<Button> playRtBtns = new List<Button>();
     private ComboBox cmbQuickRes;
@@ -339,6 +350,11 @@ public class SanLauncherWindow : Window
     private TextBlock lblSaveStatus;
     private TextBlock lblBackupCount;
     private TextBlock lblSaveFeedback;
+
+    // Input page controls
+    private readonly Dictionary<string, Button> inputModeBtns = new Dictionary<string, Button>(StringComparer.OrdinalIgnoreCase);
+    private StackPanel pnlInputDynamic;
+    private TextBlock lblInputEnvPreview;
 
     // Settings page controls
     private readonly Dictionary<string, Button> settingsCatBtns = new Dictionary<string, Button>();
@@ -398,9 +414,15 @@ public class SanLauncherWindow : Window
         new F10Option("picture", "upscaler_sharpening", "Picture", "Upscaler Sharpening", new string[] { "default", "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1" }),
         new F10Option("picture", "exposure", "Picture", "Exposure (EV)", new string[] { "default", "-2.0", "-1.5", "-1.0", "-0.75", "-0.5", "-0.25", "0.0", "+0.25", "+0.5", "+0.75", "+1.0", "+1.5", "+2.0" }),
         new F10Option("picture", "borderless", "Picture", "Borderless Fullscreen (F10)", OffOn),
+        new F10Option("picture", "hdr", "Picture", "HDR10 Output", OffOn),
+        new F10Option("picture", "hdr_paper_white", "Picture", "HDR Paper White (nits)", new string[] { "default", "80", "100", "120", "150", "203", "250", "300", "400", "500" }),
+        new F10Option("picture", "hdr_peak_nits", "Picture", "HDR Peak Brightness (nits)", new string[] { "default", "400", "600", "800", "1000", "1500", "2000", "4000" }),
         new F10Option("picture", "first_person", "Picture", "First-Person View (F7)", OffOn),
         new F10Option("picture", "darner_mouse", "Picture", "Mouse & Keyboard (Darner)", OffOn),
         new F10Option("picture", "weather_fix", "Picture", "Dynamic Weather Fix (Experimental)", OffOn),
+        new F10Option("picture", "vignette", "Picture", "ScreenFX: Vignette", OffOn),
+        new F10Option("picture", "film_grain", "Picture", "ScreenFX: Film Grain", OffOn),
+        new F10Option("picture", "lens_flares", "Picture", "ScreenFX: Lens Flares", OffOn),
         new F10Option("picture", "scaling_mode", "Picture", "Render Scale (Title's)", new string[] { "default", "1/1", "1/2", "2/3", "3/4", "4/5", "5/6", "7/8", "9/10", "11/12", "14/15", "29/30" }),
         new F10Option("picture", "taa", "Picture", "Temporal Anti-Aliasing (TAA)", new string[] { "default", "0", "1", "2" }),
         new F10Option("picture", "motion_blur", "Picture", "Motion Blur", OffOn),
@@ -411,7 +433,7 @@ public class SanLauncherWindow : Window
 
         // Frame Generation & Low Latency ([picture])
         new F10Option("picture", "frame_generation", "Frame Gen", "Frame Generation", new string[] { "default", "off", "2x", "3x", "4x" }),
-        new F10Option("picture", "frame_generator", "Frame Gen", "Frame Generator Backend", new string[] { "default", "fsr" }),
+        new F10Option("picture", "frame_generator", "Frame Gen", "Frame Generator Backend", new string[] { "default", "fsr", "xess" }),
         new F10Option("picture", "antilag2", "Frame Gen", "AMD Anti-Lag 2", OffOn),
 
         // Textures ([picture])
@@ -568,6 +590,7 @@ public class SanLauncherWindow : Window
         Content = root;
 
         pages["Play"] = BuildPlayPage();
+        pages["Input"] = BuildInputPage();
         pages["Setup"] = BuildSetupPage();
         pages["Saves"] = BuildSavesPage();
         pages["Settings"] = BuildSettingsPage();
@@ -613,6 +636,57 @@ public class SanLauncherWindow : Window
                 detectedRamMb = st.ullTotalPhys / (1024UL * 1024UL);
         }
         catch { }
+    }
+
+    private static bool TryQuerySystemCommit(out double totalPhysGb, out double totalCommitGb, out double availCommitGb, out double pagefileGb)
+    {
+        totalPhysGb = 0.0;
+        totalCommitGb = 0.0;
+        availCommitGb = 0.0;
+        pagefileGb = 0.0;
+        try
+        {
+            MEMORYSTATUSEX st = new MEMORYSTATUSEX();
+            if (!GlobalMemoryStatusEx(st) || st.ullTotalPhys == 0)
+                return false;
+            const double GiB = 1073741824.0;
+            totalPhysGb = st.ullTotalPhys / GiB;
+            totalCommitGb = st.ullTotalPageFile / GiB;
+            availCommitGb = st.ullAvailPageFile / GiB;
+            pagefileGb = (st.ullTotalPageFile > st.ullTotalPhys)
+                ? ((st.ullTotalPageFile - st.ullTotalPhys) / GiB)
+                : 0.0;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void OpenWindowsVirtualMemorySettings()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "SystemPropertiesPerformance.exe",
+                UseShellExecute = true
+            });
+        }
+        catch
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "rundll32.exe",
+                    Arguments = "shell32.dll,Control_RunDLL sysdm.cpl,,3",
+                    UseShellExecute = true
+                });
+            }
+            catch { }
+        }
     }
 
     private static ulong ReadRegistryVramMb(RegistryKey k)
@@ -1245,7 +1319,17 @@ public class SanLauncherWindow : Window
     private void ApplyAmdGpuGuardrails(ProcessStartInfo psi)
     {
         if (psi == null) return;
-        if (IsNonRdna4AmdGpu())
+        if (string.Equals(fsrVersion, "3.1", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.EnvironmentVariables["LARP_FSR_VERSION"] = "3.1";
+            psi.EnvironmentVariables["LARP_FSR_FG_VERSION"] = "3.1";
+        }
+        else if (string.Equals(fsrVersion, "4", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.EnvironmentVariables["LARP_FSR_VERSION"] = "4";
+            psi.EnvironmentVariables["LARP_FSR_FG_VERSION"] = "4.0";
+        }
+        else if (IsNonRdna4AmdGpu())
         {
             psi.EnvironmentVariables["LARP_FSR_VERSION"] = "3.1";
             psi.EnvironmentVariables["LARP_FSR_FG_VERSION"] = "3.1";
@@ -1300,6 +1384,16 @@ public class SanLauncherWindow : Window
         }
         catch { }
 
+        if (string.Equals(fsrVersion, "4", StringComparison.OrdinalIgnoreCase))
+        {
+            detail = "Pinned via LARP_FSR_VERSION=4 (Upscaler DLL " + (string.IsNullOrEmpty(dllVerStr) ? "4.x" : dllVerStr) + ")";
+            return "AMD FSR 4 (Pinned)";
+        }
+        if (string.Equals(fsrVersion, "3.1", StringComparison.OrdinalIgnoreCase))
+        {
+            detail = "Pinned via LARP_FSR_VERSION=3.1 (Upscaler DLL " + (string.IsNullOrEmpty(dllVerStr) ? "3.1" : dllVerStr) + ")";
+            return "AMD FSR 3.1 (Pinned)";
+        }
         if (major >= 4 && IsRdna4Gpu())
         {
             detail = "Upscaler DLL " + (string.IsNullOrEmpty(dllVerStr) ? "4.x" : dllVerStr) + " (RDNA 4 - full performance)";
@@ -2260,7 +2354,7 @@ public class SanLauncherWindow : Window
         dock.Children.Add(bottom);
 
         StackPanel nav = new StackPanel();
-        string[] tabs = new string[] { "Play", "Setup", "Saves", "Settings" };
+        string[] tabs = new string[] { "Play", "Input", "Setup", "Saves", "Settings" };
         for (int i = 0; i < tabs.Length; i++)
         {
             string tabName = tabs[i];
@@ -2309,9 +2403,534 @@ public class SanLauncherWindow : Window
         }
         ReloadSettingsIniIfChanged();
         pageHost.Content = pages[name];
+        if (name == "Input")
+            RefreshInputModePanel();
         if (name == "Settings")
             ShowSettingsCategory(activeSettingsGroup);
         RefreshAll();
+    }
+
+    // ==================== TAB 1B: INPUT (4-WAY MODE SELECTOR) ====================
+    private static bool TryNormalizeHexRgb(string raw, out string hex6)
+    {
+        hex6 = "";
+        if (string.IsNullOrEmpty(raw)) return false;
+        string s = raw.Trim();
+        if (s.StartsWith("#", StringComparison.Ordinal))
+            s = s.Substring(1).Trim();
+        if (s.Length != 6) return false;
+        for (int i = 0; i < 6; i++)
+        {
+            char c = s[i];
+            bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!ok) return false;
+        }
+        hex6 = s.ToUpperInvariant();
+        return true;
+    }
+
+    private static Color HexRgbToColor(string hex6)
+    {
+        try
+        {
+            byte r = byte.Parse(hex6.Substring(0, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            byte g = byte.Parse(hex6.Substring(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            byte b = byte.Parse(hex6.Substring(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            return Color.FromRgb(r, g, b);
+        }
+        catch
+        {
+            return Color.FromRgb(0xE5, 0x48, 0x4D);
+        }
+    }
+
+    private string GetEffectiveControlsIniPath()
+    {
+        if (!string.IsNullOrEmpty(controlsIniCustomPath))
+            return controlsIniCustomPath.Trim();
+        string resolved = GetControlsIniPath(false);
+        if (File.Exists(resolved))
+            return resolved;
+        return "";
+    }
+
+    private void BrowseControlsIni()
+    {
+        try
+        {
+            using (System.Windows.Forms.OpenFileDialog dlg = new System.Windows.Forms.OpenFileDialog())
+            {
+                dlg.Title = "Select controls.ini file";
+                dlg.Filter = "INI files (*.ini)|*.ini|All files (*.*)|*.*";
+                string cur = GetControlsIniPath(true);
+                string dir = System.IO.Path.GetDirectoryName(cur);
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                    dlg.InitialDirectory = dir;
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                System.Windows.Forms.DialogResult res = (hwnd != IntPtr.Zero) ? dlg.ShowDialog(new Win32Owner(hwnd)) : dlg.ShowDialog();
+                if (res == System.Windows.Forms.DialogResult.OK && !string.IsNullOrEmpty(dlg.FileName))
+                {
+                    controlsIniCustomPath = dlg.FileName;
+                    LoadControlsIni();
+                    SaveLauncherConfig();
+                    RefreshInputModePanel();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("Could not browse for controls.ini:\n" + ex.Message, "File Picker Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private string BuildInputEnvPreviewText()
+    {
+        if (inputMode == "kbm")
+        {
+            string iniPath = GetEffectiveControlsIniPath();
+            string s = "LARP_CONTROLS=mnk   LARP_MNK=1   LARP_PROMPTS=keys   LARP_MOUSE_SENS=" + mouseSensitivity +
+                "   LARP_MOUSE_INVERT_Y=" + (mouseInvertY ? "1" : "0");
+            if (!string.IsNullOrEmpty(iniPath))
+                s += "   LARP_CONTROLS_INI=\"" + iniPath + "\"";
+            return s;
+        }
+        if (inputMode == "xbox")
+        {
+            return "LARP_CONTROLS=pad   LARP_PROMPTS=xbox";
+        }
+        if (inputMode == "playstation")
+        {
+            string s = "LARP_CONTROLS=pad   LARP_PROMPTS=playstation";
+            if (dsTriggers == "1" || dsTriggers == "2" || dsTriggers == "3")
+                s += "   LARP_DS_TRIGGERS=" + dsTriggers;
+            string hex6;
+            if (!string.Equals(dsLightbar, "dynamic", StringComparison.OrdinalIgnoreCase) && TryNormalizeHexRgb(dsLightbar, out hex6))
+                s += "   LARP_DS_LIGHTBAR=" + hex6;
+            return s;
+        }
+        return "LARP_CONTROLS=auto   (forced input, prompt, and DualSense overrides cleared)";
+    }
+
+    private UIElement BuildInputPage()
+    {
+        ScrollViewer sv = new ScrollViewer
+        {
+            Margin = new Thickness(0),
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
+        Border pageWrap = new Border { Padding = new Thickness(28, 22, 28, 22) };
+        StackPanel sp = new StackPanel();
+
+        sp.Children.Add(MakeTitle("Input", "Select your active input profile. Only the controls relevant to the selected mode are displayed and applied at launch."));
+
+        // 4-Way Mode Selector Card
+        StackPanel modeCard = new StackPanel();
+        modeCard.Children.Add(MakeSectionLabel("INPUT MODE"));
+
+        Grid segGrid = new Grid { Margin = new Thickness(0, 4, 0, 8) };
+        string[] modeKeys = new string[] { "auto", "kbm", "xbox", "playstation" };
+        string[] modeLabels = new string[] { "Auto", "KBM", "Xbox", "PlayStation" };
+        string[] modeTips = new string[]
+        {
+            "Auto-detect active input devices and clear forced overrides (LARP_CONTROLS=auto).",
+            "Lock to Mouse & Keyboard with sensitivity, Invert Y, and controls.ini path.",
+            "Lock to Xbox controller input with stock Xbox prompts (LARP_CONTROLS=pad, LARP_PROMPTS=xbox).",
+            "Lock to PlayStation DualSense/DS4 with adaptive triggers and light bar controls."
+        };
+        for (int i = 0; i < modeKeys.Length; i++)
+        {
+            if (i > 0)
+                segGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            segGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        }
+        inputModeBtns.Clear();
+        for (int i = 0; i < modeKeys.Length; i++)
+        {
+            string mk = modeKeys[i];
+            Button mb = MakeButton(modeLabels[i], "BgInput", "FgPrimary", 0, 38, 13, true);
+            mb.ToolTip = modeTips[i];
+            mb.Click += delegate
+            {
+                inputMode = mk;
+                SyncLegacyInputFields();
+                SaveLauncherConfig();
+                RefreshInputModePanel();
+                RefreshAll();
+            };
+            inputModeBtns[mk] = mb;
+            Grid.SetColumn(mb, i * 2);
+            segGrid.Children.Add(mb);
+        }
+        modeCard.Children.Add(segGrid);
+
+        Border envBox = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(10, 7, 10, 7),
+            Margin = new Thickness(0, 2, 0, 0)
+        };
+        envBox.SetResourceReference(Border.BackgroundProperty, "BgInput");
+        envBox.SetResourceReference(Border.BorderBrushProperty, "BorderSub");
+        lblInputEnvPreview = new TextBlock
+        {
+            FontFamily = new FontFamily("Consolas, Courier New"),
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap
+        };
+        lblInputEnvPreview.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+        envBox.Child = lblInputEnvPreview;
+        modeCard.Children.Add(envBox);
+
+        sp.Children.Add(MakeCard(modeCard));
+
+        pnlInputDynamic = new StackPanel();
+        sp.Children.Add(pnlInputDynamic);
+
+        pageWrap.Child = sp;
+        sv.Content = pageWrap;
+
+        RefreshInputModePanel();
+        return sv;
+    }
+
+    private void SyncLegacyInputFields()
+    {
+        if (inputMode == "kbm")
+        {
+            controlsMode = "mnk";
+            promptStyle = "keys";
+        }
+        else if (inputMode == "xbox")
+        {
+            controlsMode = "pad";
+            promptStyle = "xbox";
+        }
+        else if (inputMode == "playstation")
+        {
+            controlsMode = "pad";
+            promptStyle = "playstation";
+        }
+        else
+        {
+            controlsMode = "auto";
+            promptStyle = "auto";
+        }
+    }
+
+    private void RefreshInputModePanel()
+    {
+        foreach (KeyValuePair<string, Button> kv in inputModeBtns)
+        {
+            bool active = string.Equals(kv.Key, inputMode, StringComparison.OrdinalIgnoreCase);
+            kv.Value.SetResourceReference(Button.BackgroundProperty, active ? "Accent" : "BgInput");
+            kv.Value.SetResourceReference(Button.ForegroundProperty, active ? "AccentFg" : "FgPrimary");
+            kv.Value.SetResourceReference(Button.BorderBrushProperty, active ? "Accent" : "BorderSub");
+        }
+        if (lblInputEnvPreview != null)
+            lblInputEnvPreview.Text = "Launch Env: " + BuildInputEnvPreviewText();
+        if (pnlInputDynamic == null) return;
+
+        suppressSync = true;
+        try
+        {
+            pnlInputDynamic.Children.Clear();
+            StackPanel card = new StackPanel();
+
+            if (inputMode == "auto")
+            {
+                card.Children.Add(MakeSectionLabel("AUTO DETECT"));
+                TextBlock desc = new TextBlock
+                {
+                    Text = "Automatic input detection is active (LARP_CONTROLS=auto). Forced mouse/keyboard, button prompt, and DualSense override environment variables are cleared so larp automatically adapts to whichever device you use.",
+                    FontSize = 12.5,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 4, 0, 2)
+                };
+                desc.SetResourceReference(TextBlock.ForegroundProperty, "FgSecondary");
+                card.Children.Add(desc);
+            }
+            else if (inputMode == "kbm")
+            {
+                card.Children.Add(MakeSectionLabel("KEYBOARD & MOUSE (KBM)"));
+
+                card.Children.Add(MakeTitledComboRow(
+                    "Mouse Sensitivity",
+                    "Camera look sensitivity passed via LARP_MOUSE_SENS and synced to controls.ini.",
+                    "Env: LARP_MOUSE_SENS",
+                    new object[] { "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0" },
+                    mouseSensitivity,
+                    delegate(string v)
+                    {
+                        mouseSensitivity = v;
+                        SaveControlsIni();
+                        SaveLauncherConfig();
+                        if (lblInputEnvPreview != null) lblInputEnvPreview.Text = "Launch Env: " + BuildInputEnvPreviewText();
+                    }));
+
+                card.Children.Add(MakeTitledToggleRow(
+                    "Invert Mouse Y",
+                    "Reverses vertical mouse camera movement (LARP_MOUSE_INVERT_Y).",
+                    "Env: LARP_MOUSE_INVERT_Y",
+                    mouseInvertY,
+                    delegate(bool b)
+                    {
+                        mouseInvertY = b;
+                        SaveControlsIni();
+                        SaveLauncherConfig();
+                        if (lblInputEnvPreview != null) lblInputEnvPreview.Text = "Launch Env: " + BuildInputEnvPreviewText();
+                    }));
+
+                card.Children.Add(MakeTitledToggleRow(
+                    "Invert Scroll Wheel",
+                    "Reverses scroll wheel direction in menus and weapon wheels (controls.ini).",
+                    "controls.ini: wheel_invert",
+                    wheelInvert,
+                    delegate(bool b) { wheelInvert = b; SaveControlsIni(); }));
+
+                card.Children.Add(MakeTitledToggleRow(
+                    "Vehicle Camera Auto-Center",
+                    "Automatically centers the camera behind vehicles while driving (controls.ini).",
+                    "controls.ini: vehicle_auto_center",
+                    vehicleAutoCenter,
+                    delegate(bool b) { vehicleAutoCenter = b; SaveControlsIni(); }));
+
+                Border div = MakeDivider();
+                div.Margin = new Thickness(0, 12, 0, 10);
+                card.Children.Add(div);
+
+                TextBlock iniLab = new TextBlock { Text = "controls.ini Path (LARP_CONTROLS_INI)", FontSize = 12.5, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4) };
+                iniLab.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+                card.Children.Add(iniLab);
+
+                TextBlock iniSub = new TextBlock
+                {
+                    Text = "Leave blank to use the default launcher controls.ini, or select a custom bindings file.",
+                    FontSize = 11.5,
+                    Margin = new Thickness(0, 0, 0, 8),
+                    TextWrapping = TextWrapping.Wrap
+                };
+                iniSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+                card.Children.Add(iniSub);
+
+                Grid iniRow = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+                iniRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                iniRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                iniRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                TextBox txtIniPath = new TextBox
+                {
+                    Text = string.IsNullOrEmpty(controlsIniCustomPath) ? GetControlsIniPath(true) : controlsIniCustomPath,
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(10, 6, 10, 6),
+                    FontSize = 12,
+                    VerticalContentAlignment = VerticalAlignment.Center
+                };
+                txtIniPath.SetResourceReference(TextBox.BackgroundProperty, "BgInput");
+                txtIniPath.SetResourceReference(TextBox.ForegroundProperty, "FgPrimary");
+                txtIniPath.SetResourceReference(TextBox.CaretBrushProperty, "FgPrimary");
+                txtIniPath.SetResourceReference(TextBox.BorderBrushProperty, "BorderSub");
+                txtIniPath.LostFocus += delegate
+                {
+                    string entered = txtIniPath.Text != null ? txtIniPath.Text.Trim() : "";
+                    string defPath = System.IO.Path.Combine(baseDir, "data", "7952987A", "controls.ini");
+                    controlsIniCustomPath = string.Equals(entered, defPath, StringComparison.OrdinalIgnoreCase) ? "" : entered;
+                    SaveLauncherConfig();
+                    if (lblInputEnvPreview != null) lblInputEnvPreview.Text = "Launch Env: " + BuildInputEnvPreviewText();
+                };
+                iniRow.Children.Add(txtIniPath);
+
+                Button btnBrowseIni = MakeButton("Browse...", "BgInput", "FgPrimary", 88, 32, 12, false);
+                btnBrowseIni.Margin = new Thickness(8, 0, 0, 0);
+                btnBrowseIni.Click += delegate { BrowseControlsIni(); };
+                Grid.SetColumn(btnBrowseIni, 1);
+                iniRow.Children.Add(btnBrowseIni);
+
+                Button btnResetIni = MakeButton("Reset", "BgInput", "FgPrimary", 68, 32, 12, false);
+                btnResetIni.Margin = new Thickness(6, 0, 0, 0);
+                btnResetIni.ToolTip = "Reset to default controls.ini path";
+                btnResetIni.Click += delegate
+                {
+                    controlsIniCustomPath = "";
+                    SaveLauncherConfig();
+                    RefreshInputModePanel();
+                };
+                Grid.SetColumn(btnResetIni, 2);
+                iniRow.Children.Add(btnResetIni);
+
+                card.Children.Add(iniRow);
+
+                StackPanel ctrlBtns = new StackPanel { Orientation = Orientation.Horizontal };
+                Button btnEditCtrl = MakeButton("Open / Edit controls.ini", "Accent", "AccentFg", 180, 32, 12, true);
+                btnEditCtrl.Click += delegate { OpenControlsIni(); };
+                ctrlBtns.Children.Add(btnEditCtrl);
+                card.Children.Add(ctrlBtns);
+            }
+            else if (inputMode == "xbox")
+            {
+                card.Children.Add(MakeSectionLabel("XBOX CONTROLLER"));
+                TextBlock desc = new TextBlock
+                {
+                    Text = "Locks gameplay input to Xbox gamepad mode (LARP_CONTROLS=pad) with stock Xbox button prompts (LARP_PROMPTS=xbox). Mouse camera hook and DualSense overrides are disabled.",
+                    FontSize = 12.5,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 4, 0, 2)
+                };
+                desc.SetResourceReference(TextBlock.ForegroundProperty, "FgSecondary");
+                card.Children.Add(desc);
+            }
+            else if (inputMode == "playstation")
+            {
+                card.Children.Add(MakeSectionLabel("PLAYSTATION DUALSENSE / DS4"));
+
+                card.Children.Add(MakeTitledComboRow(
+                    "DualSense Adaptive Trigger Intensity",
+                    "Controls haptic trigger resistance on DualSense controllers (LARP_DS_TRIGGERS).",
+                    "Env: LARP_DS_TRIGGERS (Off / 1=Weak / 2=Medium / 3=Strong)",
+                    new object[]
+                    {
+                        new ComboChoice("0", "Off"),
+                        new ComboChoice("1", "Weak (1 \u2014 Title Effects)"),
+                        new ComboChoice("2", "Medium (2 \u2014 Firm Resistance)"),
+                        new ComboChoice("3", "Strong (3 \u2014 PlayStation Preset)")
+                    },
+                    dsTriggers,
+                    delegate(string v)
+                    {
+                        dsTriggers = v;
+                        SaveLauncherConfig();
+                        if (lblInputEnvPreview != null) lblInputEnvPreview.Text = "Launch Env: " + BuildInputEnvPreviewText();
+                    }));
+
+                bool isCustomLb = !string.Equals(dsLightbar, "dynamic", StringComparison.OrdinalIgnoreCase);
+                card.Children.Add(MakeTitledComboRow(
+                    "DualSense / DS4 Light Bar",
+                    "Use dynamic in-game lighting or lock the controller light bar to a 6-hex-digit RGB color.",
+                    "Env: LARP_DS_LIGHTBAR (Dynamic or RRGGBB hex)",
+                    new object[]
+                    {
+                        new ComboChoice("dynamic", "Dynamic (Game Default)"),
+                        new ComboChoice("custom", "Custom RGB Hex")
+                    },
+                    isCustomLb ? "custom" : "dynamic",
+                    delegate(string v)
+                    {
+                        if (v == "dynamic")
+                            dsLightbar = "dynamic";
+                        else if (string.Equals(dsLightbar, "dynamic", StringComparison.OrdinalIgnoreCase))
+                            dsLightbar = "E5484D";
+                        SaveLauncherConfig();
+                        RefreshInputModePanel();
+                    }));
+
+                if (isCustomLb)
+                {
+                    string curHex;
+                    if (!TryNormalizeHexRgb(dsLightbar, out curHex))
+                        curHex = "E5484D";
+
+                    Grid hexRow = new Grid { Margin = new Thickness(0, 8, 0, 6) };
+                    hexRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    hexRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(130) });
+                    hexRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                    Border swatch = new Border
+                    {
+                        Width = 32,
+                        Height = 32,
+                        CornerRadius = new CornerRadius(7),
+                        BorderThickness = new Thickness(1),
+                        Margin = new Thickness(0, 0, 10, 0),
+                        Background = new SolidColorBrush(HexRgbToColor(curHex))
+                    };
+                    swatch.SetResourceReference(Border.BorderBrushProperty, "BorderSub");
+                    hexRow.Children.Add(swatch);
+
+                    TextBox txtHex = new TextBox
+                    {
+                        Text = curHex,
+                        MaxLength = 7,
+                        Height = 32,
+                        Padding = new Thickness(10, 5, 10, 5),
+                        FontFamily = new FontFamily("Consolas, Courier New"),
+                        FontSize = 13,
+                        VerticalContentAlignment = VerticalAlignment.Center
+                    };
+                    txtHex.SetResourceReference(TextBox.BackgroundProperty, "BgInput");
+                    txtHex.SetResourceReference(TextBox.ForegroundProperty, "FgPrimary");
+                    txtHex.SetResourceReference(TextBox.CaretBrushProperty, "FgPrimary");
+                    txtHex.SetResourceReference(TextBox.BorderBrushProperty, "BorderSub");
+                    Grid.SetColumn(txtHex, 1);
+                    hexRow.Children.Add(txtHex);
+
+                    TextBlock lblHexStatus = new TextBlock
+                    {
+                        Text = "6-hex-digit RGB (e.g. E5484D)",
+                        FontSize = 11.5,
+                        Margin = new Thickness(10, 0, 0, 0),
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    lblHexStatus.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+                    Grid.SetColumn(lblHexStatus, 2);
+                    hexRow.Children.Add(lblHexStatus);
+
+                    txtHex.TextChanged += delegate
+                    {
+                        if (suppressSync) return;
+                        string norm;
+                        if (TryNormalizeHexRgb(txtHex.Text, out norm))
+                        {
+                            dsLightbar = norm;
+                            swatch.Background = new SolidColorBrush(HexRgbToColor(norm));
+                            lblHexStatus.Text = "Valid RGB: #" + norm;
+                            lblHexStatus.SetResourceReference(TextBlock.ForegroundProperty, "OkGreen");
+                            SaveLauncherConfig();
+                            if (lblInputEnvPreview != null) lblInputEnvPreview.Text = "Launch Env: " + BuildInputEnvPreviewText();
+                        }
+                        else
+                        {
+                            lblHexStatus.Text = "Enter 6 hex digits (0-9, A-F)";
+                            lblHexStatus.SetResourceReference(TextBlock.ForegroundProperty, "WarnAmber");
+                        }
+                    };
+                    card.Children.Add(hexRow);
+
+                    // Quick RGB Swatch Presets
+                    WrapPanel presets = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
+                    string[,] presetColors = new string[,]
+                    {
+                        { "Crimson", "E5484D" },
+                        { "PS Blue", "00439C" },
+                        { "Amber", "F59E0B" },
+                        { "Magenta", "EC4899" },
+                        { "White", "FFFFFF" }
+                    };
+                    for (int p = 0; p < presetColors.GetLength(0); p++)
+                    {
+                        string pName = presetColors[p, 0];
+                        string pHex = presetColors[p, 1];
+                        Button pb = MakeButton(pName, "BgInput", "FgPrimary", 0, 28, 11.5, false);
+                        pb.Padding = new Thickness(10, 0, 10, 0);
+                        pb.Margin = new Thickness(0, 0, 6, 4);
+                        pb.ToolTip = "#" + pHex;
+                        pb.Click += delegate
+                        {
+                            dsLightbar = pHex;
+                            SaveLauncherConfig();
+                            RefreshInputModePanel();
+                        };
+                        presets.Children.Add(pb);
+                    }
+                    card.Children.Add(presets);
+                }
+            }
+
+            pnlInputDynamic.Children.Add(MakeCard(card));
+        }
+        finally
+        {
+            suppressSync = false;
+        }
     }
 
     // ==================== TAB 1: PLAY ====================
@@ -2382,6 +3001,39 @@ public class SanLauncherWindow : Window
         updBannerGrid.Children.Add(btnBannerUpdate);
         cardPlayUpdateBanner.Child = updBannerGrid;
         sp.Children.Add(cardPlayUpdateBanner);
+
+        // Non-blocking Low Pagefile / System Commit Warning Banner
+        cardPlayPagefileBanner = new Border
+        {
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(16, 10, 16, 10),
+            Margin = new Thickness(0, 0, 0, 10),
+            Visibility = Visibility.Collapsed
+        };
+        cardPlayPagefileBanner.SetResourceReference(Border.BackgroundProperty, "WarnSoft");
+        cardPlayPagefileBanner.SetResourceReference(Border.BorderBrushProperty, "WarnAmber");
+        Grid pfBannerGrid = new Grid();
+        pfBannerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        pfBannerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        lblPlayPagefileBannerText = new TextBlock
+        {
+            Text = "Low Windows pagefile / commit space detected.",
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextWrapping = TextWrapping.Wrap
+        };
+        lblPlayPagefileBannerText.SetResourceReference(TextBlock.ForegroundProperty, "WarnAmber");
+        pfBannerGrid.Children.Add(lblPlayPagefileBannerText);
+        Button btnOpenVm = MakeButton("Virtual Memory...", "BgCard", "FgPrimary", 122, 30, 11.5, true);
+        btnOpenVm.Margin = new Thickness(12, 0, 0, 0);
+        btnOpenVm.ToolTip = "Open Windows Performance Options > Advanced > Virtual Memory";
+        btnOpenVm.Click += delegate { OpenWindowsVirtualMemorySettings(); };
+        Grid.SetColumn(btnOpenVm, 1);
+        pfBannerGrid.Children.Add(btnOpenVm);
+        cardPlayPagefileBanner.Child = pfBannerGrid;
+        sp.Children.Add(cardPlayPagefileBanner);
 
         // Hero Launch Card
         StackPanel heroStack = new StackPanel();
@@ -3273,15 +3925,64 @@ public class SanLauncherWindow : Window
                         delegate(bool b) { hwRt = b; SaveLauncherConfig(); RefreshAll(); }));
                     dispCount++;
                 }
-                if (MatchesFilter(filter, "Native HDR10 Output", "LARP_HDR", ""))
+                if (MatchesFilter(filter, "Upscaler FSR 3.1 FSR 4", "upscaler LARP_FSR_VERSION", fsrVersion))
                 {
-                    string hdrNoteText = "Enable Windows HDR first. In-game, open Settings > Display > HDR Calibration and adjust the Paper White slider by one step to activate HDR.";
+                    dispCard.Children.Add(MakeTitledComboRow(
+                        "Upscaler Backend",
+                        "Select AMD FSR upscaling or disable upscaling (synced with settings.ini).",
+                        "settings.ini: upscaler",
+                        new object[]
+                        {
+                            new ComboChoice("default", "Default (Auto FSR)"),
+                            new ComboChoice("fsr", "AMD FSR"),
+                            new ComboChoice("off", "Off (Title TAA2)")
+                        },
+                        GetF10Value("upscaler"),
+                        delegate(string v) { SetF10Value("upscaler", v); }));
+                    dispCard.Children.Add(MakeTitledComboRow(
+                        "FSR Version",
+                        "Choose FSR 3.1 (RDNA 2/3 safe) or FSR 4 (RDNA 4 / ML upscaling) or Auto.",
+                        "Env: LARP_FSR_VERSION / LARP_FSR_FG_VERSION",
+                        new object[]
+                        {
+                            new ComboChoice("auto", "Auto (FSR 4 on RDNA 4, FSR 3.1 on RDNA 2/3)"),
+                            new ComboChoice("3.1", "FSR 3.1"),
+                            new ComboChoice("4", "FSR 4")
+                        },
+                        fsrVersion,
+                        delegate(string v) { fsrVersion = v; SaveLauncherConfig(); RefreshAll(); }));
+                    dispCount++;
+                }
+                if (MatchesFilter(filter, "Native HDR10 Output Paper White Peak Nits", "LARP_HDR hdr hdr_paper_white hdr_peak_nits", ""))
+                {
+                    string hdrNoteText = "Enable Windows HDR first. Synced two-way with settings.ini (hdr, hdr_paper_white, hdr_peak_nits).";
                     dispCard.Children.Add(MakeTitledToggleRow(
                         "Native HDR10",
                         "Outputs native 10-bit HDR10 when Windows HDR is active.",
-                        "Env: LARP_HDR \u2014 " + hdrNoteText,
+                        "settings.ini: hdr / Env: LARP_HDR",
                         hdrEnabled,
-                        delegate(bool b) { hdrEnabled = b; SaveLauncherConfig(); }));
+                        delegate(bool b)
+                        {
+                            hdrEnabled = b;
+                            f10Values["hdr"] = b ? "on" : "off";
+                            SaveLauncherConfig();
+                            SaveSettingsIni();
+                            RefreshAll();
+                        }));
+                    dispCard.Children.Add(MakeTitledComboRow(
+                        "HDR Paper White (nits)",
+                        "UI/HUD brightness on HDR10 displays (settings.ini: hdr_paper_white).",
+                        "settings.ini: hdr_paper_white / Env: LARP_HDR_PAPER_WHITE",
+                        new object[] { "default", "80", "100", "120", "150", "203", "250", "300", "400", "500" },
+                        GetF10Value("hdr_paper_white"),
+                        delegate(string v) { SetF10Value("hdr_paper_white", v); }));
+                    dispCard.Children.Add(MakeTitledComboRow(
+                        "HDR Peak Brightness (nits)",
+                        "Display peak nits reported for HDR tone mapping (settings.ini: hdr_peak_nits).",
+                        "settings.ini: hdr_peak_nits / Env: LARP_HDR_MAX_NITS",
+                        new object[] { "default", "400", "600", "800", "1000", "1500", "2000", "4000" },
+                        GetF10Value("hdr_peak_nits"),
+                        delegate(string v) { SetF10Value("hdr_peak_nits", v); }));
                     Border hdrCallout = new Border
                     {
                         CornerRadius = new CornerRadius(8),
@@ -3295,6 +3996,28 @@ public class SanLauncherWindow : Window
                     hdrNote.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
                     hdrCallout.Child = hdrNote;
                     dispCard.Children.Add(hdrCallout);
+                    dispCount++;
+                }
+                if (MatchesFilter(filter, "ScreenFX Film Grain Lens Flares Vignette", "film_grain lens_flares vignette settings.ini", ""))
+                {
+                    dispCard.Children.Add(MakeTitledToggleRow(
+                        "ScreenFX: Vignette",
+                        "Edge darkening overlay (turn off to remove vignette; synced to settings.ini).",
+                        "settings.ini: vignette",
+                        !string.Equals(GetF10Value("vignette"), "off", StringComparison.OrdinalIgnoreCase),
+                        delegate(bool b) { SetF10Value("vignette", b ? "on" : "off"); }));
+                    dispCard.Children.Add(MakeTitledToggleRow(
+                        "ScreenFX: Film Grain",
+                        "Post-process film grain noise (turn off for a cleaner image; synced to settings.ini).",
+                        "settings.ini: film_grain",
+                        !string.Equals(GetF10Value("film_grain"), "off", StringComparison.OrdinalIgnoreCase),
+                        delegate(bool b) { SetF10Value("film_grain", b ? "on" : "off"); }));
+                    dispCard.Children.Add(MakeTitledToggleRow(
+                        "ScreenFX: Lens Flares",
+                        "Bright light and sun lens flares (turn off to disable; synced to settings.ini).",
+                        "settings.ini: lens_flares",
+                        !string.Equals(GetF10Value("lens_flares"), "off", StringComparison.OrdinalIgnoreCase),
+                        delegate(bool b) { SetF10Value("lens_flares", b ? "on" : "off"); }));
                     dispCount++;
                 }
                 if (MatchesFilter(filter, "Smooth Frame Pacing Even Frame Pacing", "LARP_EVEN_PACING", ""))
@@ -3341,76 +4064,24 @@ public class SanLauncherWindow : Window
                     chkSettingsSkipIntro = sCb;
                     inputCount++;
                 }
-                if (MatchesFilter(filter, "Input Mode Mouse Keyboard Controller", "LARP_CONTROLS", controlsMode))
+                if (MatchesFilter(filter, "Input Mode Mouse Keyboard Controller DualSense Xbox PlayStation", "LARP_CONTROLS LARP_PROMPTS LARP_DS_TRIGGERS LARP_DS_LIGHTBAR", inputMode))
                 {
-                    inputCard.Children.Add(MakeTitledComboRow(
-                        "Input Mode",
-                        "Automatically detect input devices or lock to Mouse & Keyboard / Controller.",
-                        "Env: LARP_CONTROLS",
-                        new object[] { new ComboChoice("auto", "Auto Detect"), new ComboChoice("mnk", "Mouse & Keyboard"), new ComboChoice("pad", "Controller") },
-                        controlsMode,
-                        delegate(string v) { controlsMode = v; SaveLauncherConfig(); }));
+                    DockPanel inputShortcutRow = new DockPanel { Margin = new Thickness(0, 10, 0, 4) };
+                    Button btnOpenInput = MakeButton("Configure Input Tab", "BgInput", "FgPrimary", 156, 32, 12, true);
+                    btnOpenInput.Click += delegate { SwitchTab("Input"); };
+                    DockPanel.SetDock(btnOpenInput, Dock.Right);
+                    inputShortcutRow.Children.Add(btnOpenInput);
+
+                    StackPanel inText = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
+                    TextBlock inTitle = new TextBlock { Text = "Active Input Profile: " + inputMode.ToUpperInvariant(), FontSize = 13, FontWeight = FontWeights.SemiBold };
+                    inTitle.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+                    TextBlock inSub = new TextBlock { Text = BuildInputEnvPreviewText(), FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) };
+                    inSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+                    inText.Children.Add(inTitle);
+                    inText.Children.Add(inSub);
+                    inputShortcutRow.Children.Add(inText);
+                    inputCard.Children.Add(inputShortcutRow);
                     inputCount++;
-                }
-                if (MatchesFilter(filter, "Button Prompts Icons", "LARP_PROMPTS", promptStyle))
-                {
-                    inputCard.Children.Add(MakeTitledComboRow(
-                        "Button Prompts",
-                        "Choose which controller or keyboard icons appear in-game.",
-                        "Env: LARP_PROMPTS",
-                        new object[] { new ComboChoice("auto", "Auto"), new ComboChoice("xbox", "Xbox"), new ComboChoice("playstation", "PlayStation"), new ComboChoice("keys", "Keyboard Keys") },
-                        promptStyle,
-                        delegate(string v) { promptStyle = v; SaveLauncherConfig(); }));
-                    inputCount++;
-                }
-                if (MatchesFilter(filter, "Mouse Sensitivity", "controls.ini sensitivity", mouseSensitivity))
-                {
-                    inputCard.Children.Add(MakeTitledComboRow(
-                        "Mouse Sensitivity",
-                        "Adjusts camera look speed synced with controls.ini.",
-                        "controls.ini: sensitivity",
-                        new object[] { "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0" },
-                        mouseSensitivity,
-                        delegate(string v) { mouseSensitivity = v; SaveControlsIni(); }));
-                    inputCount++;
-                }
-                if (MatchesFilter(filter, "Invert Mouse Y", "controls.ini invert_y", ""))
-                {
-                    inputCard.Children.Add(MakeTitledToggleRow(
-                        "Invert Mouse Y",
-                        "Reverses vertical mouse look direction.",
-                        "controls.ini: invert_y",
-                        mouseInvertY,
-                        delegate(bool b) { mouseInvertY = b; SaveControlsIni(); }));
-                    inputCount++;
-                }
-                if (MatchesFilter(filter, "Invert Scroll Wheel", "controls.ini wheel_invert", ""))
-                {
-                    inputCard.Children.Add(MakeTitledToggleRow(
-                        "Invert Scroll Wheel",
-                        "Reverses scroll wheel direction in menus and weapon wheels.",
-                        "controls.ini: wheel_invert",
-                        wheelInvert,
-                        delegate(bool b) { wheelInvert = b; SaveControlsIni(); }));
-                    inputCount++;
-                }
-                if (MatchesFilter(filter, "Vehicle Camera Auto-Center", "controls.ini vehicle_auto_center", ""))
-                {
-                    inputCard.Children.Add(MakeTitledToggleRow(
-                        "Vehicle Camera Auto-Center",
-                        "Automatically centers the camera behind vehicles while driving.",
-                        "controls.ini: vehicle_auto_center",
-                        vehicleAutoCenter,
-                        delegate(bool b) { vehicleAutoCenter = b; SaveControlsIni(); }));
-                    inputCount++;
-                }
-                if (!searching)
-                {
-                    StackPanel ctrlBtns = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 0) };
-                    Button btnEditCtrl = MakeButton("Open / Edit controls.ini", "BgInput", "FgPrimary", 175, 32, 12, false);
-                    btnEditCtrl.Click += delegate { OpenControlsIni(); };
-                    ctrlBtns.Children.Add(btnEditCtrl);
-                    inputCard.Children.Add(ctrlBtns);
                 }
                 if (inputCount > 0) pnlSettingsContent.Children.Add(MakeCard(inputCard));
 
@@ -3650,17 +4321,52 @@ public class SanLauncherWindow : Window
                     rowChoices = (object[])BuildHudChoices(HudPlacementChoices, true);
                 else if (opt.Key == "hud_scale")
                     rowChoices = (object[])BuildHudChoices(HudScaleChoices, false);
+                else if (opt.Key == "frame_generator")
+                    rowChoices = new object[]
+                    {
+                        new ComboChoice("default", "Default (Auto)"),
+                        new ComboChoice("fsr", "AMD FSR FG (fsr)"),
+                        new ComboChoice("xess", "Intel XeSS FG (xess)")
+                    };
                 else
                     rowChoices = (object[])opt.Choices;
                 ComboBox cb;
                 UIElement row = MakeComboRow(displayLabel, rowChoices, current, delegate(string v) { SetF10Value(opt.Key, v); }, out cb);
                 if (opt.Key == "frame_generation" || opt.Key == "frame_generator")
                 {
-                    AttachRowTooltipBadge(row, cb, "Frame Gen adds GPU/scheduling overhead and can reduce base smoothness when CPU-bound.");
+                    AttachRowTooltipBadge(row, cb, "Frame Gen adds GPU/scheduling overhead and can reduce base smoothness when CPU-bound. XeSS FG works across vendors via its own swap chain (takes effect next start).");
                 }
                 f10Combos[opt.Key] = cb;
                 f10Card.Children.Add(row);
                 f10Count++;
+
+                if (opt.Key == "upscaler" && !searching && category == "Picture")
+                {
+                    f10Card.Children.Add(MakeTitledComboRow(
+                        "FSR Version (LARP_FSR_VERSION)",
+                        "Pin AMD FSR 3.1 or FSR 4 (RDNA 4) for upscaling and FSR frame generation.",
+                        "Env: LARP_FSR_VERSION / LARP_FSR_FG_VERSION",
+                        new object[]
+                        {
+                            new ComboChoice("auto", "Auto (FSR 4 on RDNA 4, FSR 3.1 on RDNA 2/3)"),
+                            new ComboChoice("3.1", "FSR 3.1"),
+                            new ComboChoice("4", "FSR 4")
+                        },
+                        fsrVersion,
+                        delegate(string v) { fsrVersion = v; SaveLauncherConfig(); RefreshAll(); }));
+                    f10Count++;
+                }
+
+                if (opt.Key == "antilag2")
+                {
+                    f10Card.Children.Add(MakeTitledToggleRow(
+                        "Anti-Lag 2 Frame Gen Signals (Opt-In)",
+                        "Keeps Anti-Lag 2 active while Frame Generation runs (LARP_ANTILAG2_FG=1). Default OFF — may trigger driver pacer clamping on some setups.",
+                        "Env: LARP_ANTILAG2_FG (default OFF)",
+                        antiLag2Fg,
+                        delegate(bool b) { antiLag2Fg = b; SaveLauncherConfig(); }));
+                    f10Count++;
+                }
 
                 if (opt.Key == "resolution")
                 {
@@ -3751,6 +4457,24 @@ public class SanLauncherWindow : Window
                     : "Game folder not configured yet \u2014 click to open Setup";
             }
 
+            if (cardPlayPagefileBanner != null && lblPlayPagefileBannerText != null)
+            {
+                double physGb, commitGb, availCommitGb, pagefileGb;
+                if (TryQuerySystemCommit(out physGb, out commitGb, out availCommitGb, out pagefileGb) &&
+                    (pagefileGb < MinRecommendedPagefileGb || availCommitGb < MinRecommendedAvailCommitGb))
+                {
+                    lblPlayPagefileBannerText.Text = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Low Windows Pagefile / Commit: Pagefile {0:0.0} GB, Available Commit {1:0.0} GB (RAM {2:0.0} GB). Recommend >= 16 GB pagefile and >= 8 GB free commit to prevent OOM crashes on 8-12 GB GPUs.",
+                        pagefileGb, availCommitGb, physGb);
+                    cardPlayPagefileBanner.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    cardPlayPagefileBanner.Visibility = Visibility.Collapsed;
+                }
+            }
+
             if (pnlPlayStatusPills != null)
             {
                 pnlPlayStatusPills.Children.Clear();
@@ -3767,7 +4491,9 @@ public class SanLauncherWindow : Window
 
                 string upscalerPillText = string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase)
                     ? "Upscaler Off"
-                    : (IsRdna4Gpu() && fsrReady && fsrLabel.IndexOf("FSR 4", StringComparison.OrdinalIgnoreCase) >= 0 ? "FSR 4" : "FSR 3.1");
+                    : (string.Equals(fsrVersion, "4", StringComparison.OrdinalIgnoreCase) ? "FSR 4"
+                        : (string.Equals(fsrVersion, "3.1", StringComparison.OrdinalIgnoreCase) ? "FSR 3.1"
+                            : (IsRdna4Gpu() && fsrReady && fsrLabel.IndexOf("FSR 4", StringComparison.OrdinalIgnoreCase) >= 0 ? "FSR 4" : "FSR 3.1")));
                 string upscalerBg = string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase) ? "BgPill" : (fsrReady ? "OkSoft" : "WarnSoft");
                 string upscalerFg = string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase) ? "FgMuted" : (fsrReady ? "OkGreen" : "WarnAmber");
                 string upscalerBr = string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase) ? "BorderSub" : (fsrReady ? "OkGreen" : "WarnAmber");
@@ -5559,6 +6285,8 @@ public class SanLauncherWindow : Window
         EnsureCacheBuildStamp(true);
         if (!CheckHardwareGuardrail())
             return;
+        if (!CheckPagefilePreflight())
+            return;
 
         string logsDir = System.IO.Path.Combine(baseDir, "logs");
         string playLogPath = System.IO.Path.Combine(logsDir, "play.log");
@@ -5616,9 +6344,81 @@ public class SanLauncherWindow : Window
             psi.EnvironmentVariables["LARP_ADAPTER"] = selectedAdapter;
         psi.EnvironmentVariables["LARP_DISPLAY_MODE"] = displayMode;
         ApplyAmdGpuGuardrails(psi);
-        psi.EnvironmentVariables["LARP_PROMPTS"] = promptStyle;
-        psi.EnvironmentVariables["LARP_CONTROLS"] = controlsMode;
+
+        // 4-Way Input Mode env vars (Auto | KBM | Xbox | PlayStation)
+        psi.EnvironmentVariables.Remove("LARP_CONTROLS");
+        psi.EnvironmentVariables.Remove("LARP_MNK");
+        psi.EnvironmentVariables.Remove("LARP_PROMPTS");
+        psi.EnvironmentVariables.Remove("LARP_MOUSE_SENS");
+        psi.EnvironmentVariables.Remove("LARP_MOUSE_INVERT_Y");
+        psi.EnvironmentVariables.Remove("LARP_CONTROLS_INI");
+        psi.EnvironmentVariables.Remove("LARP_DS_TRIGGERS");
+        psi.EnvironmentVariables.Remove("LARP_DS_LIGHTBAR");
+
+        if (inputMode == "kbm")
+        {
+            psi.EnvironmentVariables["LARP_CONTROLS"] = "mnk";
+            psi.EnvironmentVariables["LARP_MNK"] = "1";
+            psi.EnvironmentVariables["LARP_PROMPTS"] = "keys";
+            if (!string.IsNullOrEmpty(mouseSensitivity))
+                psi.EnvironmentVariables["LARP_MOUSE_SENS"] = mouseSensitivity;
+            psi.EnvironmentVariables["LARP_MOUSE_INVERT_Y"] = mouseInvertY ? "1" : "0";
+            string effectiveControlsIni = GetEffectiveControlsIniPath();
+            if (!string.IsNullOrEmpty(effectiveControlsIni))
+                psi.EnvironmentVariables["LARP_CONTROLS_INI"] = effectiveControlsIni;
+        }
+        else if (inputMode == "xbox")
+        {
+            psi.EnvironmentVariables["LARP_CONTROLS"] = "pad";
+            psi.EnvironmentVariables["LARP_PROMPTS"] = "xbox";
+        }
+        else if (inputMode == "playstation")
+        {
+            psi.EnvironmentVariables["LARP_CONTROLS"] = "pad";
+            psi.EnvironmentVariables["LARP_PROMPTS"] = "playstation";
+            if (dsTriggers == "1" || dsTriggers == "2" || dsTriggers == "3")
+                psi.EnvironmentVariables["LARP_DS_TRIGGERS"] = dsTriggers;
+            string lbHex;
+            if (!string.Equals(dsLightbar, "dynamic", StringComparison.OrdinalIgnoreCase) && TryNormalizeHexRgb(dsLightbar, out lbHex))
+                psi.EnvironmentVariables["LARP_DS_LIGHTBAR"] = lbHex;
+        }
+        else
+        {
+            psi.EnvironmentVariables["LARP_CONTROLS"] = "auto";
+        }
+
+        // HDR10 & Paper White / Peak Nits (synced with settings.ini)
         psi.EnvironmentVariables["LARP_HDR"] = hdrEnabled ? "1" : "0";
+        string hdrPaperWhite = GetF10Value("hdr_paper_white");
+        if (!string.Equals(hdrPaperWhite, "default", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_HDR_PAPER_WHITE"] = hdrPaperWhite;
+        else
+            psi.EnvironmentVariables.Remove("LARP_HDR_PAPER_WHITE");
+        string hdrPeakNits = GetF10Value("hdr_peak_nits");
+        if (!string.Equals(hdrPeakNits, "default", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_HDR_MAX_NITS"] = hdrPeakNits;
+        else
+            psi.EnvironmentVariables.Remove("LARP_HDR_MAX_NITS");
+
+        // Frame Generator & Anti-Lag 2 / Anti-Lag 2 FG signals
+        string fgBackend = GetF10Value("frame_generator");
+        if (!string.Equals(fgBackend, "default", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_FRAME_GENERATOR"] = fgBackend;
+        else
+            psi.EnvironmentVariables.Remove("LARP_FRAME_GENERATOR");
+
+        string antiLagVal = GetF10Value("antilag2");
+        if (string.Equals(antiLagVal, "on", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_ANTILAG2"] = "1";
+        else if (string.Equals(antiLagVal, "off", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_ANTILAG2"] = "0";
+        else
+            psi.EnvironmentVariables.Remove("LARP_ANTILAG2");
+
+        if (antiLag2Fg)
+            psi.EnvironmentVariables["LARP_ANTILAG2_FG"] = "1";
+        else
+            psi.EnvironmentVariables.Remove("LARP_ANTILAG2_FG");
         psi.EnvironmentVariables["LARP_EVEN_PACING"] = evenPacing ? "1" : "0";
         psi.EnvironmentVariables["LARP_COMPILE_ASYNC"] = asyncCompile ? "1" : "0";
         psi.EnvironmentVariables["LARP_SKIP_EMPTY_LISTS"] = skipEmpty ? "1" : "0";
@@ -5886,6 +6686,78 @@ public class SanLauncherWindow : Window
         hardwareGuardrailWarned = true;
         SaveLauncherConfig();
         return true;
+    }
+
+    private bool CheckPagefilePreflight()
+    {
+        double physGb, commitGb, availCommitGb, pagefileGb;
+        if (!TryQuerySystemCommit(out physGb, out commitGb, out availCommitGb, out pagefileGb))
+            return true;
+        if (pagefileGb >= MinRecommendedPagefileGb && availCommitGb >= MinRecommendedAvailCommitGb)
+            return true;
+
+        bool launchAnyway = false;
+        Window dlg = new Window
+        {
+            Title = "Low Windows Pagefile / System Commit Warning",
+            Width = 540,
+            SizeToContent = SizeToContent.Height,
+            ResizeMode = ResizeMode.NoResize,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = this,
+            FontFamily = this.FontFamily
+        };
+        dlg.SetResourceReference(Window.BackgroundProperty, "BgApp");
+        dlg.SetResourceReference(Window.ForegroundProperty, "FgPrimary");
+        dlg.Resources = this.Resources;
+
+        StackPanel root = new StackPanel { Margin = new Thickness(22, 18, 22, 18) };
+
+        TextBlock title = new TextBlock
+        {
+            Text = "Low System Commit / Pagefile Detected",
+            FontSize = 16,
+            FontWeight = FontWeights.Bold,
+            Margin = new Thickness(0, 0, 0, 8)
+        };
+        title.SetResourceReference(TextBlock.ForegroundProperty, "WarnAmber");
+        root.Children.Add(title);
+
+        TextBlock body = new TextBlock
+        {
+            Text = string.Format(
+                CultureInfo.InvariantCulture,
+                "Detected Physical RAM: {0:0.1} GB  |  Pagefile: {1:0.1} GB\nTotal Commit Limit: {2:0.1} GB  |  Available Commit: {3:0.1} GB\n\n" +
+                "Recommended minimum: >= 16 GB Windows pagefile and >= 8 GB available commit.\n" +
+                "On 8-12 GB VRAM GPUs, D3D12 spills heavily into system commit; a small pagefile can cause sudden out-of-memory (OOM) crashes during loading or gameplay.\n\n" +
+                "You can increase your pagefile in Windows Performance Options > Advanced > Virtual Memory, or launch anyway.",
+                physGb, pagefileGb, commitGb, availCommitGb),
+            FontSize = 12.5,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 14)
+        };
+        body.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        root.Children.Add(body);
+
+        StackPanel btnRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        Button btnVm = MakeButton("Virtual Memory...", "BgCard", "FgPrimary", 130, 34, 12, false);
+        btnVm.Margin = new Thickness(0, 0, 8, 0);
+        btnVm.Click += delegate { OpenWindowsVirtualMemorySettings(); };
+        btnRow.Children.Add(btnVm);
+
+        Button btnCancel = MakeButton("Cancel", "BgCard", "FgPrimary", 88, 34, 12, false);
+        btnCancel.Margin = new Thickness(0, 0, 8, 0);
+        btnCancel.Click += delegate { launchAnyway = false; dlg.Close(); };
+        btnRow.Children.Add(btnCancel);
+
+        Button btnLaunch = MakeButton("Launch Anyway", "Accent", "AccentFg", 132, 34, 12, true);
+        btnLaunch.Click += delegate { launchAnyway = true; dlg.Close(); };
+        btnRow.Children.Add(btnLaunch);
+
+        root.Children.Add(btnRow);
+        dlg.Content = root;
+        dlg.ShowDialog();
+        return launchAnyway;
     }
 
     private void BrowseGameDirectory()
@@ -6612,6 +7484,12 @@ public class SanLauncherWindow : Window
     // ==================== CONTROLS.INI TWO-WAY SYNC ====================
     private string GetControlsIniPath(bool forWrite)
     {
+        if (!string.IsNullOrEmpty(controlsIniCustomPath))
+        {
+            string custom = controlsIniCustomPath.Trim();
+            if (forWrite || File.Exists(custom))
+                return custom;
+        }
         string rootIni = System.IO.Path.Combine(baseDir, "controls.ini");
         string dataIni = System.IO.Path.Combine(baseDir, "data", "7952987A", "controls.ini");
         string binIni = System.IO.Path.Combine(baseDir, "bin", "controls.ini");
@@ -6737,6 +7615,11 @@ public class SanLauncherWindow : Window
             f10Values.Remove(key);
         else
             f10Values[key] = val;
+        if (string.Equals(key, "hdr", StringComparison.OrdinalIgnoreCase))
+        {
+            hdrEnabled = string.Equals(val, "on", StringComparison.OrdinalIgnoreCase);
+            SaveLauncherConfig();
+        }
         SaveSettingsIni();
         RefreshAll();
     }
@@ -6842,6 +7725,12 @@ public class SanLauncherWindow : Window
             }
         }
         catch { }
+
+        string iniHdr;
+        if (f10Values.TryGetValue("hdr", out iniHdr))
+            hdrEnabled = string.Equals(iniHdr, "on", StringComparison.OrdinalIgnoreCase);
+        else if (hdrEnabled)
+            f10Values["hdr"] = "on";
     }
 
     private static string NormalizeIniChoice(F10Option opt, string rawVal)
@@ -6896,6 +7785,7 @@ public class SanLauncherWindow : Window
         if (opt.Key == "frame_generator")
         {
             if (rawVal == "2") return "fsr";
+            if (rawVal == "5") return "xess";
         }
         if (opt.Key == "frame_generation")
         {
@@ -6989,6 +7879,7 @@ public class SanLauncherWindow : Window
     private static void SetIniLineInPlace(List<string> lines, string key, string value, string section)
     {
         string formatted = key + " = " + value;
+        int matchedIndex = -1;
         for (int i = lines.Count - 1; i >= 0; i--)
         {
             string t = lines[i].Trim();
@@ -6998,10 +7889,19 @@ public class SanLauncherWindow : Window
             string k = t.Substring(0, eq).Trim();
             if (string.Equals(k, key, StringComparison.OrdinalIgnoreCase))
             {
-                lines[i] = formatted;
-                return;
+                if (matchedIndex < 0)
+                {
+                    lines[i] = formatted;
+                    matchedIndex = i;
+                }
+                else
+                {
+                    lines.RemoveAt(i);
+                    matchedIndex--;
+                }
             }
         }
+        if (matchedIndex >= 0) return;
 
         string header = "[" + section + "]";
         int secStart = -1;
@@ -7064,6 +7964,14 @@ public class SanLauncherWindow : Window
                 "budget=" + streamBudget,
                 "prompts=" + promptStyle,
                 "controls=" + controlsMode,
+                "input_mode=" + inputMode,
+                "controls_ini_path=" + controlsIniCustomPath,
+                "mouse_sens=" + mouseSensitivity,
+                "mouse_invert_y=" + (mouseInvertY ? "1" : "0"),
+                "ds_triggers=" + dsTriggers,
+                "ds_lightbar=" + dsLightbar,
+                "fsr_version=" + fsrVersion,
+                "antilag2_fg=" + (antiLag2Fg ? "1" : "0"),
                 "bvh_fences=" + bvhFences,
                 "hw_rt=" + (hwRt ? "1" : "0"),
                 "hdr=" + (hdrEnabled ? "1" : "0"),
@@ -7093,6 +8001,7 @@ public class SanLauncherWindow : Window
             bool hasThemeMode = false;
             bool hasLegacyDark = false;
             bool legacyDark = true;
+            bool hasInputMode = false;
 
             foreach (string raw in File.ReadAllLines(cfgPath, Encoding.UTF8))
             {
@@ -7126,6 +8035,32 @@ public class SanLauncherWindow : Window
                 else if (k == "budget" && (v == "Auto" || v == "2000" || v == "2500" || v == "3000" || v == "4096")) streamBudget = v;
                 else if (k == "prompts" && (v == "auto" || v == "playstation" || v == "keys" || v == "xbox")) promptStyle = v;
                 else if (k == "controls" && (v == "auto" || v == "mnk" || v == "pad")) controlsMode = v;
+                else if (k == "input_mode")
+                {
+                    if (string.Equals(v, "auto", StringComparison.OrdinalIgnoreCase)) { inputMode = "auto"; hasInputMode = true; }
+                    else if (string.Equals(v, "kbm", StringComparison.OrdinalIgnoreCase)) { inputMode = "kbm"; hasInputMode = true; }
+                    else if (string.Equals(v, "xbox", StringComparison.OrdinalIgnoreCase)) { inputMode = "xbox"; hasInputMode = true; }
+                    else if (string.Equals(v, "playstation", StringComparison.OrdinalIgnoreCase)) { inputMode = "playstation"; hasInputMode = true; }
+                }
+                else if (k == "controls_ini_path") controlsIniCustomPath = v;
+                else if (k == "mouse_sens" && !string.IsNullOrEmpty(v)) mouseSensitivity = v;
+                else if (k == "mouse_invert_y") mouseInvertY = (v == "1");
+                else if (k == "ds_triggers" && (v == "0" || v == "1" || v == "2" || v == "3")) dsTriggers = v;
+                else if (k == "ds_lightbar")
+                {
+                    string hex6;
+                    if (string.Equals(v, "dynamic", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(v))
+                        dsLightbar = "dynamic";
+                    else if (TryNormalizeHexRgb(v, out hex6))
+                        dsLightbar = hex6;
+                }
+                else if (k == "fsr_version")
+                {
+                    if (string.Equals(v, "3.1", StringComparison.OrdinalIgnoreCase)) fsrVersion = "3.1";
+                    else if (string.Equals(v, "4", StringComparison.OrdinalIgnoreCase) || string.Equals(v, "4.0", StringComparison.OrdinalIgnoreCase)) fsrVersion = "4";
+                    else fsrVersion = "auto";
+                }
+                else if (k == "antilag2_fg") antiLag2Fg = (v == "1");
                 else if (k == "bvh_fences" && (v == "Auto" || v == "0" || v == "1")) bvhFences = v;
                 else if (k == "hw_rt") hwRt = (v == "1");
                 else if (k == "hdr") hdrEnabled = (v == "1");
@@ -7154,6 +8089,14 @@ public class SanLauncherWindow : Window
 
             if (!hasThemeMode && hasLegacyDark)
                 themeMode = legacyDark ? "Dark" : "Light";
+            if (!hasInputMode)
+            {
+                if (controlsMode == "mnk") inputMode = "kbm";
+                else if (controlsMode == "pad" && promptStyle == "playstation") inputMode = "playstation";
+                else if (controlsMode == "pad") inputMode = "xbox";
+                else inputMode = "auto";
+            }
+            SyncLegacyInputFields();
         }
         catch { }
     }
