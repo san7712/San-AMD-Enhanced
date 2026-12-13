@@ -199,6 +199,9 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
                 return Some(0);
             }
         }
+        wm::WM_MOUSEWHEEL => {
+            mnk::on_wheel(wparam);
+        }
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => mnk::on_focus_lost(),
         wm::WM_MOVE | wm::WM_SIZE => mnk::refresh_cursor_clip(hwnd),
         wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 => match wparam as u32 {
@@ -247,6 +250,11 @@ extern "system" fn window_proc(
         super::theme::apply_for_setting(hwnd, lparam);
     }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
+        return 0;
+    }
+    // F10 overlay mouse clicks and scroll wheel must work in all input modes,
+    // including KBM (`LARP_MNK=1`) where `mouse_and_keyboard` owns gameplay input.
+    if super::gameinput::mouse::handle_f10_overlay_message(hwnd, message, wparam, lparam) {
         return 0;
     }
     // Darner's mouse and keyboard (`LARP_MNK=1`) take the window's mouse and key messages

@@ -7412,11 +7412,13 @@ public class SanLauncherWindow : Window
         else if (inputMode == "xbox")
         {
             psi.EnvironmentVariables["LARP_CONTROLS"] = "pad";
+            psi.EnvironmentVariables["LARP_MNK"] = "0";
             psi.EnvironmentVariables["LARP_PROMPTS"] = "xbox";
         }
         else if (inputMode == "playstation")
         {
             psi.EnvironmentVariables["LARP_CONTROLS"] = "pad";
+            psi.EnvironmentVariables["LARP_MNK"] = "0";
             psi.EnvironmentVariables["LARP_PROMPTS"] = "playstation";
             if (dsTriggers == "1" || dsTriggers == "2" || dsTriggers == "3")
                 psi.EnvironmentVariables["LARP_DS_TRIGGERS"] = dsTriggers;

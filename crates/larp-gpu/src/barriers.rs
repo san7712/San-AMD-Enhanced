@@ -479,13 +479,17 @@ impl Global {
     /// alone, and NO_ACCESS is no global barrier's.
     fn global_takes(&self) -> bool {
         let [before, after] = self.access;
-        if before == ACCESS_COMMON || after == ACCESS_COMMON {
-            return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
-        }
         if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
             return false;
         }
-        let textures = (before | after) & LAYOUTS.iter().fold(0, |all, l| all | l);
+        let texture_bits = LAYOUTS.iter().fold(0, |all, l| all | l);
+        if before == ACCESS_COMMON || after == ACCESS_COMMON {
+            if after != ACCESS_COMMON {
+                return false;
+            }
+            return (before & texture_bits) & !LAYOUTS[0] == 0;
+        }
+        let textures = (before | after) & texture_bits;
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
@@ -783,8 +787,9 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
-    /// Deduplicates identical `(sync, access)` global barriers in a single
-    /// `Barrier` call, collapsing the batch to `[FULL]` if `FULL` is present.
+    /// Deduplicates, merges same-sync compatible accesses, and drops subsumed
+    /// global barriers in a single `Barrier` call, collapsing to `[FULL]` if
+    /// `FULL` is present.
     fn dedup_global(&mut self) {
         if self.kept.len() <= 1 {
             return;
@@ -794,15 +799,33 @@ impl Read {
             self.kept.push(FULL);
             return;
         }
-        let mut write = 0usize;
-        for read in 0..self.kept.len() {
-            let g = self.kept[read];
-            if !self.kept[..write].contains(&g) {
-                self.kept[write] = g;
-                write += 1;
+        let merge_access = |a: u32, b: u32| -> Option<u32> {
+            if a == ACCESS_NO_ACCESS || b == ACCESS_NO_ACCESS {
+                return (a == b).then_some(a);
             }
+            if a == ACCESS_COMMON || b == ACCESS_COMMON {
+                return Some(ACCESS_COMMON);
+            }
+            Some(a | b)
+        };
+        let mut merged: Vec<Global> = Vec::with_capacity(self.kept.len());
+        'outer: for g in self.kept.drain(..) {
+            for prev in &mut merged {
+                if prev.sync == g.sync
+                    && let (Some(a0), Some(a1)) =
+                        (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
+                {
+                    let candidate = Global { sync: prev.sync, access: [a0, a1] };
+                    if candidate.global_takes() || (prev.access == g.access) {
+                        *prev = candidate;
+                        continue 'outer;
+                    }
+                }
+            }
+            merged.push(g);
         }
-        self.kept.truncate(write);
+        subsume_globals(&mut merged);
+        self.kept = merged;
     }
 
     /// One texture entry of a group, as a barrier on the texture's host

@@ -199,21 +199,28 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
 fn load_config() -> &'static Bindings {
     static CONFIG: OnceLock<Bindings> = OnceLock::new();
     CONFIG.get_or_init(|| {
-        let mut sens = std::env::var("LARP_MOUSE_SENS")
+        let env_sens = std::env::var("LARP_MOUSE_SENS")
             .or_else(|_| std::env::var("DARNER_MOUSE_SENS"))
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.05)
-            .unwrap_or(1.0);
-        let mut invert_y = std::env::var("LARP_MOUSE_INVERT_Y")
+            .filter(|v| v.is_finite() && *v > 0.05);
+        let env_invert_y = std::env::var("LARP_MOUSE_INVERT_Y")
             .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
-            .is_ok_and(|v| v.trim() == "1");
-        let mut wheel_inv = std::env::var("LARP_WHEEL_SCROLL_INVERT")
+            .ok()
+            .map(|v| v.trim() == "1");
+        let env_wheel_inv = std::env::var("LARP_WHEEL_SCROLL_INVERT")
             .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
-            .is_ok_and(|v| v.trim() == "1");
-        let mut auto_center = std::env::var("LARP_VEHICLE_AUTO_CENTER")
+            .ok()
+            .map(|v| v.trim() == "1");
+        let env_auto_center = std::env::var("LARP_VEHICLE_AUTO_CENTER")
             .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
-            .map_or(true, |v| v.trim() != "0");
+            .ok()
+            .map(|v| v.trim() != "0");
+
+        let mut sens = env_sens.unwrap_or(1.0);
+        let mut invert_y = env_invert_y.unwrap_or(false);
+        let mut wheel_inv = env_wheel_inv.unwrap_or(false);
+        let mut auto_center = env_auto_center.unwrap_or(true);
 
         let mut custom: HashMap<String, String> = HashMap::new();
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
@@ -247,22 +254,29 @@ fn load_config() -> &'static Bindings {
             }
         }
 
-        if let Some(v) = custom
-            .get("sensitivity")
-            .or_else(|| custom.get("mouse_sensitivity"))
-            .and_then(|s| s.parse::<f32>().ok())
+        if env_sens.is_none()
+            && let Some(v) = custom
+                .get("sensitivity")
+                .or_else(|| custom.get("mouse_sensitivity"))
+                .and_then(|s| s.parse::<f32>().ok())
         {
             if v.is_finite() && v >= 0.01 {
                 sens = v;
             }
         }
-        if let Some(v) = custom.get("invert_y") {
+        if env_invert_y.is_none()
+            && let Some(v) = custom.get("invert_y")
+        {
             invert_y = v == "1" || v.eq_ignore_ascii_case("true");
         }
-        if let Some(v) = custom.get("wheel_invert") {
+        if env_wheel_inv.is_none()
+            && let Some(v) = custom.get("wheel_invert")
+        {
             wheel_inv = v == "1" || v.eq_ignore_ascii_case("true");
         }
-        if let Some(v) = custom.get("vehicle_auto_center") {
+        if env_auto_center.is_none()
+            && let Some(v) = custom.get("vehicle_auto_center")
+        {
             auto_center = !(v == "0" || v.eq_ignore_ascii_case("false"));
         }
 
@@ -466,6 +480,32 @@ fn dispatch_f10_mouse(
         _ => false,
     }
 }
+/// Routes F10 overlay clicks and wheel scrolling regardless of whether `mnk`
+/// (`LARP_MNK=1`) or `mouse` owns gameplay input.
+#[cfg(windows)]
+pub(crate) fn handle_f10_overlay_message(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if !crate::settings::is_open() {
+        return false;
+    }
+    if CAPTURED.load(Ordering::Relaxed) {
+        set_capture(hwnd, false);
+    }
+    if matches!(
+        message,
+        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MOUSEWHEEL
+    ) && unsafe { wm::GetForegroundWindow() == hwnd }
+    {
+        return dispatch_f10_mouse(hwnd, message, wparam, lparam);
+    }
+    false
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,

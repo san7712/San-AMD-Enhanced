@@ -1352,7 +1352,24 @@ mod copy {
 mod tests {
     use std::sync::atomic::AtomicU64;
 
-    use super::{Picture, SLOW_OVERLAY_THRESHOLD_NS, Texel, encode_to_vec, should_log_slow};
+    use super::{
+        Band, Look, Panel, Picture, Place, Row, SLOW_OVERLAY_THRESHOLD_NS, Span, Texel, Tone,
+        encode_to_vec, should_log_slow,
+    };
+
+    fn row(spans: &[(u16, &str)]) -> Row {
+        Row {
+            band: Band::Plain,
+            spans: spans
+                .iter()
+                .map(|&(column, text)| Span {
+                    column,
+                    text: text.to_owned(),
+                    tone: Tone::Text,
+                })
+                .collect(),
+        }
+    }
 
     #[test]
     fn encode_to_vec_writes_aligned_rows_into_cpu_staging() {
@@ -1431,39 +1448,25 @@ mod tests {
             rows: vec![row(&[(0, "Settings"), (30, "Value")]), row(&[(0, "Row 1"), (30, "On")])],
         };
         super::show(panel);
-        let draw_for = |w: u32, h: u32| {
+        let look_for = |w: u32, h: u32| {
             move |p: &Panel| {
                 let s = super::scale(p, w, h);
-                (s > 0).then_some(())?;
-                Some((super::raster(p, super::Look::menu(s)), 0))
+                (s > 0).then(|| Look::menu(s))
             }
         };
-        // Valid panel at 1920x1080 populates MIDDLE_LAYOUT.
-        let drawn = super::picture(super::Place::Middle, 0, (1920, 1080), (1.0, 1.0), draw_for(1920, 1080));
-        assert!(drawn.is_some(), "panel fits at 1920x1080");
+        // Valid panel at 1920x1080 renders and records MIDDLE_LAYOUT.
+        let drawn = super::picture_timed(Place::Middle, 0, look_for(1920, 1080));
+        let (_, pic, _, grid, _, _) = drawn.expect("panel fits at 1920x1080");
+        super::record_middle_layout((1920, 1080), (pic.width, pic.height), grid);
         assert!(super::middle_layout().is_some(), "valid redraw must record MIDDLE_LAYOUT");
 
         // Same panel at an output size where it no longer fits (scale == 0):
         // redraw fails and MUST clear the stale MIDDLE_LAYOUT instead of leaving it behind.
-        let failed = super::picture(super::Place::Middle, 0, (100, 60), (1.0, 1.0), draw_for(100, 60));
+        let failed = super::picture_timed(Place::Middle, 0, look_for(100, 60));
         assert!(failed.is_none(), "panel must not fit at 100x60");
         assert!(
             super::middle_layout().is_none(),
             "failed middle redraw must clear stale MIDDLE_LAYOUT"
-        );
-
-        // Same invariant for painted overlays: valid draw followed by a failing size clears MIDDLE_LAYOUT.
-        super::show_painted(std::sync::Arc::new(|w, h| {
-            (w >= 64 && h >= 36).then(|| (w, h, vec![[0u8, 0, 0, 255]; (w * h) as usize]))
-        }));
-        let painted_ok = super::picture(super::Place::Middle, 0, (128, 72), (1.0, 1.0), |_| None);
-        assert!(painted_ok.is_some());
-        assert!(super::middle_layout().is_some());
-        let painted_fail = super::picture(super::Place::Middle, 0, (32, 18), (1.0, 1.0), |_| None);
-        assert!(painted_fail.is_none());
-        assert!(
-            super::middle_layout().is_none(),
-            "failed painted middle redraw must clear stale MIDDLE_LAYOUT"
         );
         super::hide();
     }

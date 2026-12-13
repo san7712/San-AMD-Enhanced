@@ -723,7 +723,15 @@ mod mouse_tests {
             file: super::super::file::File::parse(""),
             opts: larp_game::settings::SETTINGS
                 .iter()
-                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None })
+                .map(|def| super::super::Opt {
+                    def,
+                    wanted: None,
+                    custom_value: None,
+                    running: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                })
                 .collect(),
             menu,
             manager: None,
