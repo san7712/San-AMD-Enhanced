@@ -7234,7 +7234,7 @@ public class SanLauncherWindow : Window
                 }
 
                 FileInfo fi = new FileInfo(currentTmp);
-                if (!fi.Exists || fi.Length <= 102400)
+                if (!fi.Exists || fi.Length <= 16 * 1024)
                     throw new IOException(fileName + " download was too small (" + (fi.Exists ? fi.Length.ToString(CultureInfo.InvariantCulture) : "0") + " bytes).");
 
                 byte[] hdr = new byte[2];
