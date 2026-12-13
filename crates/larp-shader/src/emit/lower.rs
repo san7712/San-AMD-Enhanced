@@ -9697,10 +9697,14 @@ impl<'a> Lower<'a> {
         if self.joined_alike(src) {
             return Ok(false);
         }
+        // Not on an AMD host: AMD's D3D12 shader compiler (`amdxc64.dll`) crashes or faults on
+        // the widened form (RX 9070 XT, `larp-amd` #348 / PR #419); keeping the handle
+        // non-uniform per lane avoids both compiler crashes and world-entry device removals.
         let widenable = matches!(self.x.native.io, StageIo::Cs(_))
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            && !host_is_amd()
             && self.whole_blocks.is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);
