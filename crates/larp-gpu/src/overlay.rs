@@ -299,9 +299,9 @@ impl Look {
         Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true }
     }
 
-    /// The corner panel's: closer set, with no line around it.
+    /// The corner panel's: closer set, with a subtle dark-theme border.
     fn corner(scale: f32) -> Look {
-        Look { scale, margin: 12, row: 22, border: false }
+        Look { scale, margin: 12, row: 22, border: true }
     }
 
     /// A length before scaling, in the picture's pixels.
@@ -310,22 +310,25 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+// Dark-theme palette matched to launcher/SanLauncher.cs (ApplyThemeResources dark mode).
+const BACKGROUND: [u8; 3] = [18, 22, 31];     // BgSidebar #12161F
+const BORDER: [u8; 3] = [54, 65, 86];         // BorderStrong #364156
+const TITLE_BAND: [u8; 3] = [23, 28, 38];     // BgCard #171C26
+const SELECTED_BAND: [u8; 3] = [43, 24, 28];  // AccentSoft #2B181C
+pub const ACCENT: [u8; 3] = [229, 72, 77];    // Accent #E5484D
+pub const ACCENT_HOV: [u8; 3] = [240, 90, 95]; // AccentHov #F05A5F
+const RULE: [u8; 3] = [34, 41, 56];           // Divider #222938
+const MARK: [u8; 3] = [243, 245, 248];        // FgPrimary #F3F5F8
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Heading => [243, 245, 248], // FgPrimary #F3F5F8
+        Tone::Text => [216, 222, 232],    // crisp high-contrast body text
+        Tone::Dim => [152, 162, 179],     // FgSecondary/FgMuted #98A2B3
+        Tone::Value => [146, 210, 255],   // crisp readable value highlight
+        Tone::Fixed => [245, 185, 66],    // WarnAmber #F5B942
+        Tone::Now => [61, 214, 140],      // OkGreen #3DD68C
+        Tone::Later => [245, 185, 66],    // WarnAmber #F5B942
         Tone::Rgb(colour) => colour,
     }
 }
@@ -405,8 +408,19 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
-            Band::Title => fill(one, y0, width - one, y1, TITLE_BAND),
-            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND),
+            Band::Title => {
+                fill(one, y0, width - one, y1, TITLE_BAND);
+                let accent_h = px(2).max(1);
+                fill(one, y0, width - one, (y0 + accent_h).min(y1), ACCENT);
+                fill(one, y1.saturating_sub(one), width - one, y1, RULE);
+            }
+            Band::Selected => {
+                let left = px(look.margin / 2);
+                let right = width - left;
+                fill(left, y0, right, y1, SELECTED_BAND);
+                let bar_w = px(3).max(2);
+                fill(left, y0, (left + bar_w).min(right), y1, ACCENT);
+            }
             Band::Rule => {
                 let line = px(y + rh / 2);
                 fill(px(look.margin), line, width - px(look.margin), line + one, RULE);

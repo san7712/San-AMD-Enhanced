@@ -25,8 +25,26 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
-/// environment was read.
+/// Display mode of the F9 performance overlay: Off -> Compact -> Detailed -> Off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Off = 0,
+    Compact = 1,
+    Detailed = 2,
+}
+
+impl Mode {
+    fn from_toggles(t: u32) -> Self {
+        match t % 3 {
+            1 => Self::Compact,
+            2 => Self::Detailed,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Toggles of the panel so far (`% 3`: 0 Off, 1 Compact, 2 Detailed);
+/// [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
 
@@ -36,19 +54,32 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let on = std::env::var("LARP_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
-    let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
+    let initial = match std::env::var("LARP_PERF_OVERLAY").ok().as_deref().map(str::trim) {
+        None | Some("" | "0" | "off" | "OFF" | "false" | "FALSE") => 0u32,
+        Some("2" | "detailed" | "DETAILED" | "full" | "FULL") => 2u32,
+        Some(_) => 1u32,
+    };
+    let _ = TOGGLES.compare_exchange(UNREAD, initial, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
 
-/// Shows the panel if it is hidden, hides it if it shows.
+/// Cycles the performance overlay: Off -> Compact -> Detailed -> Off.
 pub fn toggle() {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
-    // is not shown after.
-    let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
-        super::hide_corner();
+    // is not shown after, and Compact <-> Detailed redraws immediately.
+    let mut sampler = sampler::lock();
+    let next = TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    match Mode::from_toggles(next) {
+        Mode::Off => {
+            *sampler = None;
+            super::hide_corner();
+        }
+        Mode::Compact | Mode::Detailed => {
+            if let Some(s) = sampler.as_mut() {
+                s.clear_refresh();
+            }
+        }
     }
 }
 
@@ -84,7 +115,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PREP_MS, PRESENTS, TOGGLES, toggles};
+    use super::{BUSY, COPIED, Mode, Ordering, PREP_MS, PRESENTS, TOGGLES, toggles};
 
     /// The panel's width in characters, enough for "resolution" and a
     /// render and output size of 4K. The graph has a bar for each three
@@ -131,8 +162,9 @@ mod sampler {
 
     /// What the panel is made from, kept while it shows.
     pub(super) struct Sampler {
-        /// The [`TOGGLES`] it was started at: shown again, it starts anew.
-        toggles: u32,
+        /// The visibility cycle (`TOGGLES / 3`) it was started at: hiding and
+        /// showing again starts anew, while Compact -> Detailed preserves history.
+        cycle: u32,
         last: Instant,
         /// The last frames' times, milliseconds, oldest first.
         times: VecDeque<f32>,
@@ -148,6 +180,15 @@ mod sampler {
         rt: Seen,
         upscales: Seen,
         cpu: CpuMeter,
+        /// Reusable scratch buffers to avoid per-refresh allocations.
+        scratch_times: Vec<f32>,
+        scratch_minute: Vec<f32>,
+    }
+
+    impl Sampler {
+        pub(super) fn clear_refresh(&mut self) {
+            self.refreshed = None;
+        }
     }
 
     /// Process CPU utilization sampler (total `GetProcessTimes` kernel+user
@@ -247,7 +288,7 @@ mod sampler {
         let vram_spilling =
             input.vram_target > 0 && input.shared_used >= TWO_GIB && input.vram_used >= input.vram_target;
         if vram_over_budget || vram_high_stage || vram_spilling {
-            return ("VRAM!", Tone::Rgb([255, 110, 96]));
+            return ("VRAM!", Tone::Rgb([255, 107, 107]));
         }
         if input.pipelines_making > 0 {
             return ("Shaders", Tone::Fixed);
@@ -298,18 +339,20 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
-        if toggles() % 2 == 0 {
+        if Mode::from_toggles(toggles()) == Mode::Off {
             return;
         }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
-        if t % 2 == 0 {
+        let mode = Mode::from_toggles(t);
+        if mode == Mode::Off {
             return;
         }
+        let cycle = t / 3;
         let now = Instant::now();
-        if held.as_ref().is_none_or(|s| s.toggles != t) {
+        if held.as_ref().is_none_or(|s| s.cycle != cycle) {
             *held = Some(Sampler {
-                toggles: t,
+                cycle,
                 last: now,
                 times: VecDeque::with_capacity(GRAPH + 1),
                 minute: VecDeque::new(),
@@ -319,10 +362,12 @@ mod sampler {
                 rt: Seen::new(crate::rt::activity().0),
                 upscales: Seen::new(crate::dlss::last_upscale().0),
                 cpu: CpuMeter::new(),
+                scratch_times: Vec::with_capacity(GRAPH + 1),
+                scratch_minute: Vec::new(),
             });
         }
         let s = held.as_mut().expect("made above");
-        if s.refreshed.is_some() {
+        if s.refreshed.is_some() || !s.times.is_empty() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
             s.times.push_back(ms);
             if s.times.len() > GRAPH {
@@ -344,7 +389,7 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        let panel = s.panel(now);
+        let panel = s.panel(now, mode);
         super::super::show_in_corner(panel);
         let gather_ns = gather_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         if gather_ns > super::super::SLOW_OVERLAY_THRESHOLD_NS {
@@ -580,8 +625,8 @@ mod sampler {
     }
 
     /// The rate frame generation presents at, in the head; and ray tracing,
-    /// the layer's upscaler and frame generation while they run.
-    const GENERATED: [u8; 3] = [132, 204, 148];
+    /// the layer's upscaler and frame generation while they run (`OkGreen` #3DD68C).
+    const GENERATED: [u8; 3] = [61, 214, 140];
 
     /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
     /// together, and the card's memory no pool names.
@@ -638,7 +683,7 @@ mod sampler {
     }
 
     impl Sampler {
-        fn panel(&mut self, now: Instant) -> Panel {
+        fn panel(&mut self, now: Instant, mode: Mode) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
@@ -667,8 +712,7 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let longest = self.times.iter().copied().fold(0.0f32, f32::max);
-            let mut head = Vec::new();
+            let mut head = Vec::with_capacity(4);
             if n > 0 {
                 let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
                 let mut after = rate.chars().count() as u16 * 2 + 1;
@@ -685,15 +729,127 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
-            // The PC and the card: the processor with the process's private
-            // committed bytes and the frame time; the
-            // memory installed with the share of it in use and its use; the
-            // card with how busy it was in the frame line's last second and
-            // its own memory in use; and the time since the start.
-            let mut rows = Vec::new();
+
             let groups = crate::host::host().and_then(|h| h.video_memory_groups());
             let [busy, copied, prep_ms] =
                 [&BUSY, &COPIED, &PREP_MS].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+            let target = groups.map(|g| crate::cardmem::figures().map_or(g[0][0], |f| f.target()));
+            let fps = (n > 0 && sum > 0.0).then(|| n as f32 * 1000.0 / sum);
+            let (limit_label, limit_tone) = classify_bottleneck(BottleneckInput {
+                vram_used: groups.map_or(0, |g| g[0][1]),
+                vram_target: target.unwrap_or(0),
+                vram_budget: groups.map_or(0, |g| g[0][0]),
+                shared_used: groups.map_or(0, |g| g[1][1]),
+                dynamic_stage: crate::cardmem::dynamic_stage(),
+                pipelines_making: making.max(waiting),
+                fps,
+                cap_fps: crate::frame::cap_fps(),
+                gpu_busy: busy,
+            });
+            let cpu_pct = self.cpu.sample(now);
+
+            // Reuse scratch buffer for 1% / 0.1% lows to avoid per-refresh Vec allocations.
+            self.scratch_minute.clear();
+            self.scratch_minute.extend(self.minute.iter().copied());
+            self.scratch_minute.sort_by(|a, b| b.total_cmp(a));
+            let slowest = &self.scratch_minute;
+            let low = |share: f32| {
+                let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
+                slowest[..k].iter().sum::<f32>() / k as f32
+            };
+
+            // Upscaler status.
+            let (dispatches, kind, [rw, rh, ow, oh]) = crate::dlss::last_upscale();
+            let upscaling = self.upscales.live(dispatches, now);
+            let named = |kind: u32| match kind {
+                crate::dlss::DLSS => "DLSS".to_owned(),
+                crate::dlss::FSR => fsr(crate::fsr::version()),
+                _ => larp_core::i18n::text("perf.title_own").to_owned(),
+            };
+            let told = crate::dlss::told();
+            let (upscaler, upscaler_tone) = match told {
+                _ if upscaling => (named(kind), Tone::Rgb(GENERATED)),
+                crate::dlss::OWN => (named(told), Tone::Value),
+                _ => (named(told), Tone::Dim),
+            };
+
+            // Frame generation status.
+            let (fg, fg_tone) = match crate::dlssfg::running() {
+                // Intel's XeSS frame generation (`crate::xefg`): its version and the frames shown to each of the title's.
+                _ if crate::xefg::status().is_some() => {
+                    let (v, shown) = crate::xefg::status().unwrap_or_default();
+                    (format!("XeSS {v} {shown}x"), Tone::Rgb(GENERATED))
+                }
+                _ if crate::xefg::presents() => ("XeSS (waiting)".to_owned(), Tone::Dim),
+                Some(crate::dlssfg::Generator::Dlss) if each > 0 => (format!("DLSS {}x", each + 1), Tone::Rgb(GENERATED)),
+                Some(crate::dlssfg::Generator::Fsr) if each > 0 => {
+                    (format!("{} {}x", fsr(crate::dlssfg::fsr_version_made()), each + 1), Tone::Rgb(GENERATED))
+                }
+                _ => (larp_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim),
+            };
+
+            if mode == Mode::Compact {
+                let mut rows = Vec::with_capacity(14);
+                rows.push(Row {
+                    band: Band::Title,
+                    spans: vec![span(0, "Performance", Tone::Heading), right("F9: Details", Tone::Dim)],
+                });
+                rows.push(Row { band: Band::Head, spans: head });
+                rows.push(Row { band: Band::Rule, spans: Vec::new() });
+                if slowest.len() >= LOWS_LEAST {
+                    rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
+                } else {
+                    rows.push(line(larp_core::i18n::text("perf.1pct_low"), "-", Tone::Dim));
+                }
+                rows.push(line("Limit", limit_label, limit_tone));
+                if !busy.is_nan() {
+                    rows.push(line("GPU", format!("{busy:.0}%"), Tone::Value));
+                } else {
+                    rows.push(line("GPU", "--", Tone::Dim));
+                }
+                let cpu_compact = match (
+                    cpu_pct.filter(|p| p.is_finite()),
+                    prep_ms.is_finite() && prep_ms >= 0.0,
+                ) {
+                    (Some(cpu), _) => Some(format!("{cpu:.0}%")),
+                    (None, true) => Some(format!("{prep_ms:.1} ms")),
+                    (None, false) => None,
+                };
+                if let Some(cpu_text) = cpu_compact {
+                    rows.push(line("CPU", cpu_text, Tone::Value));
+                } else {
+                    rows.push(line("CPU", "--", Tone::Dim));
+                }
+                if let Some(g) = groups {
+                    let vram_tone = if g[0][1] > g[0][0] { Tone::Rgb([255, 107, 107]) } else { Tone::Value };
+                    rows.push(line("VRAM", format!("{:.1} / {:.1} GB", gb(g[0][1]), gb(g[0][0])), vram_tone));
+                }
+                rows.push(Row { band: Band::Rule, spans: Vec::new() });
+                let upscaler_compact = if upscaling && rw > 0 && ow > 0 {
+                    match mode_key(rw, ow) {
+                        Some(key) => format!("{upscaler} ({})", larp_core::i18n::text(key)),
+                        None => upscaler,
+                    }
+                } else {
+                    upscaler
+                };
+                rows.push(line(larp_core::i18n::text("perf.upscaler"), upscaler_compact, upscaler_tone));
+                rows.push(line(larp_core::i18n::text("perf.frame_gen"), fg, fg_tone));
+                match crate::antilag::status() {
+                    Some((true, _)) => rows.push(line("Anti-Lag 2", larp_core::i18n::text("menu.choice.on"), Tone::Now)),
+                    Some((false, _)) => rows.push(line("Anti-Lag 2", "Paused (FG)", Tone::Dim)),
+                    None => rows.push(line("Anti-Lag 2", larp_core::i18n::text("menu.choice.off"), Tone::Dim)),
+                }
+                return Panel { columns: COLUMNS, rows };
+            }
+
+            // Detailed view: full hardware, frame-time graph, memory pools, RT, and pipeline diagnostics.
+            let mut rows = Vec::with_capacity(32);
+            rows.push(Row {
+                band: Band::Title,
+                spans: vec![span(0, "Performance (Detailed)", Tone::Heading), right("F9: Hide", Tone::Dim)],
+            });
             let commit = crate::host::private_bytes();
             let frame_time = if n > 0 { format!("{:.1} ms", sum / n as f32) } else { "-".to_owned() };
             rows.push(device(cpu_name(), format!("{:.1} GB  {frame_time}", gb(commit))));
@@ -715,9 +871,11 @@ mod sampler {
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
-            let mut sorted: Vec<f32> = self.times.iter().copied().collect();
-            sorted.sort_by(f32::total_cmp);
-            let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+            let longest = self.times.iter().copied().fold(0.0f32, f32::max);
+            self.scratch_times.clear();
+            self.scratch_times.extend(self.times.iter().copied());
+            self.scratch_times.sort_by(f32::total_cmp);
+            let median = self.scratch_times.get(self.scratch_times.len() / 2).copied().unwrap_or(0.0);
             let top = longest.max(1000.0 / 30.0);
             let bars = self
                 .times
@@ -731,15 +889,6 @@ mod sampler {
                 band: Band::Bars(bars),
                 spans: Vec::new(),
             });
-            // The last minute's frames: the slowest hundredth and the
-            // slowest thousandth of them, each as the mean of those
-            // frames' times (at least one frame), and the longest.
-            let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
-            slowest.sort_by(|a, b| b.total_cmp(a));
-            let low = |share: f32| {
-                let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
-                slowest[..k].iter().sum::<f32>() / k as f32
-            };
             if slowest.len() >= LOWS_LEAST {
                 rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
@@ -749,37 +898,16 @@ mod sampler {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
                 }
             }
-            // Active limiter classification, process CPU / prep time, and card load.
-            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            let target = groups.map(|g| crate::cardmem::figures().map_or(g[0][0], |f| f.target()));
-            let fps = (n > 0 && sum > 0.0).then(|| n as f32 * 1000.0 / sum);
-            let (limit_label, limit_tone) = classify_bottleneck(BottleneckInput {
-                vram_used: groups.map_or(0, |g| g[0][1]),
-                vram_target: target.unwrap_or(0),
-                vram_budget: groups.map_or(0, |g| g[0][0]),
-                shared_used: groups.map_or(0, |g| g[1][1]),
-                dynamic_stage: crate::cardmem::dynamic_stage(),
-                pipelines_making: making.max(waiting),
-                fps,
-                cap_fps: crate::frame::cap_fps(),
-                gpu_busy: busy,
-            });
             rows.push(line("Limit", limit_label, limit_tone));
-            if let Some(cpu_text) = format_cpu_value(self.cpu.sample(now), prep_ms) {
+            if let Some(cpu_text) = format_cpu_value(cpu_pct, prep_ms) {
                 rows.push(line("CPU", cpu_text, Tone::Value));
             }
             if !busy.is_nan() {
                 rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
             }
-            // Memory: the process's private committed bytes
-            // (`crate::host::private_bytes`); the card's own memory in
-            // use, the target the layer aims to stay under
-            // (`crate::cardmem`) and the budget, then that memory by the
-            // layer's pools ([`memory`]); and the PC's memory shared with
-            // the card once it is used.
             rows.push(line("Commit", format!("{:.1} GB", gb(commit)), Tone::Value));
             if let (Some(g), Some(target)) = (groups, target) {
-                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
+                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Rgb([255, 107, 107]) } else { Tone::Value };
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
                 memory(&mut rows, g[0][0], g[0][1]);
                 if g[1][1] >= 1 << 29 {
@@ -790,10 +918,6 @@ mod sampler {
                     ));
                 }
             }
-            // Ray tracing: on while the host builds the title's structures
-            // (the title builds its top level every frame while it traces),
-            // idle while host ray tracing is set up but built nothing in the
-            // last second, off without it.
             let (builds, host_rt) = crate::rt::activity();
             let (rt, rt_tone) = match (self.rt.live(builds, now), host_rt) {
                 (true, _) => ("menu.choice.on", Tone::Rgb(GENERATED)),
@@ -801,24 +925,6 @@ mod sampler {
                 (false, false) => ("menu.choice.off", Tone::Dim),
             };
             rows.push(line("RT", larp_core::i18n::text(rt), rt_tone));
-            // The upscaler: while the title's upscaler dispatches reached
-            // the layer in the last second, the one of the last (FSR with
-            // the version AMD's runtime runs), its mode and its render and
-            // output size; else the title's own, or, dim, the one the title
-            // was last told (it upscales nothing now).
-            let (dispatches, kind, [rw, rh, ow, oh]) = crate::dlss::last_upscale();
-            let upscaling = self.upscales.live(dispatches, now);
-            let named = |kind: u32| match kind {
-                crate::dlss::DLSS => "DLSS".to_owned(),
-                crate::dlss::FSR => fsr(crate::fsr::version()),
-                _ => larp_core::i18n::text("perf.title_own").to_owned(),
-            };
-            let told = crate::dlss::told();
-            let (upscaler, upscaler_tone) = match told {
-                _ if upscaling => (named(kind), Tone::Rgb(GENERATED)),
-                crate::dlss::OWN => (named(told), Tone::Value),
-                _ => (named(told), Tone::Dim),
-            };
             rows.push(line(larp_core::i18n::text("perf.upscaler"), upscaler, upscaler_tone));
             if upscaling && rw > 0 && ow > 0 {
                 let ratio = f64::from(ow) / f64::from(rw);
@@ -829,34 +935,14 @@ mod sampler {
                 rows.push(line(larp_core::i18n::text("perf.mode"), mode, Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.resolution"), format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }
-            // Frame generation: the generator that generates now, its
-            // version (FSR's as AMD's runtime named it for the context it
-            // made) and the frames shown for each of the title's.
-            let (fg, fg_tone) = match crate::dlssfg::running() {
-                // Intel's XeSS frame generation (`crate::xefg`): its version and the frames shown to each of the title's.
-                _ if crate::xefg::status().is_some() => {
-                    let (v, shown) = crate::xefg::status().unwrap_or_default();
-                    (format!("XeSS {v} {shown}x"), Tone::Rgb(GENERATED))
-                }
-                _ if crate::xefg::presents() => ("XeSS (waiting)".to_owned(), Tone::Dim),
-                Some(crate::dlssfg::Generator::Dlss) if each > 0 => (format!("DLSS {}x", each + 1), Tone::Rgb(GENERATED)),
-                Some(crate::dlssfg::Generator::Fsr) if each > 0 => {
-                    (format!("{} {}x", fsr(crate::dlssfg::fsr_version_made()), each + 1), Tone::Rgb(GENERATED))
-                }
-                _ => (larp_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim),
-            };
             rows.push(line(larp_core::i18n::text("perf.frame_gen"), fg, fg_tone));
-            // AMD Anti-Lag 2: on with the frames it paced, paused while frame generation runs.
             match crate::antilag::status() {
                 Some((true, paced)) => {
-                    rows.push(line("ANTI-LAG 2", format!("{} ({paced})", larp_core::i18n::text("menu.choice.on")), Tone::Value))
+                    rows.push(line("Anti-Lag 2", format!("{} ({paced})", larp_core::i18n::text("menu.choice.on")), Tone::Now))
                 }
-                Some((false, _)) => rows.push(line("ANTI-LAG 2", "paused (frame gen)", Tone::Dim)),
-                None => rows.push(line("ANTI-LAG 2", larp_core::i18n::text("menu.choice.off"), Tone::Dim)),
+                Some((false, _)) => rows.push(line("Anti-Lag 2", "Paused (FG)", Tone::Dim)),
+                None => rows.push(line("Anti-Lag 2", larp_core::i18n::text("menu.choice.off"), Tone::Dim)),
             }
-            // Host pipelines made and loaded so far; and, while any is being
-            // made, those being made now and those queued behind them (the
-            // queue's count holds both).
             rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
             if waiting > 0 {
                 let queued = waiting.saturating_sub(making);

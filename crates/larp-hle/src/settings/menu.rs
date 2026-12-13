@@ -574,7 +574,7 @@ fn show(s: &State) {
     let page_names = classic_tab_names();
     let cols = classic_tab_columns();
     for (i, name) in page_names.iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
+        let tone = if i == page { Tone::Rgb(overlay::ACCENT_HOV) } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
         } else {
@@ -603,7 +603,11 @@ fn show(s: &State) {
         let opt = &s.opts[o];
         let selected = top + slot == at;
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
+        let mut spans = Vec::with_capacity(4);
+        if selected {
+            spans.push(span(0, ">", Tone::Rgb(overlay::ACCENT)));
+        }
+        spans.push(span(LABEL_AT, setting_label(opt.def), label_tone));
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
@@ -613,7 +617,7 @@ fn show(s: &State) {
                 spans.push(span(
                     VALUE_AT,
                     format!("< {} >", opt.display_text(pick(e))),
-                    Tone::Value,
+                    Tone::Heading,
                 ));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
