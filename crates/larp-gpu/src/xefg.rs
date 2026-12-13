@@ -167,6 +167,11 @@ fn asked() -> u32 {
     }
 }
 
+/// True when XeSS frame generation is selected and a multiplier >= 2x is active.
+pub(crate) fn is_requested() -> bool {
+    generating_named() && asked() >= 2
+}
+
 /// For the menu, with XeSS named but its swap chain not made: why.
 pub(crate) fn why_not_live() -> String {
     match API.get() {
@@ -215,29 +220,44 @@ pub(crate) fn status() -> Option<(String, u32)> {
 
 /// Resolve one SDK component from `LARP_XESS_PATH` or next to the executable (`bin\xess` or `bin`).
 fn sdk_path(name: &str) -> Result<std::path::PathBuf, String> {
-    let path = if let Some(folder) = std::env::var_os("LARP_XESS_PATH").filter(|p| !p.is_empty()) {
-        std::path::PathBuf::from(folder).join(name)
-    } else {
-        let exe = std::env::current_exe().map_err(|e| format!("XeSS: executable path unavailable ({e})"))?;
-        let bin = exe.parent().ok_or("XeSS: executable has no parent directory")?;
-        let nested = bin.join("xess").join(name);
-        if nested.is_file() { nested } else { bin.join(name) }
-    };
-    path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(folder) = std::env::var_os("LARP_XESS_PATH").filter(|p| !p.is_empty()) {
+        candidates.push(std::path::PathBuf::from(folder).join(name));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(bin) = exe.parent() {
+            candidates.push(bin.join("xess").join(name));
+            candidates.push(bin.join(name));
+        }
+    }
+    if let Some(found) = candidates.iter().find(|p| p.is_file()) {
+        return Ok(found.canonicalize().unwrap_or_else(|_| found.clone()));
+    }
+    let searched = candidates
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!("{name} not found (searched: {searched})"))
 }
 
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    let open = |name: &str| -> Result<_, String> {
+    let open = |name: &str| -> Result<(_, std::path::PathBuf), String> {
         use std::os::windows::ffi::OsStrExt;
         let path = sdk_path(name)?;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: a terminated path.
         let module = unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
-        if module.is_null() { Err(format!("no {}", path.display())) } else { Ok(module) }
+        if module.is_null() {
+            let err = std::io::Error::last_os_error();
+            Err(format!("LoadLibraryExW failed for {} ({err})", path.display()))
+        } else {
+            Ok((module, path))
+        }
     };
-    let xell = open("libxell.dll")?;
-    let fg = open("libxess_fg.dll")?;
+    let (xell, xell_path) = open("libxell.dll")?;
+    let (fg, fg_path) = open("libxess_fg.dll")?;
     let find = |m, name: &CStr| -> Result<usize, String> {
         // SAFETY: a loaded module and a terminated name.
         unsafe { GetProcAddress(m, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("no {}", name.to_string_lossy()))
@@ -254,6 +274,12 @@ fn load() -> Result<Api, String> {
     if unsafe { get_version(&mut v) } == SUCCESS {
         let _ = VERSION.set(format!("{}.{}.{}", v.major, v.minor, v.patch));
     }
+    tracing::info!(
+        xell = %xell_path.display(),
+        fg = %fg_path.display(),
+        version = VERSION.get().map_or("?", String::as_str),
+        "XeSS frame generation: loaded SDK DLLs"
+    );
     Ok(Api {
         create: f!(fg, c"xefgSwapChainD3D12CreateContext"),
         set_logging: f!(fg, c"xefgSwapChainSetLoggingCallback"),
@@ -651,10 +677,17 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
-    if status.frames_presented > 1 {
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
+    let shown = if status.frames_presented > 1 {
+        status.frames_presented
+    } else if r.enabled && r.tagged && status.frame_gen_result == SUCCESS && status.is_frame_gen_enabled != 0 {
+        r.interpolated + 1
+    } else {
+        0
+    };
+    if shown > 1 {
+        if GENERATED.fetch_add(u64::from(shown - 1), Relaxed) == 0 {
+            tracing::info!(shown, "XeSS frame generation: generating");
         }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
+        SHOWN_EACH.store(shown, Relaxed);
     }
 }

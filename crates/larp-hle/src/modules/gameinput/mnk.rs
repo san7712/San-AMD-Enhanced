@@ -47,9 +47,14 @@ use super::{
 };
 use crate::mousehook::{self, VehicleSeat};
 
-const DEFAULT_MOUSE_SENS: f32 = 0.0015;
+/// Default native camera sensitivity (radians per raw count) when `LARP_MOUSE_SENS` / `sensitivity = 1.0`.
+/// ~0.0008 rad/count gives a comfortable ~25 cm / 360° feel at 800 DPI (~12.5 cm at 1600 DPI).
+const DEFAULT_MOUSE_SENS: f32 = 0.0008;
 const MIN_MOUSE_SENS: f32 = 0.00005;
-const MAX_MOUSE_SENS: f32 = 0.05;
+const MAX_MOUSE_SENS: f32 = 0.015;
+/// Values above this threshold are treated as user-facing multipliers (e.g. `1.0` from
+/// the launcher or `controls.ini`), while smaller values remain raw radians per count.
+const RAW_RAD_THRESHOLD: f32 = 0.05;
 const DEFAULT_WHEEL_SENS: f32 = 0.008;
 const WHEEL_DEADZONE: f32 = 0.28;
 /// The key that lets the mouse go and takes it back (F7 to F10 are the layer's own).
@@ -76,10 +81,59 @@ static ON: LazyLock<std::sync::atomic::AtomicBool> =
 static NATIVE_MOUSE_ALLOWED: LazyLock<bool> = LazyLock::new(|| !var_is("LARP_NATIVE_MOUSE", "0"));
 static MOUSE_INVERT_Y: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MOUSE_INVERT_Y", "1"));
 static BINDINGS_ONLY: LazyLock<bool> = LazyLock::new(|| var_is("LARP_BINDINGS_ONLY", "1"));
+fn resolve_mouse_sens(v: f32) -> f32 {
+    let rad = if v > RAW_RAD_THRESHOLD {
+        v * DEFAULT_MOUSE_SENS
+    } else {
+        v
+    };
+    rad.clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS)
+}
+
+fn controls_ini_sensitivity() -> Option<f32> {
+    let mut candidates = Vec::new();
+    if let Some(explicit) = std::env::var_os("LARP_CONTROLS_INI").filter(|p| !p.is_empty()) {
+        candidates.push(std::path::PathBuf::from(explicit));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(bin) = exe.parent() {
+            if let Some(root) = bin.parent() {
+                candidates.push(root.join("controls.ini"));
+                candidates.push(root.join("data").join("7952987A").join("controls.ini"));
+            }
+            candidates.push(bin.join("controls.ini"));
+        }
+    }
+    for path in candidates {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        for raw_line in text.lines() {
+            let line = raw_line.split(['#', ';']).next().unwrap_or("").trim();
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let k = k.trim();
+            if k.eq_ignore_ascii_case("sensitivity") || k.eq_ignore_ascii_case("mouse_sensitivity") {
+                if let Ok(parsed) = v.trim().parse::<f32>() {
+                    if parsed.is_finite() && parsed > 0.0 {
+                        return Some(parsed);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    None
+}
+
 static MOUSE_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
     let sens = var_f32("LARP_MOUSE_SENS")
-        .unwrap_or(DEFAULT_MOUSE_SENS)
-        .clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
+        .filter(|&v| v > 0.0)
+        .or_else(controls_ini_sensitivity)
+        .map(resolve_mouse_sens)
+        .unwrap_or(DEFAULT_MOUSE_SENS);
     AtomicU32::new(sens.to_bits())
 });
 static WHEEL_SENS: LazyLock<f32> = LazyLock::new(|| {

@@ -89,6 +89,17 @@ public class SanLauncherWindow : Window
     [DllImport("user32.dll")]
     private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
 
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    private const int SW_RESTORE = 9;
+
     [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
@@ -199,6 +210,9 @@ public class SanLauncherWindow : Window
     private string themeMode = "System"; // "System", "Dark", "Light"
     private bool darkMode = true;
     private bool windowClosing = false;
+    private bool isLaunchingGame = false;
+    private Process activeGameProcess = null;
+    private readonly object activeGameLock = new object();
     private Button btnThemeToggle;
     private UserPreferenceChangedEventHandler sysPrefHandler;
 
@@ -579,6 +593,8 @@ public class SanLauncherWindow : Window
     private TextBlock lblPlayUpdateBannerText;
     private Border cardPlayPagefileBanner;
     private TextBlock lblPlayPagefileBannerText;
+    private Border cardPlayXessNotice;
+    private TextBlock lblPlayXessNoticeText;
     private bool pagefileBannerDismissed = false;
     private readonly List<Button> playConsoleBtns = new List<Button>();
     private readonly List<Button> playRtBtns = new List<Button>();
@@ -3414,7 +3430,7 @@ public class SanLauncherWindow : Window
                     "Mouse Sensitivity",
                     "Adjust how fast the camera turns.",
                     "Adjust how fast the camera turns.",
-                    new object[] { "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0" },
+                    new object[] { "0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0" },
                     mouseSensitivity,
                     delegate(string v)
                     {
@@ -3843,6 +3859,7 @@ public class SanLauncherWindow : Window
         btnPlayPrimary.Margin = new Thickness(0, 0, 10, 0);
         btnPlayPrimary.Click += delegate
         {
+            if (isLaunchingGame) return;
             if (string.IsNullOrEmpty(gameExe) || !File.Exists(gameExe))
             {
                 SwitchTab("Setup");
@@ -4111,6 +4128,26 @@ public class SanLauncherWindow : Window
         row3.Children.Add(colFrameGen);
 
         qStack.Children.Add(row3);
+
+        cardPlayXessNotice = new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(10, 7, 10, 7),
+            Margin = new Thickness(0, 8, 0, 0),
+            Visibility = Visibility.Collapsed
+        };
+        cardPlayXessNotice.SetResourceReference(Border.BackgroundProperty, "WarnSoft");
+        cardPlayXessNotice.SetResourceReference(Border.BorderBrushProperty, "WarnAmber");
+        lblPlayXessNoticeText = new TextBlock
+        {
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            Text = "XeSS FG DLLs not found \u2014 place libxess_fg.dll and libxell.dll in bin\\xess\\ to enable XeSS Frame Generation."
+        };
+        lblPlayXessNoticeText.SetResourceReference(TextBlock.ForegroundProperty, "WarnAmber");
+        cardPlayXessNotice.Child = lblPlayXessNoticeText;
+        qStack.Children.Add(cardPlayXessNotice);
 
         Border quickCard = MakeCard(qStack);
         quickCard.Padding = new Thickness(18, 13, 18, 14);
@@ -5158,6 +5195,32 @@ public class SanLauncherWindow : Window
                 f10Card.Children.Add(row);
                 f10Count++;
 
+                if (opt.Key == "frame_generator" && string.Equals(current, "xess", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool xFgOk, xEllOk;
+                    if (!HasXeSsFgDlls(out xFgOk, out xEllOk))
+                    {
+                        Border xessWarn = new Border
+                        {
+                            CornerRadius = new CornerRadius(6),
+                            BorderThickness = new Thickness(1),
+                            Padding = new Thickness(10, 7, 10, 7),
+                            Margin = new Thickness(0, 2, 0, 8)
+                        };
+                        xessWarn.SetResourceReference(Border.BackgroundProperty, "WarnSoft");
+                        xessWarn.SetResourceReference(Border.BorderBrushProperty, "WarnAmber");
+                        TextBlock xessWarnText = new TextBlock
+                        {
+                            Text = BuildMissingXessNotice(xFgOk, xEllOk),
+                            FontSize = 11.5,
+                            TextWrapping = TextWrapping.Wrap
+                        };
+                        xessWarnText.SetResourceReference(TextBlock.ForegroundProperty, "WarnAmber");
+                        xessWarn.Child = xessWarnText;
+                        f10Card.Children.Add(xessWarn);
+                    }
+                }
+
                 if (opt.Key == "upscaler" && !searching && category == "Picture")
                 {
                     f10Card.Children.Add(MakeTitledComboRow(
@@ -5269,10 +5332,20 @@ public class SanLauncherWindow : Window
 
             if (btnPlayPrimary != null)
             {
-                btnPlayPrimary.Content = exeOk ? "Play GTA VI" : "Select Game Folder";
-                btnPlayPrimary.ToolTip = exeOk
-                    ? "Launch GTA VI via San AMD-Enhanced runtime"
-                    : "Game folder not configured yet \u2014 click to open Setup";
+                if (isLaunchingGame)
+                {
+                    btnPlayPrimary.IsEnabled = false;
+                    btnPlayPrimary.Content = "Launching...";
+                    btnPlayPrimary.ToolTip = "Launching GTA VI...";
+                }
+                else
+                {
+                    btnPlayPrimary.IsEnabled = true;
+                    btnPlayPrimary.Content = exeOk ? "Play GTA VI" : "Select Game Folder";
+                    btnPlayPrimary.ToolTip = exeOk
+                        ? "Launch GTA VI via San AMD-Enhanced runtime"
+                        : "Game folder not configured yet \u2014 click to open Setup";
+                }
             }
 
             if (cardPlayPagefileBanner != null && lblPlayPagefileBannerText != null)
@@ -5405,7 +5478,21 @@ public class SanLauncherWindow : Window
                 txtSettingsCustomRes.Text = customFieldText;
             RefreshDynamicFsrCombos();
             SelectComboValue(cmbQuickFsrVersion, string.IsNullOrEmpty(fsrVersion) ? "auto" : fsrVersion);
-            SelectComboValue(cmbQuickFrameGen, GetQuickFrameGenChoice());
+            string quickFgChoice = GetQuickFrameGenChoice();
+            SelectComboValue(cmbQuickFrameGen, quickFgChoice);
+            if (cardPlayXessNotice != null && lblPlayXessNoticeText != null)
+            {
+                bool xFgOk, xEllOk;
+                if (string.Equals(quickFgChoice, "xess", StringComparison.OrdinalIgnoreCase) && !HasXeSsFgDlls(out xFgOk, out xEllOk))
+                {
+                    lblPlayXessNoticeText.Text = BuildMissingXessNotice(xFgOk, xEllOk);
+                    cardPlayXessNotice.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    cardPlayXessNotice.Visibility = Visibility.Collapsed;
+                }
+            }
             SelectComboValue(cmbQuickFps, fpsCap);
             SelectComboValue(cmbSetupThreads, preloadThreads);
 
@@ -5555,65 +5642,71 @@ public class SanLauncherWindow : Window
 
     private void ApplyRecommendedPreset()
     {
-        bool lowVram = (detectedVramMb > 0 && detectedVramMb <= 10240);
-        bool highVram = (detectedVramMb == 0 || detectedVramMb >= 12288);
-        bool ultraVram = (detectedVramMb >= 15360);
+        bool vramKnown = (detectedVramMb > 0);
+        bool vram8Gb = (vramKnown && detectedVramMb <= 9216);
+        bool vram10To12Gb = (vramKnown && detectedVramMb > 9216 && detectedVramMb <= 13312);
+        bool vram16Gb = (vramKnown && detectedVramMb > 13312 && detectedVramMb <= 20480);
+        bool vram24Plus = (vramKnown && detectedVramMb > 20480);
+        bool modernGpu = IsRdna4Gpu() || IsRdna3Gpu() || IsRdna2Gpu() || IsNvidiaGpu() || IsIntelGpu();
         bool lowCores = (Environment.ProcessorCount <= 6);
 
+        string archTag = GetGpuArchitectureTag();
         string tierLabel;
         string targetRes;
         string targetFsrMode = "quality";
 
-        if (IsRdna4Gpu())
+        if (vram8Gb)
         {
-            tierLabel = lowVram ? "RDNA 4 (Low-VRAM Safe)" : "RDNA 4";
-            consoleMode = lowVram ? "series-s" : "series-x";
-            hwRt = !lowVram;
-            targetRes = lowVram ? "2560x1440" : "3840x2160";
-            streamBudget = lowVram ? "2500" : "Auto";
-        }
-        else if (IsRdna3Gpu())
-        {
-            tierLabel = lowVram ? "RDNA 3 (Low-VRAM Safe)" : "RDNA 3";
-            consoleMode = lowVram ? "series-s" : "series-x";
-            hwRt = highVram;
-            targetRes = ultraVram ? "3840x2160" : (lowVram ? "1920x1080" : "2560x1440");
-            streamBudget = lowVram ? "2500" : "Auto";
-        }
-        else if (IsRdna2Gpu())
-        {
-            tierLabel = "RDNA 2 Safe";
-            consoleMode = highVram ? "series-x" : "series-s";
-            hwRt = highVram;
-            targetRes = highVram ? "2560x1440" : "1920x1080";
-            streamBudget = highVram ? "Auto" : "2500";
-        }
-        else if (IsIntelGpu())
-        {
-            tierLabel = "Intel Arc";
-            consoleMode = highVram ? "series-x" : "series-s";
-            hwRt = highVram;
-            targetRes = highVram ? "2560x1440" : "1920x1080";
-            streamBudget = highVram ? "Auto" : "2500";
-        }
-        else if (IsNvidiaGpu())
-        {
-            tierLabel = lowVram ? "NVIDIA (Low-VRAM Safe)" : "NVIDIA";
-            consoleMode = highVram ? "series-x" : "series-s";
-            hwRt = highVram;
-            targetRes = ultraVram ? "3840x2160" : (highVram ? "2560x1440" : "1920x1080");
-            streamBudget = highVram ? "Auto" : "2500";
-        }
-        else
-        {
-            tierLabel = lowVram ? "Low-VRAM Safe" : "Older GPU Safe";
+            tierLabel = archTag + " (8 GB Safe)";
             consoleMode = "series-s";
             hwRt = false;
             targetRes = "1920x1080";
-            targetFsrMode = lowVram ? "balanced" : "quality";
+            targetFsrMode = "balanced";
+            streamBudget = "2000";
+            dynamicVram = "On";
+        }
+        else if (vram10To12Gb)
+        {
+            tierLabel = archTag + " (10\u201312 GB Balanced)";
+            consoleMode = "series-s";
+            hwRt = false;
+            targetRes = modernGpu ? "2560x1440" : "1920x1080";
+            targetFsrMode = "quality";
             streamBudget = "2500";
+            dynamicVram = "Auto";
+        }
+        else if (vram16Gb)
+        {
+            tierLabel = archTag + " (16 GB High)";
+            consoleMode = modernGpu ? "series-x" : "series-s";
+            hwRt = modernGpu;
+            targetRes = IsRdna4Gpu() ? "3840x2160" : (modernGpu ? "2560x1440" : "1920x1080");
+            targetFsrMode = "quality";
+            streamBudget = "Auto";
+            dynamicVram = "Auto";
+        }
+        else if (vram24Plus)
+        {
+            tierLabel = archTag + " (24 GB+ Ultra)";
+            consoleMode = modernGpu ? "series-x" : "series-s";
+            hwRt = modernGpu;
+            targetRes = modernGpu ? "3840x2160" : "2560x1440";
+            targetFsrMode = "quality";
+            streamBudget = "Auto";
+            dynamicVram = "Auto";
+        }
+        else
+        {
+            tierLabel = archTag + " (Safe)";
+            consoleMode = "series-s";
+            hwRt = false;
+            targetRes = "1920x1080";
+            targetFsrMode = "quality";
+            streamBudget = "Auto";
+            dynamicVram = "Auto";
         }
 
+        // Clean, safe runtime defaults (never enable DRED, Anti-Lag 2 FG, or debug/diagnostic overrides)
         fpsCap = "60";
         psoWait = "1";
         evenPacing = true;
@@ -5621,8 +5714,12 @@ public class SanLauncherWindow : Window
         holdAll = true;
         skipEmpty = true;
         bvhFences = "Auto";
-        dynamicVram = "Auto";
         preloadThreads = lowCores ? "low" : "Auto";
+        fsrVersion = "auto";
+        dredEnabled = false;
+        antiLag2Fg = false;
+        disableWatchdog = false;
+        silentAdvisor = false;
 
         // Preserve user preferences: skipIntro, hdrEnabled, weather_fix, themeMode are NEVER touched.
         f10Values["resolution"] = targetRes;
@@ -5632,6 +5729,7 @@ public class SanLauncherWindow : Window
         f10Values["vrs_enabled"] = "on";
         f10Values["lod_scale"] = "1";
         f10Values["frame_generation"] = "off";
+        f10Values["frame_generator"] = "default";
         f10Values["antilag2"] = "off";
 
         SaveLauncherConfig();
@@ -5640,22 +5738,24 @@ public class SanLauncherWindow : Window
             ShowSettingsCategory(activeSettingsGroup);
         RefreshAll();
 
+        string budgetNote = streamBudget == "Auto" ? "Auto VRAM/Stream" : (streamBudget + " MB Stream");
         string summary = "Applied " + tierLabel + " preset: "
             + (consoleMode == "series-x" ? "Series X" : "Series S")
             + ", 60 FPS, " + targetRes + " FSR " + (targetFsrMode == "balanced" ? "Balanced" : "Quality")
             + ", " + (hwRt ? "RT On" : "RT Off")
-            + ", Auto VRAM Governor"
+            + ", " + budgetNote
             + (lowCores ? ", Low Compile Threads (<=6 cores)." : ".");
         SetStatusText(lblPlayFeedback, summary, "OkGreen");
     }
 
     private void ResetAdvancedToRecommended()
     {
-        bool lowVram = (detectedVramMb > 0 && detectedVramMb <= 10240);
+        bool vram8Gb = (detectedVramMb > 0 && detectedVramMb <= 9216);
+        bool vram10To12Gb = (detectedVramMb > 9216 && detectedVramMb <= 13312);
         bool lowCores = (Environment.ProcessorCount <= 6);
 
-        dynamicVram = "Auto";
-        streamBudget = lowVram ? "2500" : "Auto";
+        dynamicVram = vram8Gb ? "On" : "Auto";
+        streamBudget = vram8Gb ? "2000" : (vram10To12Gb ? "2500" : "Auto");
         preloadThreads = lowCores ? "low" : "Auto";
         psoWait = "1";
         holdAll = true;
@@ -5663,6 +5763,7 @@ public class SanLauncherWindow : Window
         skipEmpty = true;
         bvhFences = "Auto";
         perfOverlay = false;
+        antiLag2Fg = false;
         dredEnabled = false;
         disableWatchdog = false;
         silentAdvisor = false;
@@ -7048,17 +7149,133 @@ public class SanLauncherWindow : Window
     }
 
     // ==================== LAUNCH GAME ====================
+    private bool HasXeSsFgDlls(out bool hasFgDll, out bool hasXellDll)
+    {
+        string binDir = System.IO.Path.Combine(baseDir, "bin");
+        string xessDir = System.IO.Path.Combine(binDir, "xess");
+        hasFgDll = File.Exists(System.IO.Path.Combine(xessDir, "libxess_fg.dll"))
+            || File.Exists(System.IO.Path.Combine(binDir, "libxess_fg.dll"));
+        hasXellDll = File.Exists(System.IO.Path.Combine(xessDir, "libxell.dll"))
+            || File.Exists(System.IO.Path.Combine(binDir, "libxell.dll"));
+        return hasFgDll && hasXellDll;
+    }
+
+    private static string BuildMissingXessNotice(bool hasFgDll, bool hasXellDll)
+    {
+        if (!hasFgDll && !hasXellDll)
+            return "XeSS FG DLLs missing \u2014 place libxess_fg.dll and libxell.dll in bin\\xess\\ to enable XeSS Frame Generation.";
+        if (!hasFgDll)
+            return "XeSS FG DLL missing \u2014 place libxess_fg.dll (alongside libxell.dll) in bin\\xess\\ to enable XeSS Frame Generation.";
+        return "XeSS Latency DLL missing \u2014 place libxell.dll (alongside libxess_fg.dll) in bin\\xess\\ to enable XeSS Frame Generation.";
+    }
+
+    private static void FocusProcessWindow(Process p)
+    {
+        if (p == null) return;
+        try
+        {
+            p.Refresh();
+            IntPtr hWnd = p.MainWindowHandle;
+            if (hWnd != IntPtr.Zero)
+            {
+                if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
+                SetForegroundWindow(hWnd);
+            }
+        }
+        catch { }
+    }
+
+    private bool TryFocusExistingGameProcess()
+    {
+        lock (activeGameLock)
+        {
+            if (activeGameProcess != null)
+            {
+                try
+                {
+                    if (!activeGameProcess.HasExited)
+                    {
+                        FocusProcessWindow(activeGameProcess);
+                        return true;
+                    }
+                }
+                catch { }
+                activeGameProcess = null;
+            }
+        }
+
+        Process[] existing = null;
+        try
+        {
+            existing = Process.GetProcessesByName("larp");
+            for (int i = 0; i < existing.Length; i++)
+            {
+                Process p = existing[i];
+                try
+                {
+                    if (!p.HasExited)
+                    {
+                        FocusProcessWindow(p);
+                        return true;
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+        finally
+        {
+            if (existing != null)
+            {
+                for (int i = 0; i < existing.Length; i++)
+                {
+                    try { existing[i].Dispose(); } catch { }
+                }
+            }
+        }
+        return false;
+    }
+
+    private void RestorePlayButtonUi()
+    {
+        if (btnPlayPrimary == null) return;
+        bool exeOk = !string.IsNullOrEmpty(gameExe) && File.Exists(gameExe);
+        btnPlayPrimary.IsEnabled = true;
+        btnPlayPrimary.Content = exeOk ? "Play GTA VI" : "Select Game Folder";
+        btnPlayPrimary.ToolTip = exeOk
+            ? "Launch GTA VI via San AMD-Enhanced runtime"
+            : "Game folder not configured yet \u2014 click to open Setup";
+    }
+
     private void LaunchGame()
     {
+        if (isLaunchingGame) return;
         if (updateInstallRunning)
         {
             SetStatusText(lblPlayFeedback, "An update is currently being installed. Please wait until it finishes.", "WarnAmber");
             return;
         }
+        if (TryFocusExistingGameProcess())
+        {
+            SetStatusText(lblPlayFeedback, "Game is already running.", "WarnAmber");
+            return;
+        }
+
+        isLaunchingGame = true;
+        if (btnPlayPrimary != null)
+        {
+            btnPlayPrimary.IsEnabled = false;
+            btnPlayPrimary.Content = "Launching...";
+        }
+
+        bool started = false;
+        try
+        {
         string binDir = System.IO.Path.Combine(baseDir, "bin");
         string larpExe = System.IO.Path.Combine(binDir, "larp.exe");
         string shaderDir = System.IO.Path.Combine(binDir, "shader-replace");
         string fsrDir = System.IO.Path.Combine(binDir, "fsr");
+        string xessDir = System.IO.Path.Combine(binDir, "xess");
         string cacheDir = System.IO.Path.Combine(baseDir, "cache");
         string dataDir = System.IO.Path.Combine(baseDir, "data");
 
@@ -7107,6 +7324,11 @@ public class SanLauncherWindow : Window
             return;
         if (!CheckPagefilePreflight())
             return;
+        if (TryFocusExistingGameProcess())
+        {
+            SetStatusText(lblPlayFeedback, "Game is already running.", "WarnAmber");
+            return;
+        }
 
         string logsDir = System.IO.Path.Combine(baseDir, "logs");
         string playLogPath = System.IO.Path.Combine(logsDir, "play.log");
@@ -7205,6 +7427,12 @@ public class SanLauncherWindow : Window
         else
         {
             psi.EnvironmentVariables["LARP_CONTROLS"] = "auto";
+            if (!string.IsNullOrEmpty(mouseSensitivity))
+                psi.EnvironmentVariables["LARP_MOUSE_SENS"] = mouseSensitivity;
+            psi.EnvironmentVariables["LARP_MOUSE_INVERT_Y"] = mouseInvertY ? "1" : "0";
+            string effectiveControlsIni = GetEffectiveControlsIniPath();
+            if (!string.IsNullOrEmpty(effectiveControlsIni))
+                psi.EnvironmentVariables["LARP_CONTROLS_INI"] = effectiveControlsIni;
         }
 
         // HDR10 & Paper White / Peak Nits (synced with settings.ini)
@@ -7220,12 +7448,23 @@ public class SanLauncherWindow : Window
         else
             psi.EnvironmentVariables.Remove("LARP_HDR_MAX_NITS");
 
-        // Frame Generator & Anti-Lag 2 / Anti-Lag 2 FG signals
+        // Frame Generation, Frame Generator & Anti-Lag 2 / Anti-Lag 2 FG signals
+        string fgMode = GetF10Value("frame_generation");
+        if (!string.Equals(fgMode, "default", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_FRAME_GENERATION"] = fgMode;
+        else
+            psi.EnvironmentVariables.Remove("LARP_FRAME_GENERATION");
+
         string fgBackend = GetF10Value("frame_generator");
         if (!string.Equals(fgBackend, "default", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_FRAME_GENERATOR"] = fgBackend;
         else
             psi.EnvironmentVariables.Remove("LARP_FRAME_GENERATOR");
+
+        if (Directory.Exists(xessDir))
+            psi.EnvironmentVariables["LARP_XESS_PATH"] = xessDir;
+        else
+            psi.EnvironmentVariables.Remove("LARP_XESS_PATH");
 
         string antiLagVal = GetF10Value("antilag2");
         if (string.Equals(antiLagVal, "on", StringComparison.OrdinalIgnoreCase))
@@ -7323,8 +7562,13 @@ public class SanLauncherWindow : Window
                 {
                     try { logStreamsDone.WaitOne(1000); } catch { }
                 }
+                lock (activeGameLock)
+                {
+                    if (object.ReferenceEquals(activeGameProcess, proc))
+                        activeGameProcess = null;
+                }
                 try { proc.Dispose(); } catch { }
-                if (exitCode != 0 && !windowClosing)
+                if (!windowClosing)
                 {
                     try
                     {
@@ -7332,7 +7576,10 @@ public class SanLauncherWindow : Window
                         {
                             if (!windowClosing)
                             {
-                                ShowCrashDiagnosticsDialog(exitCode);
+                                isLaunchingGame = false;
+                                RestorePlayButtonUi();
+                                if (exitCode != 0)
+                                    ShowCrashDiagnosticsDialog(exitCode);
                             }
                         }));
                     }
@@ -7351,15 +7598,41 @@ public class SanLauncherWindow : Window
                 MessageBox.Show("Windows did not start larp.exe.", "Launch Error", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
+            lock (activeGameLock)
+            {
+                activeGameProcess = proc;
+            }
+            started = true;
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
             SetStatusText(lblPlayFeedback, "Game launched (" + consoleMode + "). First boot compiles pipelines once.", "OkGreen");
+
+            DispatcherTimer debounceTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.0) };
+            debounceTimer.Tick += delegate
+            {
+                debounceTimer.Stop();
+                if (!windowClosing)
+                {
+                    isLaunchingGame = false;
+                    RestorePlayButtonUi();
+                }
+            };
+            debounceTimer.Start();
         }
         catch (Exception ex)
         {
             try { if (logWriter != null) logWriter.Dispose(); } catch { }
             try { if (logStreamsDone != null) logStreamsDone.Set(); } catch { }
             MessageBox.Show("Failed to launch larp.exe:\n" + ex.Message, "Launch Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        }
+        finally
+        {
+            if (!started)
+            {
+                isLaunchingGame = false;
+                RestorePlayButtonUi();
+            }
         }
     }
 
@@ -7458,15 +7731,16 @@ public class SanLauncherWindow : Window
 
     private void ApplySafeLowVramProfile()
     {
+        bool vram8Gb = (detectedVramMb > 0 && detectedVramMb <= 9216);
         consoleMode = "series-s";
         hwRt = false;
-        streamBudget = "2500";
-        dynamicVram = (detectedVramMb > 0 && detectedVramMb <= 10752) ? "On" : "Auto";
+        streamBudget = vram8Gb ? "2000" : "2500";
+        dynamicVram = vram8Gb ? "On" : "Auto";
         SaveLauncherConfig();
         RefreshAll();
         if (activeTab == "Settings")
             ShowSettingsCategory(activeSettingsGroup);
-        SetStatusText(lblPlayFeedback, "Applied safe low-VRAM profile: Series S, RT Off, 2500 MB stream budget.", "OkGreen");
+        SetStatusText(lblPlayFeedback, "Applied safe low-VRAM profile: Series S, RT Off, " + streamBudget + " MB stream budget.", "OkGreen");
     }
 
     private bool CheckHardwareGuardrail()
@@ -8483,6 +8757,12 @@ public class SanLauncherWindow : Window
         }
         SaveSettingsIni();
         RefreshAll();
+        if (string.Equals(choice, "xess", StringComparison.OrdinalIgnoreCase))
+        {
+            bool xFgOk, xEllOk;
+            if (!HasXeSsFgDlls(out xFgOk, out xEllOk))
+                SetStatusText(lblPlayFeedback, BuildMissingXessNotice(xFgOk, xEllOk), "WarnAmber");
+        }
     }
 
     private void OpenControlsIni()
@@ -8536,13 +8816,30 @@ public class SanLauncherWindow : Window
             f10Values.Remove(key);
         else
             f10Values[key] = val;
+        if (string.Equals(key, "frame_generator", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.Equals(val, "xess", StringComparison.OrdinalIgnoreCase) || string.Equals(val, "fsr", StringComparison.OrdinalIgnoreCase))
+            {
+                string curFg = GetF10Value("frame_generation");
+                if (string.Equals(curFg, "off", StringComparison.OrdinalIgnoreCase) || string.Equals(curFg, "default", StringComparison.OrdinalIgnoreCase))
+                    f10Values["frame_generation"] = "2x";
+            }
+        }
         if (string.Equals(key, "hdr", StringComparison.OrdinalIgnoreCase))
         {
             hdrEnabled = string.Equals(val, "on", StringComparison.OrdinalIgnoreCase);
             SaveLauncherConfig();
         }
         SaveSettingsIni();
+        if (string.Equals(key, "frame_generator", StringComparison.OrdinalIgnoreCase) && activeTab == "Settings")
+            ShowSettingsCategory(activeSettingsGroup);
         RefreshAll();
+        if (string.Equals(key, "frame_generator", StringComparison.OrdinalIgnoreCase) && string.Equals(val, "xess", StringComparison.OrdinalIgnoreCase))
+        {
+            bool xFgOk, xEllOk;
+            if (!HasXeSsFgDlls(out xFgOk, out xEllOk))
+                SetStatusText(lblPlayFeedback, BuildMissingXessNotice(xFgOk, xEllOk), "WarnAmber");
+        }
     }
 
     private void OnWeatherFixToggled(bool enable)

@@ -281,7 +281,8 @@ pub fn status() -> String {
             return "XeSS Frame Generation runs this session (its swap chain); another generator takes over from the next start".into();
         }
         return match crate::xefg::status() {
-            Some((version, shown)) => format!("Intel XeSS {version} ({shown}x)"),
+            Some((version, shown)) if version.is_empty() => format!("Intel XeSS FG ({shown}x)"),
+            Some((version, shown)) => format!("Intel XeSS FG {version} ({shown}x)"),
             None if asked() == 0 && !crate::xefg::by_variable() => String::new(),
             None => "XeSS Frame Generation waiting for inputs".into(),
         };

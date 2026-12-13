@@ -654,9 +654,9 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
         }
         // Exponential smoothing (~20 ms tau, matching Darner's mnk.rs)
         let weight = 1.0 - (-dt / 0.020).exp();
-        // Scale so `sensitivity = 1.0` maps ~800 counts/sec to full stick deflection
-        // (responsive PC-like feel; scales linearly with `sensitivity` in controls.ini).
-        let scale = sens * 0.00125 / dt;
+        // Scale so `sensitivity = 1.0` maps ~2200 counts/sec to full stick deflection
+        // (comfortable PC third-person feel; scales linearly with `sensitivity` in controls.ini).
+        let scale = sens * 0.00045 / dt;
         let y_sign = if invert_y { 1.0 } else { -1.0 };
         let target_x = dx * scale;
         let target_y = dy * y_sign * scale;

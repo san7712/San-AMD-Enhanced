@@ -326,6 +326,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
+            t if t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true") => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes (`2560x1440`, `3440x1440`, presets, or custom `WxH` rounded down to 8).
