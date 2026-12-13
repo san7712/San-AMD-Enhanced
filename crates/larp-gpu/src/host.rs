@@ -1319,7 +1319,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
-/// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
+/// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free â€”
 /// never completion side effects such as `rt::Remake`.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<std::collections::VecDeque<ReleaseEntry>> =
@@ -15881,8 +15881,7 @@ impl Host {
 
     /// A heap of `bytes` in the card's memory for buffers only, made zeroed,
     /// counted in `pool` (`crate::hostmem`) until the host destroys it: for
-    /// buffers placed in it by its maker ([`Host::uav_buffer_from`],
-    /// [`Host::owned_title_buffer`]).
+    /// buffers placed in it by its maker ([`Host::uav_buffer_from`]).
     #[track_caller]
     pub(crate) fn buffer_heap(&self, pool: Pool, bytes: u64) -> Option<ID3D12Heap> {
         crate::made::at("card heap", bytes);

@@ -423,7 +423,7 @@ impl DynamicGovernor {
 /// Whether the dynamic DXGI VRAM pressure governor (`LARP_DYNAMIC_VRAM`) is enabled.
 /// Honors explicit `1/true/on/yes` or `0/false/off/no`. When unset,
 /// automatically enables on tighter `<= 10.5 GiB` cards to avoid world-entry
-/// OOM/Device Lost spikes while leaving 12–16+ GB cards untouched (1:1).
+/// OOM/Device Lost spikes while leaving 12â€“16+ GB cards untouched (1:1).
 pub fn dynamic_vram_enabled() -> bool {
     *DYNAMIC_VRAM_ON.get_or_init(|| {
         let (on, auto_detected) = match std::env::var("LARP_DYNAMIC_VRAM").ok() {
@@ -577,12 +577,16 @@ pub(crate) fn pack_copies() -> bool {
     })
 }
 
+/// The budget under which small host copies are packed on AMD cards:
+/// cards under 10 GiB (8 GB class) pack four copies into a 256 KiB heap.
+const PACK_UNDER: u64 = 10 << 30;
+
 /// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
-/// [`SHARE_UNDER`], on Windows' own driver. Under Wine the calls go to
+/// [`PACK_UNDER`], on Windows' own driver. Under Wine the calls go to
 /// vkd3d-proton, whose small committed buffers were not measured, so there
 /// each copy stays committed (`LARP_PACK_COPIES=1` still packs them).
 fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
-    amd && !wine && budget < SHARE_UNDER
+    amd && !wine && budget < PACK_UNDER
 }
 
 /// The budget under which the alias pool's host copies share memory

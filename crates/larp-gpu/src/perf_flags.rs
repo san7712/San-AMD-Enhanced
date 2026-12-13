@@ -5,10 +5,19 @@
 use std::sync::OnceLock;
 
 #[inline]
+#[inline]
+fn flag_on(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| {
+        let s = v.to_string_lossy();
+        let t = s.trim();
+        t != "0" && !t.eq_ignore_ascii_case("off")
+    })
+}
+
+#[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
-        let on = std::env::var_os(var)
-            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        let on = flag_on(std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
         on
     })

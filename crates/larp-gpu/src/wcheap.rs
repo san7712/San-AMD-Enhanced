@@ -1593,7 +1593,7 @@ mod tests {
         assert!(!open().contains_key(&BASE));
         unlocking(read_lock);
         assert!(!open().contains_key(&BASE));
-        assert!(!crate::finals::touches(BASE, BASE + 256));
+        assert!(!crate::finals::in_class(Class::WcHeap, BASE));
 
         // An overlapping read lock/unlock while a write lock is open must not
         // decrement or remove the write lock's `OPEN` entry.
@@ -1603,13 +1603,13 @@ mod tests {
         locked(read_lock);
         unlocking(read_lock);
         assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
-        assert!(!crate::finals::touches(BASE, BASE + 256));
+        assert!(!crate::finals::in_class(Class::WcHeap, BASE));
 
         // Closing the real write lock now observes its open entry and marks the
         // written range final.
         unlocking(write_lock);
         assert!(!open().contains_key(&BASE));
-        assert!(crate::finals::touches(BASE, BASE + 256));
+        assert!(crate::finals::in_class(Class::WcHeap, BASE));
 
         // Nested write locks stay balanced across an interleaved read unlock.
         locked(write_lock);
@@ -1619,10 +1619,10 @@ mod tests {
         assert_eq!(open().get(&BASE).map(|e| e.openers), Some(2));
         unlocking(write_lock);
         assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
-        assert!(!crate::finals::touches(BASE, BASE + 256));
+        assert!(!crate::finals::in_class(Class::WcHeap, BASE));
         unlocking(write_lock);
         assert!(!open().contains_key(&BASE));
-        assert!(crate::finals::touches(BASE, BASE + 256));
+        assert!(crate::finals::in_class(Class::WcHeap, BASE));
 
         crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
     }

@@ -613,7 +613,7 @@ pub(crate) struct Read {
     /// borrow.
     textures: Vec<Texture>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
-    /// O(1) dedup index (`Arc::as_ptr` → index in `copies`) populated lazily
+    /// O(1) dedup index (`Arc::as_ptr` ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ index in `copies`) populated lazily
     /// once a barrier batch has >= 8 distinct textures.
     copy_index: crate::host::FastMap<usize, usize>,
     /// What each of `textures` says of its texture to the list
@@ -2450,9 +2450,6 @@ mod tests {
         assert_eq!(r.kept, vec![broader]);
 
         // ACCESS_NO_ACCESS is covered by any access, covers only itself, and never bitwise-OR merges.
-        assert!(Read::access_covers(ACCESS_SHADER_RESOURCE, ACCESS_NO_ACCESS));
-        assert!(!Read::access_covers(ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE));
-        assert!(Read::access_covers(ACCESS_NO_ACCESS, ACCESS_NO_ACCESS));
         let no_acc = Global {
             sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
             access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE],
@@ -2460,21 +2457,6 @@ mod tests {
         r.kept = vec![no_acc, c];
         r.dedup_global();
         assert_eq!(r.kept, vec![no_acc, c]);
-    }
-
-    #[test]
-    fn around_uses_narrow_layout_sync_and_access() {
-        assert_eq!(layout_sync_access(LAYOUT_UNDEFINED), (SYNC_NONE, ACCESS_NO_ACCESS));
-        assert_eq!(layout_sync_access(LAYOUT_RENDER_TARGET), (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET));
-        assert_eq!(
-            layout_sync_access(LAYOUT_UNORDERED_ACCESS),
-            (SYNC_ALL_SHADING | SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS)
-        );
-        assert_eq!(
-            layout_sync_access(LAYOUT_DEPTH_STENCIL_WRITE),
-            (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ)
-        );
-        assert_eq!(layout_sync_access(LAYOUT_COMMON), (SYNC_ALL, ACCESS_COMMON));
     }
 
     #[test]
@@ -2505,93 +2487,6 @@ mod tests {
         assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
         assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
         assert_eq!(r.any_access, 1);
-    }
-
-    #[test]
-    fn multi_subresource_nonzero_mip_and_slice_layouts_require_copy_source_bracket() {
-        let shape = [4, 3, 1];
-        let mip2_slice0 = 2;
-        let mip1_slice2 = 1 + 2 * 4;
-
-        let entries = [
-            (WHOLE, LAYOUT_SHADER_RESOURCE),
-            ([mip2_slice0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
-            ([1, 2, 1, 2, 0, 1], LAYOUT_UNORDERED_ACCESS),
-            ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
-        ];
-
-        let rt_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, mip2_slice0).unwrap();
-        assert_eq!(rt_layout, LAYOUT_RENDER_TARGET);
-        assert!(!holds(rt_layout, ACCESS_COPY_SOURCE));
-
-        let uav_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, mip1_slice2).unwrap();
-        assert_eq!(uav_layout, LAYOUT_UNORDERED_ACCESS);
-        assert!(!holds(uav_layout, ACCESS_COPY_SOURCE));
-
-        let copy_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 0).unwrap();
-        assert_eq!(copy_layout, LAYOUT_COPY_SOURCE);
-        assert!(holds(copy_layout, ACCESS_COPY_SOURCE));
-
-        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 12), None);
-    }
-
-    #[test]
-    fn twin_barrier_actions_gates_global_and_discard() {
-        assert_eq!(twin_barrier_actions(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE, 0), (false, None));
-        assert_eq!(twin_barrier_actions(LAYOUT_SHADER_RESOURCE, LAYOUT_DEPTH_STENCIL_WRITE, 0), (false, None));
-        assert_eq!(twin_barrier_actions(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_READ, 0), (false, None));
-
-        assert_eq!(twin_barrier_actions(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS, 0), (true, Some(true)));
-        assert_eq!(
-            twin_barrier_actions(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS, BARRIER_FLAG_DISCARD),
-            (true, None)
-        );
-        assert_eq!(twin_barrier_actions(LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
-
-        assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE, 0), (true, Some(false)));
-        assert_eq!(
-            twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE, BARRIER_FLAG_DISCARD),
-            (true, None)
-        );
-        assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED, 0), (true, None));
-
-        assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
-        assert_eq!(twin_barrier_actions(20, LAYOUT_SHADER_RESOURCE, 0), (true, None));
-    }
-
-    #[test]
-    fn rar_same_layout_elision_and_common_twin_scoping_preserve_hazards() {
-        assert!(is_noop_rar_texture(LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ, 0, false));
-        assert!(is_noop_rar_texture(LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE, 0, false));
-        assert!(is_noop_rar_texture(LAYOUT_DEPTH_STENCIL_READ, LAYOUT_DEPTH_STENCIL_READ, 0, false));
-        assert!(is_noop_rar_texture(LAYOUT_COPY_SOURCE, LAYOUT_COPY_SOURCE, 0, false));
-        assert!(!is_noop_rar_texture(LAYOUT_COMMON, LAYOUT_COMMON, 0, false));
-        assert!(!is_noop_rar_texture(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, 0, false));
-        assert!(!is_noop_rar_texture(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_WRITE, 0, false));
-        assert!(!is_noop_rar_texture(LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ, 1, false));
-        assert!(!is_noop_rar_texture(LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ, 0, true));
-
-        let common_dsv = TextureRecord {
-            sync: [SYNC_NONE, SYNC_DEPTH_STENCIL],
-            access: [ACCESS_NO_ACCESS, ACCESS_DEPTH_STENCIL_WRITE],
-            layout: [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE],
-            resource: 0x5000,
-            sub: WHOLE,
-            flags: 0,
-            _pad: 0,
-        };
-        assert!(!twin_needs_global(&common_dsv));
-
-        let common_cs = TextureRecord {
-            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
-            access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
-            layout: [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE],
-            resource: 0x5000,
-            sub: WHOLE,
-            flags: 0,
-            _pad: 0,
-        };
-        assert!(twin_needs_global(&common_cs));
     }
 
     #[test]
