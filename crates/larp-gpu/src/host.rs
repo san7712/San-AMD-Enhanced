@@ -22,6 +22,20 @@ use windows::core::{Interface, PCWSTR, w};
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
+pub(crate) mod sendprep;
+
+/// Whether pre-submission graphics prelude lists (`object_send`, `mips_send`,
+/// `texture_drain`) coalesce into the submission's `ExecuteCommandLists` batch
+/// instead of submitting a separate `ExecuteCommandLists` call
+/// (`LARP_COALESCE_SENDS`: default on; set `0`/`off` to disable).
+fn coalesce_sends() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_COALESCE_SENDS")
+            .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -10180,7 +10194,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], None);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -10550,21 +10564,34 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+        drop(self.execute_late_group(lists, order, queue, after, None));
+    }
+
+    /// Split title submissions keep the submission lock across the groups
+    /// so other queues cannot insert work between their sends.
+    fn execute_late_group<'a>(
+        &'a self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+        submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
+    ) -> Option<std::sync::MutexGuard<'a, [u64; 2]>> {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
-            return;
+            return submitted;
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after)
+            self.submit(&runs, true, false, queue, after, submitted)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
-            return;
+            return None;
         };
         let most = {
             let mut line = line();
@@ -10620,7 +10647,7 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
+        Some(submitted)
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -10646,7 +10673,7 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2]) else {
+        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], None) else {
             return 0;
         };
         let number = sent.number;
@@ -10725,7 +10752,9 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
+        submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        sendprep::begin();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -10741,7 +10770,7 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -10759,6 +10788,7 @@ impl Host {
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
+            sendprep::blocked();
             if why == WHY_READ {
                 #[cfg(feature = "diagnostics")]
                 let read_settle = ReadSettle::begin(runs);
@@ -10908,6 +10938,7 @@ impl Host {
                 // (only for the flights that write what it reads), and the
                 // asking again (the landing wrote title memory).
                 if late && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
+                    sendprep::blocked();
                     let settling = std::time::Instant::now();
                     {
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
@@ -10923,6 +10954,7 @@ impl Host {
                 // are settled, and the asking made again: the copy-back wrote
                 // title memory, which other copies of it must see.
                 if behind && stale_under_flights(runs) {
+                    sendprep::blocked();
                     let settling = std::time::Instant::now();
                     self.settle(&mut submitted, WHY_STALE);
                     settled += settling.elapsed();
@@ -10952,6 +10984,7 @@ impl Host {
                 if !waits.is_empty() {
                     let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
                     if met(&line()) {
+                        sendprep::blocked();
                         let waiting = std::time::Instant::now();
                         {
                             let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
@@ -10966,6 +10999,7 @@ impl Host {
             }
             let was_untouched = !own && list.untouched();
             list.run_deferred(&mut batch);
+            sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
@@ -11047,6 +11081,7 @@ impl Host {
         // write follows them in the same submission.
         let flown = late;
         if flown && self.card_results_low() {
+            sendprep::blocked();
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
@@ -11062,9 +11097,10 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, &mut gfx_batch);
         // Loom C63: if we cannot prepend `gfx_batch` onto the title's graphics
-        // submission (compute queue or non-late timing run), flush all
-        // collected prelude lists in a single `ExecuteCommandLists` now.
-        if !gfx_batch.is_empty() && (!late || queue != crate::queues::GRAPHICS) {
+        // submission (compute queue, `execute_own` present copies, non-late
+        // timing run, or `LARP_COALESCE_SENDS=0`), flush all collected prelude
+        // lists in a single `ExecuteCommandLists` now.
+        if !gfx_batch.is_empty() && (!late || own || queue != crate::queues::GRAPHICS || !coalesce_sends()) {
             let n = gfx_batch.len() as u64;
             crate::submitzones::host(|| {
                 self.with_queue(crate::queues::GRAPHICS, |q| {
@@ -11247,6 +11283,7 @@ impl Host {
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
             };
+            sendprep::sent(&sent, runs.len());
             working(was_working);
             return Some((submitted, sent));
         }
