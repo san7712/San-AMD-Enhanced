@@ -11,6 +11,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Controls;
@@ -595,6 +596,8 @@ public class SanLauncherWindow : Window
     private TextBlock lblPlayPagefileBannerText;
     private Border cardPlayXessNotice;
     private TextBlock lblPlayXessNoticeText;
+    private Button btnPlayDownloadXess;
+    private bool xessDownloadRunning = false;
     private bool pagefileBannerDismissed = false;
     private readonly List<Button> playConsoleBtns = new List<Button>();
     private readonly List<Button> playRtBtns = new List<Button>();
@@ -4139,14 +4142,28 @@ public class SanLauncherWindow : Window
         };
         cardPlayXessNotice.SetResourceReference(Border.BackgroundProperty, "WarnSoft");
         cardPlayXessNotice.SetResourceReference(Border.BorderBrushProperty, "WarnAmber");
+        Grid xessNoticeGrid = new Grid();
+        xessNoticeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        xessNoticeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         lblPlayXessNoticeText = new TextBlock
         {
             FontSize = 11.5,
             TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center,
             Text = "XeSS FG DLLs not found \u2014 place libxess_fg.dll and libxell.dll in bin\\xess\\ to enable XeSS Frame Generation."
         };
         lblPlayXessNoticeText.SetResourceReference(TextBlock.ForegroundProperty, "WarnAmber");
-        cardPlayXessNotice.Child = lblPlayXessNoticeText;
+        Grid.SetColumn(lblPlayXessNoticeText, 0);
+        xessNoticeGrid.Children.Add(lblPlayXessNoticeText);
+
+        btnPlayDownloadXess = MakeButton("Download XeSS", "Accent", "AccentFg", 116, 26, 11.5, true);
+        btnPlayDownloadXess.Margin = new Thickness(10, 0, 0, 0);
+        btnPlayDownloadXess.VerticalAlignment = VerticalAlignment.Center;
+        btnPlayDownloadXess.Click += async delegate { await RunXessDownloadFromUiAsync(false); };
+        Grid.SetColumn(btnPlayDownloadXess, 1);
+        xessNoticeGrid.Children.Add(btnPlayDownloadXess);
+
+        cardPlayXessNotice.Child = xessNoticeGrid;
         qStack.Children.Add(cardPlayXessNotice);
 
         Border quickCard = MakeCard(qStack);
@@ -5486,6 +5503,11 @@ public class SanLauncherWindow : Window
                 if (string.Equals(quickFgChoice, "xess", StringComparison.OrdinalIgnoreCase) && !HasXeSsFgDlls(out xFgOk, out xEllOk))
                 {
                     lblPlayXessNoticeText.Text = BuildMissingXessNotice(xFgOk, xEllOk);
+                    if (btnPlayDownloadXess != null)
+                    {
+                        btnPlayDownloadXess.IsEnabled = !xessDownloadRunning;
+                        btnPlayDownloadXess.Content = xessDownloadRunning ? "Downloading..." : "Download XeSS";
+                    }
                     cardPlayXessNotice.Visibility = Visibility.Visible;
                 }
                 else
@@ -7169,6 +7191,186 @@ public class SanLauncherWindow : Window
         return "XeSS Latency DLL missing \u2014 place libxell.dll (alongside libxess_fg.dll) in bin\\xess\\ to enable XeSS Frame Generation.";
     }
 
+    private async Task<Tuple<bool, string>> DownloadXessDllsAsync(string targetBaseDir)
+    {
+        if (xessDownloadRunning)
+            return Tuple.Create(false, "XeSS download already in progress.");
+
+        xessDownloadRunning = true;
+        string currentTmp = null;
+        try
+        {
+            string xessDir = System.IO.Path.Combine(targetBaseDir, "bin", "xess");
+            Directory.CreateDirectory(xessDir);
+
+            try
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12 | (SecurityProtocolType)12288;
+            }
+            catch
+            {
+                try { ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12; } catch { }
+            }
+
+            string[,] files = new string[,]
+            {
+                { "https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxess_fg.dll", "libxess_fg.dll" },
+                { "https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxell.dll", "libxell.dll" }
+            };
+
+            for (int i = 0; i < files.GetLength(0); i++)
+            {
+                string url = files[i, 0];
+                string fileName = files[i, 1];
+                string destPath = System.IO.Path.Combine(xessDir, fileName);
+                currentTmp = destPath + ".tmp";
+
+                if (File.Exists(currentTmp)) File.Delete(currentTmp);
+
+                using (WebClient wc = new WebClient())
+                {
+                    wc.Headers.Add("User-Agent", "SanLauncher");
+                    await wc.DownloadFileTaskAsync(new Uri(url), currentTmp);
+                }
+
+                FileInfo fi = new FileInfo(currentTmp);
+                if (!fi.Exists || fi.Length <= 102400)
+                    throw new IOException(fileName + " download was too small (" + (fi.Exists ? fi.Length.ToString(CultureInfo.InvariantCulture) : "0") + " bytes).");
+
+                byte[] hdr = new byte[2];
+                using (FileStream fs = File.OpenRead(currentTmp))
+                {
+                    if (fs.Read(hdr, 0, 2) < 2 || hdr[0] != 0x4D || hdr[1] != 0x5A)
+                        throw new IOException(fileName + " failed PE header validation.");
+                }
+
+                if (File.Exists(destPath)) File.Delete(destPath);
+                File.Move(currentTmp, destPath);
+                currentTmp = null;
+            }
+
+            return Tuple.Create(true, (string)null);
+        }
+        catch (Exception ex)
+        {
+            if (!string.IsNullOrEmpty(currentTmp))
+            {
+                try { if (File.Exists(currentTmp)) File.Delete(currentTmp); } catch { }
+            }
+            return Tuple.Create(false, ex.Message);
+        }
+        finally
+        {
+            xessDownloadRunning = false;
+        }
+    }
+
+    private async Task RunXessDownloadFromUiAsync(bool launchAfter)
+    {
+        if (xessDownloadRunning) return;
+
+        if (btnPlayDownloadXess != null)
+        {
+            btnPlayDownloadXess.IsEnabled = false;
+            btnPlayDownloadXess.Content = "Downloading...";
+        }
+        SetStatusText(lblPlayFeedback, "Downloading Intel XeSS v3.0.2 FG DLLs into bin\\xess\\...", "FgSecondary");
+
+        Tuple<bool, string> res = await DownloadXessDllsAsync(baseDir);
+
+        if (btnPlayDownloadXess != null)
+        {
+            btnPlayDownloadXess.IsEnabled = true;
+            btnPlayDownloadXess.Content = "Download XeSS";
+        }
+
+        bool xFgOk, xEllOk;
+        bool hasBoth = HasXeSsFgDlls(out xFgOk, out xEllOk);
+        if (cardPlayXessNotice != null && lblPlayXessNoticeText != null)
+        {
+            if (hasBoth || !string.Equals(GetQuickFrameGenChoice(), "xess", StringComparison.OrdinalIgnoreCase))
+            {
+                cardPlayXessNotice.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                lblPlayXessNoticeText.Text = BuildMissingXessNotice(xFgOk, xEllOk);
+                cardPlayXessNotice.Visibility = Visibility.Visible;
+            }
+        }
+
+        if (res.Item1 && hasBoth)
+        {
+            SetStatusText(lblPlayFeedback, "Intel XeSS v3.0.2 FG DLLs installed to bin\\xess\\.", "OkGreen");
+            if (launchAfter) LaunchGame();
+        }
+        else
+        {
+            string err = string.IsNullOrEmpty(res.Item2) ? "DLL verification failed." : res.Item2;
+            SetStatusText(lblPlayFeedback, "XeSS download failed: " + err, "WarnAmber");
+            if (launchAfter)
+                MessageBox.Show("Failed to download XeSS v3.0.2 DLLs:\n" + err, "XeSS Download Failed", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private int PromptMissingXessOnPlay(string noticeText)
+    {
+        int choice = 0;
+        Window dlg = new Window
+        {
+            Title = "XeSS FG DLLs Missing",
+            Owner = this,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            SizeToContent = SizeToContent.WidthAndHeight,
+            ShowInTaskbar = false,
+            MinWidth = 420,
+            MaxWidth = 500
+        };
+        if (this.Resources != null)
+            dlg.Resources.MergedDictionaries.Add(this.Resources);
+        dlg.SetResourceReference(Window.BackgroundProperty, "BgApp");
+
+        StackPanel root = new StackPanel { Margin = new Thickness(20, 18, 20, 18) };
+        TextBlock body = new TextBlock
+        {
+            Text = noticeText + "\n\nDownload Intel XeSS v3.0.2 DLLs (libxess_fg.dll and libxell.dll) into bin\\xess\\ now?",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12.5,
+            Margin = new Thickness(0, 0, 0, 16)
+        };
+        body.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        root.Children.Add(body);
+
+        StackPanel btns = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
+
+        Button btnDlPlay = MakeButton("Download & Play", "Accent", "AccentFg", 132, 34, 12.5, true);
+        btnDlPlay.Margin = new Thickness(0, 0, 8, 0);
+        btnDlPlay.IsDefault = true;
+        btnDlPlay.Click += delegate { choice = 1; dlg.DialogResult = true; };
+
+        Button btnAnyway = MakeButton("Launch Anyway", "BgInput", "FgPrimary", 120, 34, 12.5, false);
+        btnAnyway.Margin = new Thickness(0, 0, 8, 0);
+        btnAnyway.Click += delegate { choice = 2; dlg.DialogResult = true; };
+
+        Button btnCancel = MakeButton("Cancel", "BgInput", "FgPrimary", 82, 34, 12.5, false);
+        btnCancel.IsCancel = true;
+        btnCancel.Click += delegate { choice = 0; dlg.DialogResult = false; };
+
+        btns.Children.Add(btnDlPlay);
+        btns.Children.Add(btnAnyway);
+        btns.Children.Add(btnCancel);
+        root.Children.Add(btns);
+
+        dlg.Content = root;
+        dlg.ShowDialog();
+        return choice;
+    }
+
     private static void FocusProcessWindow(Process p)
     {
         if (p == null) return;
@@ -7324,6 +7526,20 @@ public class SanLauncherWindow : Window
             return;
         if (!CheckPagefilePreflight())
             return;
+
+        bool xFgOk, xEllOk;
+        if (string.Equals(GetQuickFrameGenChoice(), "xess", StringComparison.OrdinalIgnoreCase) && !HasXeSsFgDlls(out xFgOk, out xEllOk))
+        {
+            int xessChoice = PromptMissingXessOnPlay(BuildMissingXessNotice(xFgOk, xEllOk));
+            if (xessChoice == 1)
+            {
+                Dispatcher.BeginInvoke(new Action(async delegate { await RunXessDownloadFromUiAsync(true); }));
+                return;
+            }
+            if (xessChoice == 0)
+                return;
+        }
+
         if (TryFocusExistingGameProcess())
         {
             SetStatusText(lblPlayFeedback, "Game is already running.", "WarnAmber");
