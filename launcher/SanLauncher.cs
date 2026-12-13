@@ -212,7 +212,7 @@ public class SanLauncherWindow : Window
     private bool skipEmpty = true;
     private string dynamicVram = "Auto"; // "Auto", "On", "Off"
     private bool perfOverlay = false;
-    private bool dredEnabled = true;
+    private bool dredEnabled = false;
     private bool disableWatchdog = false;
     private bool silentAdvisor = false;
     private bool skipIntro = false;
@@ -4117,7 +4117,7 @@ public class SanLauncherWindow : Window
         skipEmpty = true;
         bvhFences = "Auto";
         perfOverlay = false;
-        dredEnabled = true;
+        dredEnabled = false;
         disableWatchdog = false;
         silentAdvisor = false;
 
@@ -5085,10 +5085,23 @@ public class SanLauncherWindow : Window
         EnsureWindowsHighPerformanceGpuPreference(larpExe);
         EnsureCacheBuildStamp(true);
 
+        string logsDir = System.IO.Path.Combine(baseDir, "logs");
+        string playLogPath = System.IO.Path.Combine(logsDir, "play.log");
+        string prevPlayLogPath = System.IO.Path.Combine(logsDir, "play.prev.log");
         try
         {
             Directory.CreateDirectory(cacheDir);
             Directory.CreateDirectory(dataDir);
+            Directory.CreateDirectory(logsDir);
+            if (File.Exists(playLogPath))
+            {
+                try
+                {
+                    if (File.Exists(prevPlayLogPath)) File.Delete(prevPlayLogPath);
+                    File.Move(playLogPath, prevPlayLogPath);
+                }
+                catch { }
+            }
             SaveLauncherConfig();
             SaveSettingsIni();
         }
@@ -5113,6 +5126,11 @@ public class SanLauncherWindow : Window
         psi.Arguments = args;
         psi.WorkingDirectory = binDir;
         psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.StandardOutputEncoding = Encoding.UTF8;
+        psi.StandardErrorEncoding = Encoding.UTF8;
         psi.CreateNoWindow = false;
         psi.RedirectStandardOutput = true;
         psi.RedirectStandardError = true;
@@ -5542,10 +5560,23 @@ public class SanLauncherWindow : Window
         if (!CheckHardwareGuardrail())
             return;
 
+        string logsDir = System.IO.Path.Combine(baseDir, "logs");
+        string playLogPath = System.IO.Path.Combine(logsDir, "play.log");
+        string prevPlayLogPath = System.IO.Path.Combine(logsDir, "play.prev.log");
         try
         {
             Directory.CreateDirectory(cacheDir);
             Directory.CreateDirectory(dataDir);
+            Directory.CreateDirectory(logsDir);
+            if (File.Exists(playLogPath))
+            {
+                try
+                {
+                    if (File.Exists(prevPlayLogPath)) File.Delete(prevPlayLogPath);
+                    File.Move(playLogPath, prevPlayLogPath);
+                }
+                catch { }
+            }
             SaveLauncherConfig();
             SaveSettingsIni();
         }
@@ -5564,6 +5595,11 @@ public class SanLauncherWindow : Window
         psi.Arguments = args;
         psi.WorkingDirectory = binDir;
         psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.StandardOutputEncoding = Encoding.UTF8;
+        psi.StandardErrorEncoding = Encoding.UTF8;
 
         if (fpsCap == "Default (F10)") psi.EnvironmentVariables.Remove("LARP_FRAME_RATE");
         else psi.EnvironmentVariables["LARP_FRAME_RATE"] = fpsCap;
@@ -5622,15 +5658,51 @@ public class SanLauncherWindow : Window
         psi.EnvironmentVariables["LARP_CACHE_DIR"] = cacheDir;
         psi.EnvironmentVariables["LARP_DATA_DIR"] = dataDir;
 
+        StreamWriter logWriter = null;
+        ManualResetEvent logStreamsDone = null;
         try
         {
+            logWriter = new StreamWriter(new FileStream(playLogPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false));
+            logWriter.AutoFlush = true;
+            logStreamsDone = new ManualResetEvent(false);
+            object logLock = new object();
+            int openStreams = 2;
+            bool logClosed = false;
+
+            DataReceivedEventHandler onLogData = delegate(object sender, DataReceivedEventArgs e)
+            {
+                lock (logLock)
+                {
+                    if (e.Data == null)
+                    {
+                        openStreams--;
+                        if (openStreams <= 0 && !logClosed)
+                        {
+                            logClosed = true;
+                            try { if (logWriter != null) { logWriter.Flush(); logWriter.Dispose(); } } catch { }
+                            try { logStreamsDone.Set(); } catch { }
+                        }
+                    }
+                    else if (!logClosed && logWriter != null)
+                    {
+                        try { logWriter.WriteLine(e.Data); } catch { }
+                    }
+                }
+            };
+
             Process proc = new Process();
             proc.StartInfo = psi;
             proc.EnableRaisingEvents = true;
+            proc.OutputDataReceived += onLogData;
+            proc.ErrorDataReceived += onLogData;
             proc.Exited += delegate
             {
                 int exitCode = 0;
                 try { exitCode = proc.ExitCode; } catch { }
+                if (exitCode != 0 && !windowClosing)
+                {
+                    try { logStreamsDone.WaitOne(1000); } catch { }
+                }
                 try { proc.Dispose(); } catch { }
                 if (exitCode != 0 && !windowClosing)
                 {
@@ -5640,7 +5712,6 @@ public class SanLauncherWindow : Window
                         {
                             if (!windowClosing)
                             {
-                                Thread.Sleep(150);
                                 ShowCrashDiagnosticsDialog(exitCode);
                             }
                         }));
@@ -5651,13 +5722,23 @@ public class SanLauncherWindow : Window
             if (!proc.Start())
             {
                 try { proc.Dispose(); } catch { }
+                lock (logLock)
+                {
+                    logClosed = true;
+                    try { if (logWriter != null) logWriter.Dispose(); } catch { }
+                    try { logStreamsDone.Set(); } catch { }
+                }
                 MessageBox.Show("Windows did not start larp.exe.", "Launch Error", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
             SetStatusText(lblPlayFeedback, "Game launched (" + consoleMode + "). First boot compiles pipelines once.", "OkGreen");
         }
         catch (Exception ex)
         {
+            try { if (logWriter != null) logWriter.Dispose(); } catch { }
+            try { if (logStreamsDone != null) logStreamsDone.Set(); } catch { }
             MessageBox.Show("Failed to launch larp.exe:\n" + ex.Message, "Launch Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -6280,14 +6361,16 @@ public class SanLauncherWindow : Window
         string dataSaveDir = System.IO.Path.Combine(baseDir, "data", "7952987A");
         string crashesLog = System.IO.Path.Combine(dataSaveDir, "crashes.log");
         string stallsLog = System.IO.Path.Combine(baseDir, "data", "stalls.log");
+        string logsPlayLog = System.IO.Path.Combine(baseDir, "logs", "play.log");
         string rootPlayLog = System.IO.Path.Combine(baseDir, "play.log");
         string binPlayLog = System.IO.Path.Combine(baseDir, "bin", "play.log");
+        string activePlayLog = File.Exists(logsPlayLog) ? logsPlayLog : (File.Exists(rootPlayLog) ? rootPlayLog : binPlayLog);
 
         string crashTail = ReadTailText(crashesLog, 140);
         string stallTail = ReadTailText(stallsLog, 60);
-        string playTail = ReadTailText(File.Exists(rootPlayLog) ? rootPlayLog : binPlayLog, 120);
+        string playTail = ReadTailText(activePlayLog, 120);
 
-        rawLogPath = File.Exists(crashesLog) ? crashesLog : (File.Exists(stallsLog) ? stallsLog : (File.Exists(rootPlayLog) ? rootPlayLog : (File.Exists(binPlayLog) ? binPlayLog : dataSaveDir)));
+        rawLogPath = File.Exists(crashesLog) ? crashesLog : (File.Exists(stallsLog) ? stallsLog : (File.Exists(activePlayLog) ? activePlayLog : dataSaveDir));
 
         StringBuilder excerpt = new StringBuilder();
         if (!string.IsNullOrEmpty(crashTail))
@@ -7060,7 +7143,7 @@ public class SanLauncherWindow : Window
                         dynamicVram = "Auto";
                 }
                 else if (k == "perf_overlay") perfOverlay = (v == "1");
-                else if (k == "dred") dredEnabled = (v != "0");
+                else if (k == "dred") dredEnabled = (v == "1");
                 else if (k == "disable_watchdog") disableWatchdog = (v == "1");
                 else if (k == "silent_advisor") silentAdvisor = (v == "1");
                 else if (k == "skip_intro") skipIntro = (v == "1");
