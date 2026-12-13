@@ -170,6 +170,13 @@ public class SanLauncherWindow : Window
 
     private const double MinRecommendedPagefileGb = 16.0;
     private const double MinRecommendedAvailCommitGb = 8.0;
+    private const double LowRamPagefileTriggerGb = 18.0;
+
+    private static bool IsLowPagefileOrCommit(double physGb, double availCommitGb, double pagefileGb)
+    {
+        return availCommitGb < MinRecommendedAvailCommitGb ||
+               (physGb <= LowRamPagefileTriggerGb && pagefileGb < MinRecommendedPagefileGb);
+    }
 
     private const string DefaultAppVersion = "1.3.1";
 
@@ -566,15 +573,13 @@ public class SanLauncherWindow : Window
     // Play page controls
     private Button btnPlayPrimary;
     private TextBlock lblPlaySummary;
-    private TextBlock lblPlayReBar;
-    private TextBlock lblPlayGameStatus;
-    private TextBlock lblPlayCache;
     private TextBlock lblPlayFeedback;
     private WrapPanel pnlPlayStatusPills;
     private Border cardPlayUpdateBanner;
     private TextBlock lblPlayUpdateBannerText;
     private Border cardPlayPagefileBanner;
     private TextBlock lblPlayPagefileBannerText;
+    private bool pagefileBannerDismissed = false;
     private readonly List<Button> playConsoleBtns = new List<Button>();
     private readonly List<Button> playRtBtns = new List<Button>();
     private ComboBox cmbQuickRes;
@@ -582,9 +587,6 @@ public class SanLauncherWindow : Window
     private ComboBox cmbQuickFsrVersion;
     private ComboBox cmbQuickFrameGen;
     private ComboBox cmbQuickFps;
-    private ComboBox cmbQuickHudPlacement;
-    private ComboBox cmbQuickHudScale;
-    private TextBox txtQuickCustomRes;
     private TextBox txtSettingsCustomRes;
     private Button btnPlayWarmup;
     private Border cardPlayWarmup;
@@ -3724,48 +3726,42 @@ public class SanLauncherWindow : Window
             Margin = new Thickness(0),
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto
         };
-        Border pageWrap = new Border { Padding = new Thickness(28, 22, 28, 22) };
+        Border pageWrap = new Border { Padding = new Thickness(28, 18, 28, 16) };
         StackPanel sp = new StackPanel();
 
-        // Clean Header: Title + Version Badge
-        Grid headerRow = new Grid { Margin = new Thickness(0, 0, 0, 12) };
-        headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        StackPanel titleStack = new StackPanel();
-        StackPanel titleLine = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        TextBlock hdrTitle = new TextBlock { Text = "San AMD-Enhanced", FontSize = 24, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center };
+        // Compact Header: Title + Version Badge
+        StackPanel titleLine = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+        TextBlock hdrTitle = new TextBlock { Text = "San AMD-Enhanced", FontSize = 22, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center };
         hdrTitle.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
         titleLine.Children.Add(hdrTitle);
 
         Border verBadge = new Border
         {
-            CornerRadius = new CornerRadius(11),
+            CornerRadius = new CornerRadius(10),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(9, 2, 9, 2),
-            Margin = new Thickness(10, 2, 0, 0),
+            Padding = new Thickness(8, 2, 8, 2),
+            Margin = new Thickness(10, 1, 0, 0),
             VerticalAlignment = VerticalAlignment.Center
         };
         verBadge.SetResourceReference(Border.BackgroundProperty, "BgPill");
         verBadge.SetResourceReference(Border.BorderBrushProperty, "BorderSub");
-        TextBlock verTxt = new TextBlock { Text = "v" + GetCurrentAppVersion(), FontSize = 11.5, FontWeight = FontWeights.SemiBold };
+        TextBlock verTxt = new TextBlock { Text = "v" + GetCurrentAppVersion(), FontSize = 11, FontWeight = FontWeights.SemiBold };
         verTxt.SetResourceReference(TextBlock.ForegroundProperty, "FgSecondary");
         verBadge.Child = verTxt;
         titleLine.Children.Add(verBadge);
-        titleStack.Children.Add(titleLine);
-
-        TextBlock hdrSub = new TextBlock { Text = "Ready-to-play AMD-enhanced launcher with automatic hardware tuning.", FontSize = 12.5, Margin = new Thickness(0, 3, 0, 0), TextWrapping = TextWrapping.Wrap };
-        hdrSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
-        titleStack.Children.Add(hdrSub);
-        headerRow.Children.Add(titleStack);
-        sp.Children.Add(headerRow);
+        sp.Children.Add(titleLine);
 
         // Non-intrusive Update Available Banner (visible only when an update is found)
         cardPlayUpdateBanner = new Border
         {
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(16, 10, 16, 10),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(12, 7, 10, 7),
             Margin = new Thickness(0, 0, 0, 10),
             Visibility = Visibility.Collapsed
         };
@@ -3774,23 +3770,23 @@ public class SanLauncherWindow : Window
         Grid updBannerGrid = new Grid();
         updBannerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         updBannerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        lblPlayUpdateBannerText = new TextBlock { Text = "A new launcher update is available.", FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+        lblPlayUpdateBannerText = new TextBlock { Text = "A new launcher update is available.", FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         lblPlayUpdateBannerText.SetResourceReference(TextBlock.ForegroundProperty, "OkGreen");
         updBannerGrid.Children.Add(lblPlayUpdateBannerText);
-        Button btnBannerUpdate = MakeButton("View Update", "BgCard", "FgPrimary", 104, 30, 12, true);
-        btnBannerUpdate.Margin = new Thickness(12, 0, 0, 0);
+        Button btnBannerUpdate = MakeButton("View Update", "BgCard", "FgPrimary", 98, 26, 11.5, true);
+        btnBannerUpdate.Margin = new Thickness(10, 0, 0, 0);
         btnBannerUpdate.Click += delegate { SwitchTab("Setup"); };
         Grid.SetColumn(btnBannerUpdate, 1);
         updBannerGrid.Children.Add(btnBannerUpdate);
         cardPlayUpdateBanner.Child = updBannerGrid;
         sp.Children.Add(cardPlayUpdateBanner);
 
-        // Non-blocking Low Pagefile / System Commit Warning Banner
+        // Slim Single-Line Low Pagefile / System Commit Warning Banner
         cardPlayPagefileBanner = new Border
         {
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(16, 10, 16, 10),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(12, 6, 8, 6),
             Margin = new Thickness(0, 0, 0, 10),
             Visibility = Visibility.Collapsed
         };
@@ -3799,40 +3795,52 @@ public class SanLauncherWindow : Window
         Grid pfBannerGrid = new Grid();
         pfBannerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         pfBannerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        pfBannerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         lblPlayPagefileBannerText = new TextBlock
         {
             Text = "Low Windows pagefile / commit space detected.",
-            FontSize = 12,
+            FontSize = 11.5,
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
-            TextWrapping = TextWrapping.Wrap
+            TextWrapping = TextWrapping.NoWrap,
+            TextTrimming = TextTrimming.CharacterEllipsis
         };
         lblPlayPagefileBannerText.SetResourceReference(TextBlock.ForegroundProperty, "WarnAmber");
         pfBannerGrid.Children.Add(lblPlayPagefileBannerText);
-        Button btnOpenVm = MakeButton("Virtual Memory...", "BgCard", "FgPrimary", 122, 30, 11.5, true);
-        btnOpenVm.Margin = new Thickness(12, 0, 0, 0);
+
+        Button btnOpenVm = MakeButton("Virtual Memory...", "BgCard", "FgPrimary", 114, 24, 11, true);
+        btnOpenVm.Margin = new Thickness(10, 0, 6, 0);
         btnOpenVm.ToolTip = "Open Windows Performance Options > Advanced > Virtual Memory";
         btnOpenVm.Click += delegate { OpenWindowsVirtualMemorySettings(); };
         Grid.SetColumn(btnOpenVm, 1);
         pfBannerGrid.Children.Add(btnOpenVm);
+
+        Button btnDismissPf = MakeButton("\u00D7", "BgCard", "FgMuted", 24, 24, 13, true);
+        btnDismissPf.Padding = new Thickness(0);
+        btnDismissPf.ToolTip = "Dismiss warning for this session";
+        btnDismissPf.Click += delegate
+        {
+            pagefileBannerDismissed = true;
+            if (cardPlayPagefileBanner != null)
+                cardPlayPagefileBanner.Visibility = Visibility.Collapsed;
+        };
+        Grid.SetColumn(btnDismissPf, 2);
+        pfBannerGrid.Children.Add(btnDismissPf);
+
         cardPlayPagefileBanner.Child = pfBannerGrid;
         sp.Children.Add(cardPlayPagefileBanner);
 
         // Hero Launch Card
         StackPanel heroStack = new StackPanel();
 
-        // Hardware & Protection Status Strip
+        // Unified Hardware Status Pill Row ([GPU • Arch] [FSR] [SAM/ReBAR] + guardrails)
         pnlPlayStatusPills = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
         heroStack.Children.Add(pnlPlayStatusPills);
 
-        lblPlayReBar = new TextBlock { FontSize = 11.5, Margin = new Thickness(0, 0, 0, 9), TextWrapping = TextWrapping.Wrap };
-        lblPlayReBar.SetResourceReference(TextBlock.ForegroundProperty, detectedReBarState == "on" ? "OkGreen" : (detectedReBarState == "off" ? "WarnAmber" : "FgMuted"));
-        heroStack.Children.Add(lblPlayReBar);
-
         // Primary Hero Actions Row
         WrapPanel heroActions = new WrapPanel { Margin = new Thickness(0) };
-        btnPlayPrimary = MakeButton("Play GTA VI", "Accent", "AccentFg", 196, 44, 15, true);
-        btnPlayPrimary.Margin = new Thickness(0, 0, 10, 4);
+        btnPlayPrimary = MakeButton("Play GTA VI", "Accent", "AccentFg", 188, 42, 14.5, true);
+        btnPlayPrimary.Margin = new Thickness(0, 0, 10, 0);
         btnPlayPrimary.Click += delegate
         {
             if (string.IsNullOrEmpty(gameExe) || !File.Exists(gameExe))
@@ -3844,28 +3852,28 @@ public class SanLauncherWindow : Window
         };
         heroActions.Children.Add(btnPlayPrimary);
 
-        Button btnPreset = MakeButton("Apply Recommended", "BgInput", "FgPrimary", 168, 44, 12.5, true);
-        btnPreset.Margin = new Thickness(0, 0, 10, 4);
+        Button btnPreset = MakeButton("Apply Recommended", "BgInput", "FgPrimary", 162, 42, 12.5, true);
+        btnPreset.Margin = new Thickness(0, 0, 10, 0);
         btnPreset.ToolTip = "Automatically tune settings for your detected GPU, VRAM, and CPU core count.";
         btnPreset.Click += delegate { ApplyRecommendedPreset(); };
         heroActions.Children.Add(btnPreset);
 
-        btnPlayWarmup = MakeButton("Shader Warmup", "BgInput", "FgPrimary", 142, 44, 12.5, true);
-        btnPlayWarmup.Margin = new Thickness(0, 0, 10, 4);
+        btnPlayWarmup = MakeButton("Shader Warmup", "BgInput", "FgPrimary", 138, 42, 12.5, true);
+        btnPlayWarmup.Margin = new Thickness(0, 0, 10, 0);
         btnPlayWarmup.ToolTip = "Precompile shaders and pipelines into cache\\ to reduce in-game hitching.";
         btnPlayWarmup.Click += delegate { ToggleShaderWarmup(); };
         heroActions.Children.Add(btnPlayWarmup);
 
-        Button btnLog = MakeButton("Crash Log", "BgInput", "FgPrimary", 98, 44, 12.5, false);
-        btnLog.Margin = new Thickness(0, 0, 0, 4);
+        Button btnLog = MakeButton("Crash Log", "BgInput", "FgPrimary", 96, 42, 12.5, false);
+        btnLog.Margin = new Thickness(0);
         btnLog.Click += delegate { OpenCrashLog(); };
         heroActions.Children.Add(btnLog);
 
         heroStack.Children.Add(heroActions);
 
-        // Subtle divider + Quick Launch Row (Skip Intro + Active Profile Summary)
+        // Subtle divider + Compact Bottom Row (Skip Intro + Active Preset Summary)
         Border heroDiv = MakeDivider();
-        heroDiv.Margin = new Thickness(0, 6, 0, 9);
+        heroDiv.Margin = new Thickness(0, 10, 0, 9);
         heroStack.Children.Add(heroDiv);
 
         Grid quickMetaRow = new Grid { Margin = new Thickness(0) };
@@ -3905,7 +3913,7 @@ public class SanLauncherWindow : Window
             Margin = new Thickness(0),
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Right,
-            TextWrapping = TextWrapping.Wrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
             TextAlignment = TextAlignment.Right
         };
         lblPlaySummary.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
@@ -3914,7 +3922,7 @@ public class SanLauncherWindow : Window
         heroStack.Children.Add(quickMetaRow);
 
         Border heroCard = MakeCard(heroStack);
-        heroCard.Padding = new Thickness(18, 13, 18, 13);
+        heroCard.Padding = new Thickness(18, 13, 18, 12);
         heroCard.Margin = new Thickness(0, 0, 0, 10);
         sp.Children.Add(heroCard);
 
@@ -3942,19 +3950,19 @@ public class SanLauncherWindow : Window
         cardPlayWarmup.Visibility = Visibility.Collapsed;
         sp.Children.Add(cardPlayWarmup);
 
-        // Quick Tuning Card (Clean Secondary Surface)
+        // Quick Tuning Card (Exactly 3 Clean Rows)
         StackPanel qStack = new StackPanel();
         qStack.Children.Add(MakeSectionLabel("QUICK TUNING"));
 
-        // Quick Controls Row 1: Console Mode | Ray Tracing | FPS Cap
-        Grid row1 = new Grid { Margin = new Thickness(0, 8, 0, 9) };
+        // Row 1 (3 columns): Graphics Profile | Ray Tracing | Frame Rate Cap
+        Grid row1 = new Grid { Margin = new Thickness(0, 8, 0, 10) };
         row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
         row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
         row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
         row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
         row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 
-        // Console Mode
+        // Graphics Profile
         StackPanel colConsole = new StackPanel();
         colConsole.Children.Add(MakeFieldLabel("Graphics Profile"));
         Grid cRow = new Grid { Margin = new Thickness(0, 4, 0, 0) };
@@ -3977,7 +3985,7 @@ public class SanLauncherWindow : Window
         colConsole.Children.Add(cRow);
         row1.Children.Add(colConsole);
 
-        // Ray Tracing ON / OFF
+        // Ray Tracing
         StackPanel colRt = new StackPanel();
         colRt.Children.Add(MakeFieldLabel("Ray Tracing"));
         Grid rtRow = new Grid { Margin = new Thickness(0, 4, 0, 0) };
@@ -4001,7 +4009,7 @@ public class SanLauncherWindow : Window
         Grid.SetColumn(colRt, 2);
         row1.Children.Add(colRt);
 
-        // FPS Cap
+        // Frame Rate Cap
         StackPanel colFps = new StackPanel();
         colFps.Children.Add(MakeFieldLabel("Frame Rate Cap"));
         cmbQuickFps = MakeCombo(FpsChoices);
@@ -4019,13 +4027,11 @@ public class SanLauncherWindow : Window
 
         qStack.Children.Add(row1);
 
-        // Quick Controls Row 2: Output Resolution | FSR Quality (aligned to same column axes)
-        Grid row2 = new Grid { Margin = new Thickness(0) };
-        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
+        // Row 2 (2 columns): Output Resolution | FSR Quality
+        Grid row2 = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
-        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         StackPanel colRes = new StackPanel();
         colRes.Children.Add(MakeFieldLabel("Output Resolution"));
@@ -4040,9 +4046,12 @@ public class SanLauncherWindow : Window
         row2.Children.Add(colRes);
 
         StackPanel colFsr = new StackPanel();
-        colFsr.Children.Add(MakeFieldLabel("FSR Quality (Internal Render Resolution)"));
+        TextBlock lblFsrQuality = MakeFieldLabel("FSR Quality");
+        lblFsrQuality.ToolTip = "Internal render resolution scale for AMD FSR";
+        colFsr.Children.Add(lblFsrQuality);
         cmbQuickFsr = MakeCombo(BuildFsrQualityChoices());
         cmbQuickFsr.Margin = new Thickness(0, 4, 0, 0);
+        cmbQuickFsr.ToolTip = "Internal render resolution scale for AMD FSR";
         cmbQuickFsr.SelectionChanged += delegate
         {
             if (suppressSync || cmbQuickFsr.SelectedItem == null) return;
@@ -4054,16 +4063,15 @@ public class SanLauncherWindow : Window
         };
         colFsr.Children.Add(cmbQuickFsr);
         Grid.SetColumn(colFsr, 2);
-        Grid.SetColumnSpan(colFsr, 3);
         row2.Children.Add(colFsr);
 
         qStack.Children.Add(row2);
 
-        // Quick Controls Row 2B: Compact two-column row for FSR Version | Frame Generation
-        Grid rowFsrFg = new Grid { Margin = new Thickness(0, 9, 0, 0) };
-        rowFsrFg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        rowFsrFg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-        rowFsrFg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        // Row 3 (2 columns): FSR Version | Frame Generation
+        Grid row3 = new Grid { Margin = new Thickness(0) };
+        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         StackPanel colFsrVer = new StackPanel();
         colFsrVer.Children.Add(MakeFieldLabel("FSR Version"));
@@ -4082,7 +4090,7 @@ public class SanLauncherWindow : Window
             RefreshAll();
         };
         colFsrVer.Children.Add(cmbQuickFsrVersion);
-        rowFsrFg.Children.Add(colFsrVer);
+        row3.Children.Add(colFsrVer);
 
         StackPanel colFrameGen = new StackPanel();
         colFrameGen.Children.Add(MakeFieldLabel("Frame Generation"));
@@ -4100,105 +4108,16 @@ public class SanLauncherWindow : Window
         };
         colFrameGen.Children.Add(cmbQuickFrameGen);
         Grid.SetColumn(colFrameGen, 2);
-        rowFsrFg.Children.Add(colFrameGen);
-
-        qStack.Children.Add(rowFsrFg);
-
-        // Quick Controls Row 3: Custom WxH | HUD Placement | HUD Scale
-        Grid row3 = new Grid { Margin = new Thickness(0, 9, 0, 0) };
-        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
-        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
-        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
-
-        StackPanel colCustomRes = new StackPanel();
-        colCustomRes.Children.Add(MakeFieldLabel("Custom WxH"));
-        DockPanel customDock = new DockPanel { Margin = new Thickness(0, 4, 0, 0) };
-        Button btnQuickCustomRes = MakeButton("Set", "BgInput", "FgPrimary", 56, 32, 12, false);
-        btnQuickCustomRes.Margin = new Thickness(6, 0, 0, 0);
-        DockPanel.SetDock(btnQuickCustomRes, Dock.Right);
-        customDock.Children.Add(btnQuickCustomRes);
-        txtQuickCustomRes = new TextBox
-        {
-            Height = 32,
-            Padding = new Thickness(9, 5, 9, 5),
-            FontSize = 12.5,
-            VerticalContentAlignment = VerticalAlignment.Center,
-            ToolTip = "Enter custom WxH (e.g. 3440x1440). Rounded down to multiples of 8."
-        };
-        txtQuickCustomRes.SetResourceReference(Control.BackgroundProperty, "BgInput");
-        txtQuickCustomRes.SetResourceReference(Control.ForegroundProperty, "FgPrimary");
-        txtQuickCustomRes.SetResourceReference(Control.BorderBrushProperty, "BorderSub");
-        customDock.Children.Add(txtQuickCustomRes);
-        btnQuickCustomRes.Click += delegate { ApplyCustomResolutionText(txtQuickCustomRes.Text); };
-        txtQuickCustomRes.KeyDown += delegate(object s, KeyEventArgs e)
-        {
-            if (e.Key == Key.Enter) ApplyCustomResolutionText(txtQuickCustomRes.Text);
-        };
-        colCustomRes.Children.Add(customDock);
-        row3.Children.Add(colCustomRes);
-
-        StackPanel colHudPlace = new StackPanel();
-        colHudPlace.Children.Add(MakeFieldLabel("HUD Placement"));
-        cmbQuickHudPlacement = MakeCombo(BuildHudChoices(HudPlacementChoices, true));
-        cmbQuickHudPlacement.Margin = new Thickness(0, 4, 0, 0);
-        cmbQuickHudPlacement.SelectionChanged += delegate
-        {
-            if (suppressSync || cmbQuickHudPlacement.SelectedItem == null) return;
-            SetF10Value("hud_placement", GetComboRawValue(cmbQuickHudPlacement));
-        };
-        colHudPlace.Children.Add(cmbQuickHudPlacement);
-        Grid.SetColumn(colHudPlace, 2);
-        row3.Children.Add(colHudPlace);
-
-        StackPanel colHudScale = new StackPanel();
-        colHudScale.Children.Add(MakeFieldLabel("HUD Scale"));
-        cmbQuickHudScale = MakeCombo(BuildHudChoices(HudScaleChoices, false));
-        cmbQuickHudScale.Margin = new Thickness(0, 4, 0, 0);
-        cmbQuickHudScale.SelectionChanged += delegate
-        {
-            if (suppressSync || cmbQuickHudScale.SelectedItem == null) return;
-            SetF10Value("hud_scale", GetComboRawValue(cmbQuickHudScale));
-        };
-        colHudScale.Children.Add(cmbQuickHudScale);
-        Grid.SetColumn(colHudScale, 4);
-        row3.Children.Add(colHudScale);
+        row3.Children.Add(colFrameGen);
 
         qStack.Children.Add(row3);
 
-        // Compact Status Footer inside Quick Tuning Card: Game Directory & Shader Cache
-        Border qDiv = MakeDivider();
-        qDiv.Margin = new Thickness(0, 10, 0, 9);
-        qStack.Children.Add(qDiv);
-
-        Grid stats = new Grid();
-        stats.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        stats.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-        stats.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        StackPanel stL = new StackPanel();
-        stL.Children.Add(MakeSectionLabel("GAME DIRECTORY"));
-        lblPlayGameStatus = new TextBlock { FontSize = 12.5, Margin = new Thickness(0, 2, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
-        stL.Children.Add(lblPlayGameStatus);
-
-        StackPanel stR = new StackPanel();
-        stR.Children.Add(MakeSectionLabel("SHADER & PIPELINE CACHE"));
-        lblPlayCache = new TextBlock { FontSize = 12.5, Margin = new Thickness(0, 2, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
-        lblPlayCache.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
-        stR.Children.Add(lblPlayCache);
-        Grid.SetColumn(stR, 2);
-
-        stats.Children.Add(stL);
-        stats.Children.Add(stR);
-        qStack.Children.Add(stats);
-
         Border quickCard = MakeCard(qStack);
-        quickCard.Padding = new Thickness(18, 13, 18, 13);
+        quickCard.Padding = new Thickness(18, 13, 18, 14);
         quickCard.Margin = new Thickness(0, 0, 0, 8);
         sp.Children.Add(quickCard);
 
-        lblPlayFeedback = new TextBlock { Text = "All in-game F10 graphics settings sync two-way with data\\7952987A\\settings.ini.", FontSize = 12, Margin = new Thickness(2, 0, 0, 0), TextWrapping = TextWrapping.Wrap };
+        lblPlayFeedback = new TextBlock { Text = "All in-game F10 graphics settings sync two-way with data\\7952987A\\settings.ini.", FontSize = 11.5, Margin = new Thickness(2, 0, 0, 0), TextWrapping = TextWrapping.Wrap };
         lblPlayFeedback.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
         sp.Children.Add(lblPlayFeedback);
 
@@ -4860,6 +4779,75 @@ public class SanLauncherWindow : Window
                 }
                 if (dispCount > 0) pnlSettingsContent.Children.Add(MakeCard(dispCard));
 
+                // ---- Card 1B: Display / HUD (Custom WxH, HUD Placement, HUD Scale — deduplicated against Picture F10 during search) ----
+                if (!searching)
+                {
+                    StackPanel hudCard = new StackPanel();
+                    hudCard.Children.Add(MakeSectionLabel("DISPLAY & HUD"));
+
+                    string curResVal = GetF10Value("resolution");
+                    DockPanel customHudRow = new DockPanel { Margin = new Thickness(0, 8, 0, 6) };
+                    StackPanel customHudRight = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+                    DockPanel.SetDock(customHudRight, Dock.Right);
+                    txtSettingsCustomRes = new TextBox
+                    {
+                        Width = 148,
+                        Height = 30,
+                        Padding = new Thickness(8, 4, 8, 4),
+                        FontSize = 12.5,
+                        VerticalContentAlignment = VerticalAlignment.Center,
+                        Text = (string.Equals(curResVal, "default", StringComparison.OrdinalIgnoreCase) ? "" : curResVal),
+                        ToolTip = "Enter custom WxH (e.g. 3440x1440). Rounded down to multiples of 8."
+                    };
+                    txtSettingsCustomRes.SetResourceReference(Control.BackgroundProperty, "BgInput");
+                    txtSettingsCustomRes.SetResourceReference(Control.ForegroundProperty, "FgPrimary");
+                    txtSettingsCustomRes.SetResourceReference(Control.BorderBrushProperty, "BorderSub");
+                    Button btnGenCustomRes = MakeButton("Apply", "BgInput", "FgPrimary", 72, 30, 12, false);
+                    btnGenCustomRes.Margin = new Thickness(8, 0, 0, 0);
+                    btnGenCustomRes.Click += delegate { ApplyCustomResolutionText(txtSettingsCustomRes.Text); };
+                    txtSettingsCustomRes.KeyDown += delegate(object s, KeyEventArgs e)
+                    {
+                        if (e.Key == Key.Enter) ApplyCustomResolutionText(txtSettingsCustomRes.Text);
+                    };
+                    customHudRight.Children.Add(txtSettingsCustomRes);
+                    customHudRight.Children.Add(btnGenCustomRes);
+                    customHudRow.Children.Add(customHudRight);
+
+                    StackPanel customHudText = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
+                    TextBlock customHudTitle = new TextBlock { Text = "Custom Resolution (WxH)", FontSize = 13, FontWeight = FontWeights.SemiBold };
+                    customHudTitle.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+                    TextBlock customHudSub = new TextBlock { Text = "Override output width x height (rounded down to multiples of 8; synced to settings.ini).", FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) };
+                    customHudSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+                    customHudText.Children.Add(customHudTitle);
+                    customHudText.Children.Add(customHudSub);
+                    customHudRow.Children.Add(customHudText);
+                    hudCard.Children.Add(customHudRow);
+
+                    ComboBox cbGenHudPlace;
+                    hudCard.Children.Add(MakeTitledComboRow(
+                        "HUD Placement",
+                        "Constrain HUD to 16:9 center or span full ultrawide viewport.",
+                        "settings.ini: hud_placement",
+                        (object[])BuildHudChoices(HudPlacementChoices, true),
+                        GetF10Value("hud_placement"),
+                        delegate(string v) { SetF10Value("hud_placement", v); },
+                        out cbGenHudPlace));
+                    f10Combos["hud_placement"] = cbGenHudPlace;
+
+                    ComboBox cbGenHudScale;
+                    hudCard.Children.Add(MakeTitledComboRow(
+                        "HUD Scale",
+                        "Scale on-screen HUD elements cleanly for ultrawide or high-DPI monitors.",
+                        "settings.ini: hud_scale",
+                        (object[])BuildHudChoices(HudScaleChoices, false),
+                        GetF10Value("hud_scale"),
+                        delegate(string v) { SetF10Value("hud_scale", v); },
+                        out cbGenHudScale));
+                    f10Combos["hud_scale"] = cbGenHudScale;
+
+                    pnlSettingsContent.Children.Add(MakeCard(hudCard));
+                }
+
                 // ---- Card 2: Gameplay & Input ----
                 StackPanel inputCard = new StackPanel();
                 inputCard.Children.Add(MakeSectionLabel("GAMEPLAY & INPUT"));
@@ -5113,7 +5101,9 @@ public class SanLauncherWindow : Window
             {
                 F10Option opt = AllF10Options[i];
                 if (!searching && category != "All F10" && opt.Group != category) continue;
-                if (searching && !MatchesFilter(filter, opt.Label, opt.Key, opt.Group)) continue;
+                bool matchedF10 = MatchesFilter(filter, opt.Label, opt.Key, opt.Group) ||
+                    (opt.Key == "resolution" && MatchesFilter(filter, "Custom WxH Display", "resolution", "HUD"));
+                if (searching && !matchedF10) continue;
 
                 string current = GetF10Value(opt.Key);
                 string displayLabel = searching || category == "All F10" ? (opt.Label + "  [" + opt.Key + "]") : opt.Label;
@@ -5288,13 +5278,18 @@ public class SanLauncherWindow : Window
             if (cardPlayPagefileBanner != null && lblPlayPagefileBannerText != null)
             {
                 double physGb, commitGb, availCommitGb, pagefileGb;
-                if (TryQuerySystemCommit(out physGb, out commitGb, out availCommitGb, out pagefileGb) &&
-                    (pagefileGb < MinRecommendedPagefileGb || availCommitGb < MinRecommendedAvailCommitGb))
+                if (!pagefileBannerDismissed &&
+                    TryQuerySystemCommit(out physGb, out commitGb, out availCommitGb, out pagefileGb) &&
+                    IsLowPagefileOrCommit(physGb, availCommitGb, pagefileGb))
                 {
                     lblPlayPagefileBannerText.Text = string.Format(
                         CultureInfo.InvariantCulture,
-                        "Low Windows Pagefile / Commit: Pagefile {0:0.0} GB, Available Commit {1:0.0} GB (RAM {2:0.0} GB). Recommend >= 16 GB pagefile and >= 8 GB free commit to prevent OOM crashes on 8-12 GB GPUs.",
-                        pagefileGb, availCommitGb, physGb);
+                        "Low commit/pagefile: {0:0.0} GB free commit, {1:0.0} GB pagefile ({2:0.0} GB RAM) \u2014 may cause OOM crashes.",
+                        availCommitGb, pagefileGb, physGb);
+                    lblPlayPagefileBannerText.ToolTip = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Physical RAM: {0:0.1} GB  |  Pagefile: {1:0.1} GB  |  Available Commit: {2:0.1} GB.\nRecommend >= 8 GB available commit (and >= 16 GB pagefile on <= 18 GB RAM systems).",
+                        physGb, pagefileGb, availCommitGb);
                     cardPlayPagefileBanner.Visibility = Visibility.Visible;
                 }
                 else
@@ -5326,6 +5321,15 @@ public class SanLauncherWindow : Window
                 string upscalerFg = string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase) ? "FgMuted" : (fsrReady ? "OkGreen" : "WarnAmber");
                 string upscalerBr = string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase) ? "BorderSub" : (fsrReady ? "OkGreen" : "WarnAmber");
                 pnlPlayStatusPills.Children.Add(MakeStatusPill(upscalerPillText, upscalerBg, upscalerBr, upscalerFg, fsrDetail));
+
+                string rebarPrefix = (IsAmdGpu() || detectedVendorId == 0) ? "SAM" : "ReBAR";
+                string rebarPillText = detectedReBarState == "on"
+                    ? (rebarPrefix + ": Enabled")
+                    : (detectedReBarState == "off" ? (rebarPrefix + ": Disabled") : (rebarPrefix + ": Unverified"));
+                string rebarBg = detectedReBarState == "on" ? "OkSoft" : (detectedReBarState == "off" ? "WarnSoft" : "BgPill");
+                string rebarBr = detectedReBarState == "on" ? "OkGreen" : (detectedReBarState == "off" ? "WarnAmber" : "BorderSub");
+                string rebarFg = detectedReBarState == "on" ? "OkGreen" : (detectedReBarState == "off" ? "WarnAmber" : "FgMuted");
+                pnlPlayStatusPills.Children.Add(MakeStatusPill(rebarPillText, rebarBg, rebarBr, rebarFg, detectedReBarStatus));
 
                 if (IsRdna2Gpu())
                 {
@@ -5396,11 +5400,7 @@ public class SanLauncherWindow : Window
 
             string curResolution = GetF10Value("resolution");
             PopulateComboChoices(cmbQuickRes, BuildResolutionChoices(curResolution), curResolution);
-            SelectComboValue(cmbQuickHudPlacement, GetF10Value("hud_placement"));
-            SelectComboValue(cmbQuickHudScale, GetF10Value("hud_scale"));
             string customFieldText = string.Equals(curResolution, "default", StringComparison.OrdinalIgnoreCase) ? "" : curResolution;
-            if (txtQuickCustomRes != null && !txtQuickCustomRes.IsKeyboardFocusWithin)
-                txtQuickCustomRes.Text = customFieldText;
             if (txtSettingsCustomRes != null && !txtSettingsCustomRes.IsKeyboardFocusWithin)
                 txtSettingsCustomRes.Text = customFieldText;
             RefreshDynamicFsrCombos();
@@ -5434,28 +5434,18 @@ public class SanLauncherWindow : Window
             string fpsShow = (fpsCap == "Default (F10)") ? ("F10 (" + GetF10Value("frame_rate") + ")") : (fpsCap + " FPS");
             if (lblPlaySummary != null)
             {
-                lblPlaySummary.Text = (consoleMode == "series-x" ? "Series X" : "Series S")
+                string summaryLine = (consoleMode == "series-x" ? "Series X" : "Series S")
                     + "  \u2022  " + fpsShow
                     + "  \u2022  " + (resShow == "default" ? ("Auto (" + outW + "x" + outH + ")") : resShow)
                     + "  \u2022  " + fsrDisplay
                     + "  \u2022  " + (hwRt ? "RT On" : "RT Off")
                     + (evenPacing ? "  \u2022  Even Pacing" : "");
+                lblPlaySummary.Text = summaryLine;
+                lblPlaySummary.ToolTip = summaryLine;
             }
 
             if (cmbSetupAdapter != null)
                 PopulateComboChoices(cmbSetupAdapter, BuildAdapterChoices(), selectedAdapter);
-
-            if (lblPlayReBar != null)
-            {
-                lblPlayReBar.Text = detectedReBarStatus;
-                lblPlayReBar.SetResourceReference(TextBlock.ForegroundProperty, detectedReBarState == "on" ? "OkGreen" : (detectedReBarState == "off" ? "WarnAmber" : "FgMuted"));
-            }
-
-            if (lblPlayGameStatus != null)
-            {
-                lblPlayGameStatus.Text = exeOk ? gameDir : "Not configured \u2014 open Setup tab";
-                lblPlayGameStatus.SetResourceReference(TextBlock.ForegroundProperty, exeOk ? "OkGreen" : "WarnAmber");
-            }
 
             UpdateCacheLabels();
 
@@ -7523,7 +7513,7 @@ public class SanLauncherWindow : Window
         double physGb, commitGb, availCommitGb, pagefileGb;
         if (!TryQuerySystemCommit(out physGb, out commitGb, out availCommitGb, out pagefileGb))
             return true;
-        if (pagefileGb >= MinRecommendedPagefileGb && availCommitGb >= MinRecommendedAvailCommitGb)
+        if (!IsLowPagefileOrCommit(physGb, availCommitGb, pagefileGb))
             return true;
 
         bool launchAnyway = false;
@@ -7558,7 +7548,7 @@ public class SanLauncherWindow : Window
             Text = string.Format(
                 CultureInfo.InvariantCulture,
                 "Detected Physical RAM: {0:0.1} GB  |  Pagefile: {1:0.1} GB\nTotal Commit Limit: {2:0.1} GB  |  Available Commit: {3:0.1} GB\n\n" +
-                "Recommended minimum: >= 16 GB Windows pagefile and >= 8 GB available commit.\n" +
+                "Recommended minimum: >= 8 GB available commit (and >= 16 GB Windows pagefile on <= 18 GB RAM systems).\n" +
                 "On 8-12 GB VRAM GPUs, D3D12 spills heavily into system commit; a small pagefile can cause sudden out-of-memory (OOM) crashes during loading or gameplay.\n\n" +
                 "You can increase your pagefile in Windows Performance Options > Advanced > Virtual Memory, or launch anyway.",
                 physGb, pagefileGb, commitGb, availCommitGb),
@@ -9051,10 +9041,10 @@ public class SanLauncherWindow : Window
     {
         Border pill = new Border
         {
-            CornerRadius = new CornerRadius(12),
+            CornerRadius = new CornerRadius(11),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(11, 4, 11, 4),
-            Margin = new Thickness(0, 0, 8, 6),
+            Padding = new Thickness(10, 3, 10, 3),
+            Margin = new Thickness(0, 0, 7, 4),
             VerticalAlignment = VerticalAlignment.Center
         };
         pill.SetResourceReference(Border.BackgroundProperty, bgRes);
@@ -9767,10 +9757,8 @@ public class SanLauncherWindow : Window
         if (cachedCacheMb.HasValue)
         {
             long mb = cachedCacheMb.Value;
-            if (lblPlayCache != null)
-                lblPlayCache.Text = mb > 0 ? ("Warm (" + mb + " MB)") : "Cold (First boot compiles once)";
             if (lblSetupCacheSize != null)
-                lblSetupCacheSize.Text = "Cache size: " + mb + " MB";
+                lblSetupCacheSize.Text = mb > 0 ? ("Cache: Warm (" + mb + " MB)") : "Cache: Cold (0 MB)";
         }
         else
         {
@@ -9778,13 +9766,11 @@ public class SanLauncherWindow : Window
             bool cold = !Directory.Exists(cacheDir) || !HasAnyFile(cacheDir);
             if (cold)
             {
-                if (lblPlayCache != null) lblPlayCache.Text = "Cold (First boot compiles once)";
-                if (lblSetupCacheSize != null) lblSetupCacheSize.Text = "Cache size: 0 MB";
+                if (lblSetupCacheSize != null) lblSetupCacheSize.Text = "Cache: Cold (0 MB)";
             }
             else
             {
-                if (lblPlayCache != null) lblPlayCache.Text = "Warm (measuring...)";
-                if (lblSetupCacheSize != null) lblSetupCacheSize.Text = "Cache size: measuring...";
+                if (lblSetupCacheSize != null) lblSetupCacheSize.Text = "Cache: Warm (measuring...)";
             }
         }
     }
