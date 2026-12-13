@@ -36,6 +36,11 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
+/// Whether XInput sees a pad right now (used once for automatic prompts).
+pub fn xinput_pad_present() -> bool {
+    host::pad_present_now()
+}
+
 /// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
@@ -1422,6 +1427,18 @@ mod host {
     static CONNECTED: [std::sync::atomic::AtomicBool; PADS] = [const { std::sync::atomic::AtomicBool::new(false) }; PADS];
     /// A trigger pressed past this counts as down in the edge lines.
     const TRIGGER_DOWN: u8 = 128;
+
+    /// Whether XInput sees a pad right now. This is a one-shot startup probe
+    /// for automatic prompt selection; the poll thread's cached slots are not
+    /// running yet then.
+    pub(super) fn pad_present_now() -> bool {
+        (0..PADS).any(|slot| {
+            let mut state = XINPUT_STATE::default();
+            // SAFETY: room for the state.
+            let found = unsafe { XInputGetState(slot as u32, &mut state) };
+            found == 0
+        })
+    }
 
     /// Asks XInput about every slot that had no pad when last asked.
     fn empty_slots() {

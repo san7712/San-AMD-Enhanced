@@ -124,19 +124,26 @@ pub fn run(
     }
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   LARP_PROMPTS=auto (default): PlayStation prompts if a DualSense/DS4 pad is connected
+    //   LARP_PROMPTS=auto (default): keyboard caps with LARP_CONTROLS=mnk or no
+    //     XInput/PlayStation pad, PlayStation prompts if a DualSense/DS4 pad is connected
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        let mnk_forced = larp_hle::modules::gameinput::mouse::controls_mode()
+            == larp_hle::modules::gameinput::mouse::ControlsMode::Mnk;
         let style = match env_lc.as_deref() {
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
+            _ if mnk_forced => Some(larp_game::prompts::Style::KeyCaps),
             _ if larp_hle::modules::gameinput::playstation_pad_present() => {
                 Some(larp_game::prompts::Style::PlayStation)
+            }
+            _ if !larp_hle::modules::gameinput::xinput_pad_present() => {
+                Some(larp_game::prompts::Style::KeyCaps)
             }
             _ => None,
         };
@@ -145,6 +152,13 @@ pub fn run(
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
                 larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
             };
+            if matches!(style, larp_game::prompts::Style::KeyCaps)
+                && larp_hle::modules::gameinput::mouse::mnk_enabled()
+            {
+                larp_game::prompts::use_bound_keys(
+                    larp_hle::modules::gameinput::mouse::bound_keys(),
+                );
+            }
             if let Some(b) = build {
                 match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),

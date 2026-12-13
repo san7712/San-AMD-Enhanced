@@ -221,10 +221,14 @@ public class SanLauncherWindow : Window
     private bool weatherFixSaveBackedUp = false;
 
     // Two-way synced controls.ini values
+    private string controlsProfile = "classic";
     private string mouseSensitivity = "1.0";
     private bool mouseInvertY = false;
     private bool wheelInvert = false;
     private bool vehicleAutoCenter = true;
+    private bool keyboardDriving = true;
+    private bool wheelPhoneBack = true;
+    private bool flightMouse = false;
 
     // Two-way synced F10 settings (data\7952987A\settings.ini)
     private readonly Dictionary<string, string> f10Values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -3352,6 +3356,17 @@ public class SanLauncherWindow : Window
                         delegate(string v) { controlsMode = v; SaveLauncherConfig(); }));
                     inputCount++;
                 }
+                if (MatchesFilter(filter, "Keyboard Control Profile Classic Modern", "controls.ini profile", controlsProfile))
+                {
+                    inputCard.Children.Add(MakeTitledComboRow(
+                        "Keyboard Control Profile",
+                        "Classic PC adds contextual driving, flight, walking, phone and puzzle controls.",
+                        "controls.ini: profile",
+                        new object[] { new ComboChoice("classic", "Classic PC"), new ComboChoice("modern", "Modern / Previous"), new ComboChoice("custom", "Custom (manual controls.ini)") },
+                        controlsProfile,
+                        delegate(string v) { controlsProfile = v; SaveControlsIni(); }));
+                    inputCount++;
+                }
                 if (MatchesFilter(filter, "Button Prompts Icons", "LARP_PROMPTS", promptStyle))
                 {
                     inputCard.Children.Add(MakeTitledComboRow(
@@ -3404,10 +3419,48 @@ public class SanLauncherWindow : Window
                         delegate(bool b) { vehicleAutoCenter = b; SaveControlsIni(); }));
                     inputCount++;
                 }
+                if (MatchesFilter(filter, "Keyboard Driving Vehicle Controls", "controls.ini keyboard_driving", ""))
+                {
+                    inputCard.Children.Add(MakeTitledToggleRow(
+                        "Keyboard Driving",
+                        "At the wheel: W/S gas and brake, A/D steer, Shift/Ctrl lean, Space handbrake.",
+                        "controls.ini: keyboard_driving",
+                        keyboardDriving,
+                        delegate(bool b) { keyboardDriving = b; SaveControlsIni(); }));
+                    inputCount++;
+                }
+                if (MatchesFilter(filter, "Phone Back At Wheel", "controls.ini wheel_phone_back", ""))
+                {
+                    inputCard.Children.Add(MakeTitledToggleRow(
+                        "Phone Back Key At Wheel",
+                        "While the phone is open at the wheel, Ctrl goes back / puts it away instead of leaning.",
+                        "controls.ini: wheel_phone_back",
+                        wheelPhoneBack,
+                        delegate(bool b) { wheelPhoneBack = b; SaveControlsIni(); }));
+                    inputCount++;
+                }
+                if (MatchesFilter(filter, "Flight Mouse Aircraft", "controls.ini flight_mouse", ""))
+                {
+                    inputCard.Children.Add(MakeTitledToggleRow(
+                        "Mouse Flight Controls",
+                        "In an aircraft pilot seat, mouse movement controls pitch and roll instead of the camera.",
+                        "controls.ini: flight_mouse",
+                        flightMouse,
+                        delegate(bool b) { flightMouse = b; SaveControlsIni(); }));
+                    inputCount++;
+                }
                 if (!searching)
                 {
                     StackPanel ctrlBtns = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 0) };
-                    Button btnEditCtrl = MakeButton("Open / Edit controls.ini", "BgInput", "FgPrimary", 175, 32, 12, false);
+                    Button btnClassicDefaults = MakeButton("Apply Classic Defaults", "Accent", "AccentFg", 165, 32, 12, true);
+                    btnClassicDefaults.Margin = new Thickness(0, 0, 8, 0);
+                    btnClassicDefaults.Click += delegate { ApplyClassicPcDefaults(); };
+                    ctrlBtns.Children.Add(btnClassicDefaults);
+                    Button btnMapKeys = MakeButton("Quick Keyboard Mapping", "BgInput", "FgPrimary", 170, 32, 12, false);
+                    btnMapKeys.Margin = new Thickness(0, 0, 8, 0);
+                    btnMapKeys.Click += delegate { OpenKeyboardMappingEditor(); };
+                    ctrlBtns.Children.Add(btnMapKeys);
+                    Button btnEditCtrl = MakeButton("Open / Edit controls.ini", "BgInput", "FgPrimary", 165, 32, 12, false);
                     btnEditCtrl.Click += delegate { OpenControlsIni(); };
                     ctrlBtns.Children.Add(btnEditCtrl);
                     inputCard.Children.Add(ctrlBtns);
@@ -6610,6 +6663,179 @@ public class SanLauncherWindow : Window
     }
 
     // ==================== CONTROLS.INI TWO-WAY SYNC ====================
+    private static readonly string[] ControlBindingKeys = new string[]
+    {
+        "move_up", "moveup", "move_down", "movedown", "move_left", "moveleft", "move_right", "moveright",
+        "sprint", "confirm", "jump", "reload", "cancel", "enter_vehicle", "interact", "weapon_wheel",
+        "cover", "crouch", "look_behind", "focus", "view", "back", "select", "menu", "start", "pause", "map", "handbrake",
+        "lt", "aim_key", "rt", "shoot_key", "dpad_up", "dpadup", "dpad_down", "dpaddown", "dpad_left", "dpadleft",
+        "dpad_right", "dpadright", "right_stick_up", "rightstickup", "right_stick_down", "rightstickdown",
+        "right_stick_left", "rightstickleft", "right_stick_right", "rightstickright",
+        "right_stick_mouse", "rightstickmouse", "walk", "horn", "radio_wheel", "headlights", "left_stick_drag", "right_stick_drag",
+        "flight_throttle_up", "flightthrottleup", "flight_throttle_down", "flightthrottledown",
+        "flight_yaw_left", "flightyawleft", "flight_yaw_right", "flightyawright",
+        "flight_pitch_down", "flightpitchdown", "flight_pitch_up", "flightpitchup",
+        "flight_roll_left", "flightrollleft", "flight_roll_right", "flightrollright",
+        "flight_fire", "flightfire", "flight_gear", "flightgear",
+        "a", "x", "b", "y", "lb", "rb", "ls", "rs"
+    };
+
+    private sealed class KeyboardBindingRow
+    {
+        public readonly string IniKey;
+        public readonly string Title;
+        public readonly string Subtitle;
+        public readonly string ClassicDefault;
+        public readonly string ModernDefault;
+
+        public KeyboardBindingRow(string iniKey, string title, string subtitle, string classicDefault, string modernDefault)
+        {
+            IniKey = iniKey;
+            Title = title;
+            Subtitle = subtitle;
+            ClassicDefault = classicDefault;
+            ModernDefault = modernDefault;
+        }
+    }
+
+    private static readonly KeyboardBindingRow[] KeyboardBindingRows = new KeyboardBindingRow[]
+    {
+        new KeyboardBindingRow("move_up", "Move forward", "Left stick forward; gas at the wheel with keyboard driving.", "W", "W"),
+        new KeyboardBindingRow("move_down", "Move backward", "Left stick back; brake / reverse at the wheel.", "S", "S"),
+        new KeyboardBindingRow("move_left", "Move / steer left", "Left stick left.", "A", "A"),
+        new KeyboardBindingRow("move_right", "Move / steer right", "Left stick right.", "D", "D"),
+        new KeyboardBindingRow("crouch", "Sprint / horn", "Presses L3. Classic PC default: Shift.", "SHIFT", "CTRL"),
+        new KeyboardBindingRow("sprint", "Jump / confirm / handbrake", "Presses A. Classic PC default: Space.", "SPACE", "SHIFT"),
+        new KeyboardBindingRow("jump", "Melee / contextual action", "Presses X. Classic PC default: keyboard B.", "B", "SPACE"),
+        new KeyboardBindingRow("reload", "Reload / crouch / back", "Presses B. Classic PC default: Ctrl.", "CTRL", "R"),
+        new KeyboardBindingRow("enter_vehicle", "Interact / enter vehicle", "Presses Y. Classic PC default: F or E.", "F, E", "F"),
+        new KeyboardBindingRow("interact", "Context interact", "Presses D-pad Right. Classic PC leaves this unbound because F/E use Y.", "none", "E"),
+        new KeyboardBindingRow("weapon_wheel", "Weapon / loadout wheel", "Presses LB.", "TAB", "TAB"),
+        new KeyboardBindingRow("cover", "Cover / next wheel panel", "Presses RB. Classic PC default: Q or middle mouse.", "Q, MOUSE3", "Q"),
+        new KeyboardBindingRow("look_behind", "Look behind", "Presses right stick click.", "C", "C"),
+        new KeyboardBindingRow("focus", "Focus / special", "Presses L3 + R3 together.", "CAPSLOCK", "CAPSLOCK"),
+        new KeyboardBindingRow("confirm", "Menu confirm", "Presses A in menus.", "ENTER", "ENTER"),
+        new KeyboardBindingRow("cancel", "Menu back / cancel", "Presses B in menus.", "BACKSPACE", "BACKSPACE"),
+        new KeyboardBindingRow("right_stick_mouse", "Mouse-to-right-stick hold", "Hold to steer the right stick directly with the mouse in minigames.", "ALT", "ALT"),
+        new KeyboardBindingRow("right_stick_up", "Right stick up", "Keyboard camera fallback while the mouse is idle.", "I", "I"),
+        new KeyboardBindingRow("right_stick_down", "Right stick down", "Keyboard camera fallback while the mouse is idle.", "K", "K"),
+        new KeyboardBindingRow("right_stick_left", "Right stick left", "Keyboard camera fallback while the mouse is idle.", "J", "J"),
+        new KeyboardBindingRow("right_stick_right", "Right stick right", "Keyboard camera fallback while the mouse is idle.", "L", "L"),
+        new KeyboardBindingRow("left_stick_drag", "Puzzle drag: left stick", "Hold and move the mouse for left-stick puzzles. Classic PC default: Mouse4.", "MOUSE4", "none"),
+        new KeyboardBindingRow("right_stick_drag", "Puzzle drag: right stick", "Hold and move the mouse for right-stick puzzles. Classic PC default: R or Mouse5.", "R, MOUSE5", "none"),
+        new KeyboardBindingRow("view", "Camera / view", "Presses Back/View.", "V, M", "V"),
+        new KeyboardBindingRow("menu", "Pause menu", "Presses Start/Menu.", "ESC", "ESC"),
+        new KeyboardBindingRow("pause", "Pause menu (alternate)", "Also presses Start/Menu.", "P", "P"),
+        new KeyboardBindingRow("map", "Map key", "Classic PC leaves this unbound because M cycles camera view.", "none", "M"),
+        new KeyboardBindingRow("handbrake", "Vehicle handbrake", "Presses A while driving.", "SPACE", "SPACE"),
+        new KeyboardBindingRow("aim_key", "Aim keyboard fallback", "Presses LT. RMB also aims while not rebound to a mouse button.", "Z", "Z"),
+        new KeyboardBindingRow("shoot_key", "Shoot keyboard fallback", "Presses RT. LMB also shoots while not rebound to a mouse button.", "X", "X"),
+        new KeyboardBindingRow("walk", "Walk slowly (hold)", "Classic PC default: G.", "G", "none"),
+        new KeyboardBindingRow("horn", "Vehicle horn", "Presses L3 at the wheel only. Classic PC default: G.", "G", "none"),
+        new KeyboardBindingRow("radio_wheel", "Radio / vehicle menu", "Presses D-pad Left at the wheel only. Classic PC default: Q.", "Q", "none"),
+        new KeyboardBindingRow("headlights", "Vehicle headlights", "Presses X at the wheel only. Classic PC default: H.", "H", "none"),
+        new KeyboardBindingRow("dpad_up", "Phone / D-pad Up", "Classic PC default: Up arrow or T.", "UP, T", "UP"),
+        new KeyboardBindingRow("dpad_down", "D-pad Down", "Character switch / menu down.", "DOWN", "DOWN"),
+        new KeyboardBindingRow("dpad_left", "D-pad Left", "Menu left.", "LEFT", "LEFT"),
+        new KeyboardBindingRow("dpad_right", "D-pad Right", "Menu right.", "RIGHT", "RIGHT"),
+        new KeyboardBindingRow("flight_throttle_up", "Aircraft throttle / climb", "Pilot seat only. Classic PC default: W or Num+.", "W, NUMADD", "none"),
+        new KeyboardBindingRow("flight_throttle_down", "Aircraft brake / descend", "Pilot seat only. Classic PC default: S or Num-.", "S, NUMSUBTRACT", "none"),
+        new KeyboardBindingRow("flight_yaw_left", "Aircraft yaw left", "Pilot seat only. Classic PC default: A or Num7.", "A, NUM7", "none"),
+        new KeyboardBindingRow("flight_yaw_right", "Aircraft yaw right", "Pilot seat only. Classic PC default: D or Num9.", "D, NUM9", "none"),
+        new KeyboardBindingRow("flight_pitch_down", "Aircraft nose down", "Pilot seat only. Classic PC default: Num8 or I.", "NUM8, I", "none"),
+        new KeyboardBindingRow("flight_pitch_up", "Aircraft nose up", "Pilot seat only. Classic PC default: Num5 or K.", "NUM5, K", "none"),
+        new KeyboardBindingRow("flight_roll_left", "Aircraft roll left", "Pilot seat only. Classic PC default: Num4 or J.", "NUM4, J", "none"),
+        new KeyboardBindingRow("flight_roll_right", "Aircraft roll right", "Pilot seat only. Classic PC default: Num6 or L.", "NUM6, L", "none"),
+        new KeyboardBindingRow("flight_fire", "Aircraft fire", "Pilot seat only. Classic PC default: Space or Num0.", "SPACE, NUM0", "none"),
+        new KeyboardBindingRow("flight_gear", "Aircraft landing gear", "Pilot seat only. Classic PC default: G.", "G", "none")
+    };
+
+    private static string KeyChoiceDisplay(string raw)
+    {
+        if (string.Equals(raw, "none", StringComparison.OrdinalIgnoreCase)) return "Unbound";
+        string[] parts = raw.Split(',');
+        for (int i = 0; i < parts.Length; i++)
+        {
+            string p = parts[i].Trim().ToUpperInvariant();
+            switch (p)
+            {
+                case "SPACE": parts[i] = "Space"; break;
+                case "SHIFT": parts[i] = "Shift"; break;
+                case "CTRL": parts[i] = "Ctrl"; break;
+                case "ALT": parts[i] = "Alt"; break;
+                case "TAB": parts[i] = "Tab"; break;
+                case "ENTER": parts[i] = "Enter"; break;
+                case "ESC": parts[i] = "Esc"; break;
+                case "BACKSPACE": parts[i] = "Backspace"; break;
+                case "CAPSLOCK": parts[i] = "Caps Lock"; break;
+                case "UP": parts[i] = "Up Arrow"; break;
+                case "DOWN": parts[i] = "Down Arrow"; break;
+                case "LEFT": parts[i] = "Left Arrow"; break;
+                case "RIGHT": parts[i] = "Right Arrow"; break;
+                case "MOUSE1": parts[i] = "Left Mouse Button"; break;
+                case "MOUSE2": parts[i] = "Right Mouse Button"; break;
+                case "MOUSE3": parts[i] = "Middle Mouse Button"; break;
+                case "MOUSE4": parts[i] = "Mouse Button 4"; break;
+                case "MOUSE5": parts[i] = "Mouse Button 5"; break;
+                case "NUMADD": parts[i] = "Numpad +"; break;
+                case "NUMSUBTRACT": parts[i] = "Numpad -"; break;
+                case "NUMDECIMAL": parts[i] = "Numpad ."; break;
+                case "NUMMULTIPLY": parts[i] = "Numpad *"; break;
+                case "NUMDIVIDE": parts[i] = "Numpad /"; break;
+                default:
+                    if (p.StartsWith("NUM", StringComparison.Ordinal) && p.Length == 4)
+                        parts[i] = "Numpad " + p.Substring(3);
+                    else
+                        parts[i] = p;
+                    break;
+            }
+        }
+        return string.Join(" or ", parts);
+    }
+
+    private static object[] KeyboardKeyChoices()
+    {
+        List<string> keys = new List<string>
+        {
+            "none", "SPACE", "SHIFT", "CTRL", "ALT", "TAB", "ENTER", "ESC", "BACKSPACE", "CAPSLOCK",
+            "UP", "DOWN", "LEFT", "RIGHT", "MOUSE1", "MOUSE2", "MOUSE3", "MOUSE4", "MOUSE5",
+            "F, E", "Q, MOUSE3", "V, M", "UP, T", "R, MOUSE5",
+            "W, NUMADD", "S, NUMSUBTRACT", "A, NUM7", "D, NUM9", "NUM8, I", "NUM5, K", "NUM4, J", "NUM6, L", "SPACE, NUM0"
+        };
+        for (char c = 'A'; c <= 'Z'; c++) keys.Add(c.ToString());
+        for (char c = '0'; c <= '9'; c++) keys.Add(c.ToString());
+        for (int i = 1; i <= 12; i++) keys.Add("F" + i.ToString(CultureInfo.InvariantCulture));
+        for (int i = 0; i <= 9; i++) keys.Add("NUM" + i.ToString(CultureInfo.InvariantCulture));
+        keys.Add("NUMADD");
+        keys.Add("NUMSUBTRACT");
+        keys.Add("NUMDECIMAL");
+        keys.Add("NUMMULTIPLY");
+        keys.Add("NUMDIVIDE");
+
+        List<object> choices = new List<object>();
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string key in keys)
+        {
+            if (seen.Add(key)) choices.Add(new ComboChoice(key, KeyChoiceDisplay(key)));
+        }
+        return choices.ToArray();
+    }
+
+    private static object[] KeyboardChoicesWithCurrent(string current)
+    {
+        object[] baseChoices = KeyboardKeyChoices();
+        if (string.IsNullOrEmpty(current)) return baseChoices;
+        foreach (object item in baseChoices)
+        {
+            ComboChoice cc = item as ComboChoice;
+            if (cc != null && string.Equals(cc.RawValue, current, StringComparison.OrdinalIgnoreCase)) return baseChoices;
+        }
+        List<object> all = new List<object>();
+        all.Add(new ComboChoice(current, "Custom: " + current));
+        all.AddRange(baseChoices);
+        return all.ToArray();
+    }
+
     private string GetControlsIniPath(bool forWrite)
     {
         string rootIni = System.IO.Path.Combine(baseDir, "controls.ini");
@@ -6625,6 +6851,8 @@ public class SanLauncherWindow : Window
     {
         string path = GetControlsIniPath(false);
         if (!File.Exists(path)) return;
+        bool hasControlBindings = false;
+        bool sawProfile = false;
         try
         {
             string text = File.ReadAllText(path, Encoding.UTF8);
@@ -6643,17 +6871,49 @@ public class SanLauncherWindow : Window
                     int c = v.IndexOfAny(new char[] { ';', '#' });
                     if (c >= 0) v = v.Substring(0, c);
                     v = v.Trim();
-                    if (k == "sensitivity" || k == "mouse_sensitivity") mouseSensitivity = v;
+                    if (Array.IndexOf(ControlBindingKeys, k) >= 0) hasControlBindings = true;
+                    if (k == "profile" && (v == "classic" || v == "modern" || v == "custom")) { controlsProfile = v; sawProfile = true; }
+                    else if (k == "sensitivity" || k == "mouse_sensitivity") mouseSensitivity = v;
                     else if (k == "invert_y") mouseInvertY = (v == "1" || string.Equals(v, "true", StringComparison.OrdinalIgnoreCase));
                     else if (k == "wheel_invert") wheelInvert = (v == "1" || string.Equals(v, "true", StringComparison.OrdinalIgnoreCase));
                     else if (k == "vehicle_auto_center") vehicleAutoCenter = !(v == "0" || string.Equals(v, "false", StringComparison.OrdinalIgnoreCase));
+                    else if (k == "keyboard_driving") keyboardDriving = !(v == "0" || string.Equals(v, "false", StringComparison.OrdinalIgnoreCase));
+                    else if (k == "wheel_phone_back") wheelPhoneBack = !(v == "0" || string.Equals(v, "false", StringComparison.OrdinalIgnoreCase));
+                    else if (k == "flight_mouse") flightMouse = (v == "1" || string.Equals(v, "true", StringComparison.OrdinalIgnoreCase));
                 }
             }
         }
         catch { }
+        if (!sawProfile) controlsProfile = hasControlBindings ? "modern" : "classic";
     }
 
     private void SaveControlsIni()
+    {
+        SaveControlsIni(null, false);
+    }
+
+    private void ApplyClassicPcDefaults()
+    {
+        MessageBoxResult r = MessageBox.Show(
+            "Replace every custom keyboard binding with the Classic PC defaults?",
+            "Apply Classic PC Defaults",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+        if (r != MessageBoxResult.Yes) return;
+        controlsProfile = "classic";
+        keyboardDriving = true;
+        wheelPhoneBack = true;
+        flightMouse = false;
+        Dictionary<string, string> updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyboardBindingRow row in KeyboardBindingRows)
+            updates[row.IniKey] = row.ClassicDefault;
+        SaveControlsIni(updates, true);
+        SetStatusText(lblSetupFeedback, "Classic PC default keyboard bindings applied.", "OkGreen");
+        SetStatusText(lblPlayFeedback, "Classic PC default keyboard bindings applied.", "OkGreen");
+        RefreshAll();
+    }
+
+    private void SaveControlsIni(Dictionary<string, string> bindingUpdates, bool resetBindings)
     {
         try
         {
@@ -6673,10 +6933,37 @@ public class SanLauncherWindow : Window
                 lines.Add("; Managed by San AMD-Enhanced Launcher (custom M&K bindings for larp)");
             }
 
+            if (resetBindings)
+            {
+                lines.RemoveAll(delegate(string line)
+                {
+                    string t = line.Trim();
+                    if (t.Length == 0 || t.StartsWith(";") || t.StartsWith("#") || t.StartsWith("[")) return false;
+                    int eq = t.IndexOf('=');
+                    if (eq <= 0) return false;
+                    string key = t.Substring(0, eq).Trim();
+                    foreach (string known in ControlBindingKeys)
+                    {
+                        if (string.Equals(known, key, StringComparison.OrdinalIgnoreCase)) return true;
+                    }
+                    return false;
+                });
+            }
+
+            SetFlatIniLine(lines, "profile", controlsProfile);
             SetFlatIniLine(lines, "sensitivity", mouseSensitivity);
             SetFlatIniLine(lines, "invert_y", mouseInvertY ? "1" : "0");
             SetFlatIniLine(lines, "wheel_invert", wheelInvert ? "1" : "0");
             SetFlatIniLine(lines, "vehicle_auto_center", vehicleAutoCenter ? "1" : "0");
+            SetFlatIniLine(lines, "keyboard_driving", keyboardDriving ? "1" : "0");
+            SetFlatIniLine(lines, "wheel_phone_back", wheelPhoneBack ? "1" : "0");
+            SetFlatIniLine(lines, "flight_mouse", flightMouse ? "1" : "0");
+
+            if (bindingUpdates != null)
+            {
+                foreach (KeyValuePair<string, string> pair in bindingUpdates)
+                    SetFlatIniLine(lines, pair.Key, pair.Value);
+            }
 
             string tmp = path + ".new";
             File.WriteAllText(tmp, string.Join("\n", lines.ToArray()) + "\n", new UTF8Encoding(false));
@@ -6684,6 +6971,198 @@ public class SanLauncherWindow : Window
             else File.Move(tmp, path);
         }
         catch { }
+    }
+
+    private Dictionary<string, string> ReadControlsIniEntries()
+    {
+        Dictionary<string, string> entries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            string path = GetControlsIniPath(false);
+            if (!File.Exists(path)) return entries;
+            foreach (string raw in File.ReadAllLines(path, Encoding.UTF8))
+            {
+                string line = raw.TrimStart('\uFEFF');
+                int comment = line.IndexOfAny(new char[] { ';', '#' });
+                if (comment >= 0) line = line.Substring(0, comment);
+                line = line.Trim();
+                if (line.Length == 0 || line.StartsWith("[")) continue;
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+                string key = line.Substring(0, eq).Trim().ToLowerInvariant();
+                string value = line.Substring(eq + 1).Trim();
+                if (key.Length > 0) entries[key] = value;
+            }
+        }
+        catch { }
+        return entries;
+    }
+
+    private static string[] AliasesForBinding(string key)
+    {
+        switch (key)
+        {
+            case "move_up": return new string[] { "moveup" };
+            case "move_down": return new string[] { "movedown" };
+            case "move_left": return new string[] { "moveleft" };
+            case "move_right": return new string[] { "moveright" };
+            case "sprint": return new string[] { "a" };
+            case "jump": return new string[] { "x" };
+            case "reload": return new string[] { "b" };
+            case "enter_vehicle": return new string[] { "y" };
+            case "weapon_wheel": return new string[] { "lb" };
+            case "cover": return new string[] { "rb" };
+            case "crouch": return new string[] { "ls" };
+            case "look_behind": return new string[] { "rs" };
+            case "menu": return new string[] { "start" };
+            case "view": return new string[] { "back", "select" };
+            case "aim_key": return new string[] { "lt" };
+            case "shoot_key": return new string[] { "rt" };
+            case "dpad_up": return new string[] { "dpadup" };
+            case "dpad_down": return new string[] { "dpaddown" };
+            case "dpad_left": return new string[] { "dpadleft" };
+            case "dpad_right": return new string[] { "dpadright" };
+            case "right_stick_mouse": return new string[] { "rightstickmouse" };
+            case "right_stick_up": return new string[] { "rightstickup" };
+            case "right_stick_down": return new string[] { "rightstickdown" };
+            case "right_stick_left": return new string[] { "rightstickleft" };
+            case "right_stick_right": return new string[] { "rightstickright" };
+            case "flight_throttle_up": return new string[] { "flightthrottleup" };
+            case "flight_throttle_down": return new string[] { "flightthrottledown" };
+            case "flight_yaw_left": return new string[] { "flightyawleft" };
+            case "flight_yaw_right": return new string[] { "flightyawright" };
+            case "flight_pitch_down": return new string[] { "flightpitchdown" };
+            case "flight_pitch_up": return new string[] { "flightpitchup" };
+            case "flight_roll_left": return new string[] { "flightrollleft" };
+            case "flight_roll_right": return new string[] { "flightrollright" };
+            case "flight_fire": return new string[] { "flightfire" };
+            case "flight_gear": return new string[] { "flightgear" };
+            default: return new string[0];
+        }
+    }
+
+    private void OpenKeyboardMappingEditor()
+    {
+        Dictionary<string, string> entries = ReadControlsIniEntries();
+        bool classic = string.Equals(controlsProfile, "classic", StringComparison.OrdinalIgnoreCase);
+        Dictionary<string, ComboBox> combos = new Dictionary<string, ComboBox>(StringComparer.OrdinalIgnoreCase);
+
+        Window dlg = new Window
+        {
+            Title = "Quick Keyboard Mapping",
+            Width = 780,
+            Height = 680,
+            MinWidth = 650,
+            MinHeight = 480,
+            WindowStartupLocation = IsVisible ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
+            FontFamily = new FontFamily("Segoe UI")
+        };
+        if (IsVisible) dlg.Owner = this;
+        dlg.Resources = Resources;
+        dlg.SetResourceReference(Window.BackgroundProperty, "BgApp");
+        dlg.SetResourceReference(Window.ForegroundProperty, "FgPrimary");
+        dlg.SourceInitialized += delegate { ApplyTitleBarThemeToWindow(dlg); };
+
+        Grid root = new Grid { Margin = new Thickness(18) };
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        StackPanel introPanel = new StackPanel();
+        introPanel.Children.Add(MakeSectionLabel("KEYBOARD MAPPING"));
+        TextBlock intro = new TextBlock
+        {
+            Text = "Pick a key for each action. Entries named “A or B” are alternatives. Saving writes a clean canonical controls.ini map, removing stale aliases and duplicate old bindings. Use Reset if the game is mixing Classic and older San bindings.",
+            FontSize = 12.5,
+            Margin = new Thickness(0, 6, 0, 0),
+            TextWrapping = TextWrapping.Wrap
+        };
+        intro.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+        introPanel.Children.Add(intro);
+        Border introCard = MakeCard(introPanel);
+        introCard.Margin = new Thickness(0, 0, 0, 12);
+        root.Children.Add(introCard);
+
+        ScrollViewer scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        StackPanel rows = new StackPanel { Margin = new Thickness(0, 0, 8, 0) };
+        foreach (KeyboardBindingRow row in KeyboardBindingRows)
+        {
+            string profileDefault = classic ? row.ClassicDefault : row.ModernDefault;
+            string current = profileDefault;
+            string value;
+            if (!entries.TryGetValue(row.IniKey, out value))
+            {
+                foreach (string alias in AliasesForBinding(row.IniKey))
+                {
+                    if (entries.TryGetValue(alias, out value)) break;
+                }
+            }
+            if (!string.IsNullOrEmpty(value)) current = value;
+            object[] choices = KeyboardChoicesWithCurrent(current);
+            ComboBox combo;
+            rows.Children.Add(MakeTitledComboRow(
+                row.Title,
+                row.Subtitle,
+                "controls.ini: " + row.IniKey,
+                choices,
+                current,
+                delegate(string v) { },
+                out combo));
+            combos[row.IniKey] = combo;
+        }
+        scroll.Content = rows;
+        Grid.SetRow(scroll, 1);
+        root.Children.Add(scroll);
+
+        WrapPanel btns = new WrapPanel { Margin = new Thickness(0, 12, 0, 0), HorizontalAlignment = HorizontalAlignment.Right };
+        Button btnReset = MakeButton("Reset to Profile Defaults", "BgInput", "FgPrimary", 190, 34, 12.5, false);
+        btnReset.Margin = new Thickness(0, 0, 10, 0);
+        btnReset.Click += delegate
+        {
+            MessageBoxResult r = MessageBox.Show(
+                "Remove every custom key binding line and use the selected profile's defaults?",
+                "Reset Keyboard Bindings",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+            if (r == MessageBoxResult.Yes)
+            {
+                SaveControlsIni(null, true);
+                dlg.Close();
+            }
+        };
+        btns.Children.Add(btnReset);
+
+        Button btnSave = MakeButton("Save Mapping", "Accent", "AccentFg", 130, 34, 12.5, true);
+        btnSave.Margin = new Thickness(0, 0, 10, 0);
+        btnSave.Click += delegate
+        {
+            Dictionary<string, string> updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyboardBindingRow row in KeyboardBindingRows)
+            {
+                ComboBox combo;
+                if (!combos.TryGetValue(row.IniKey, out combo)) continue;
+                string selected = GetComboRawValue(combo);
+                if (string.IsNullOrEmpty(selected)) selected = classic ? row.ClassicDefault : row.ModernDefault;
+                updates[row.IniKey] = selected;
+            }
+            SaveControlsIni(updates, true);
+            dlg.DialogResult = true;
+            dlg.Close();
+        };
+        btns.Children.Add(btnSave);
+
+        Button btnCancel = MakeButton("Cancel", "BgInput", "FgPrimary", 90, 34, 12.5, false);
+        btnCancel.Click += delegate { dlg.Close(); };
+        btns.Children.Add(btnCancel);
+        Grid.SetRow(btns, 2);
+        root.Children.Add(btns);
+
+        dlg.Content = root;
+        if (dlg.ShowDialog() == true)
+        {
+            SetStatusText(lblSetupFeedback, "Keyboard mapping saved to controls.ini.", "OkGreen");
+            SetStatusText(lblPlayFeedback, "Keyboard mapping saved to controls.ini.", "OkGreen");
+        }
     }
 
     private void OpenControlsIni()

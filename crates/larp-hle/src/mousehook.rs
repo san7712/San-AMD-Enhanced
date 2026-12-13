@@ -17,7 +17,7 @@
 //! waits for the hook's prologue to match that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use larp_loader::callhook::{self, Regs};
 
@@ -37,6 +37,15 @@ const UI_MODAL_MGR: usize = 0x09e2_4df8;
 const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 const UI_HUD_MGR: usize = 0x0999_abd8;
 const HUD_STD_STATE_VFN: usize = 0x04df_8430;
+
+// Camera director globals used to tell gameplay vehicle cameras from the
+// Cinematic Camera and other non-gameplay vehicle cameras (build 1.0.2.1).
+const CAM_GAMEPLAY_DIRECTOR: usize = 0x099f_ece8;
+const CAM_CINEMATIC_DIRECTOR: usize = 0x098c_1470;
+const CAM_CINEMATIC_ALT_DIRECTOR: usize = 0x098c_1478;
+const CAM_DOMINANT_DIRECTOR: usize = 0x098c_14e8;
+const CAM_DIR_RENDER_STATE_OFF: u64 = 0x258;
+const CAM_DIR_PAUSED_OFF: u64 = 0x25e;
 
 const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
@@ -242,11 +251,11 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    let base = READ_BASE.load(Ordering::Acquire);
     if base == 0 {
         return false;
     }
-    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    // SAFETY: `READ_BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
         if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
             || *((base + USER_PAUSE) as *const u8) != 0
@@ -324,6 +333,78 @@ pub fn menu_or_paused_cause() -> Option<&'static str> {
         }
     }
     None
+}
+
+unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
+    if !ptr_ok(dir) {
+        return false;
+    }
+    if dir == dominant {
+        return true;
+    }
+    // SAFETY: `dir` is a pointer-checked camera director from `.data`; the
+    // offsets are the director's render state and paused flag in build 1.0.2.1.
+    unsafe {
+        let render_state = ((dir + CAM_DIR_RENDER_STATE_OFF) as *const u32).read_unaligned();
+        let paused = ((dir + CAM_DIR_PAUSED_OFF) as *const u8).read();
+        paused == 0 && render_state < 3
+    }
+}
+
+unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
+    // SAFETY: the caller only passes the validated build's image base; all
+    // director pointer slots are `.data` RVAs of that build.
+    unsafe {
+        let dominant = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
+        let gameplay = ((base + CAM_GAMEPLAY_DIRECTOR) as *const u64).read_unaligned();
+        let cinematic = ((base + CAM_CINEMATIC_DIRECTOR) as *const u64).read_unaligned();
+        let cinematic_alt = ((base + CAM_CINEMATIC_ALT_DIRECTOR) as *const u64).read_unaligned();
+        if director_rendering(cinematic, dominant) {
+            (true, "cinematic")
+        } else if director_rendering(cinematic_alt, dominant) {
+            (true, "cinematic_alt")
+        } else if ptr_ok(dominant) && ptr_ok(gameplay) && dominant != gameplay {
+            (true, "non_gameplay")
+        } else {
+            (false, "gameplay")
+        }
+    }
+}
+
+/// The title is in live play for the vehicle probes. This is deliberately
+/// narrower than the mouse-capture menu scan: HUD/modal heuristics may be
+/// visible during ordinary driving, but the pause flags and local player are
+/// the state the seat and camera probes need.
+fn vehicle_in_play(base: usize) -> bool {
+    // SAFETY: `.data` globals of the validated 1.0.2.1 image.
+    unsafe {
+        *((base + UI_FRONTEND_ACTIVE) as *const u8) == 0
+            && *((base + USER_PAUSE) as *const u8) == 0
+            && *((base + MENU_PAUSE) as *const u8) == 0
+            && *((base + SYS_PAUSE) as *const u8) == 0
+            && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
+    }
+}
+
+/// Whether the Cinematic Camera or another non-gameplay camera director is
+/// rendering. Input uses this to keep menu/back bindings usable there.
+pub fn is_cinematic_camera_active() -> bool {
+    static LAST: AtomicBool = AtomicBool::new(false);
+    let base = READ_BASE.load(Ordering::Acquire);
+    let (active, director) = if base == 0 || !vehicle_in_play(base) {
+        (false, "inactive")
+    } else {
+        // SAFETY: `READ_BASE` is set only for the known build.
+        unsafe { cinematic_camera_active_in(base) }
+    };
+    if LAST.swap(active, Ordering::Relaxed) != active {
+        tracing::info!(
+            active,
+            director,
+            "mouse and keyboard: vehicle camera state changed"
+        );
+    }
+    active
 }
 
 /// An entity's component from a `(stride, map, pools)` table.
@@ -522,7 +603,7 @@ unsafe fn vehicle_seat_for_player(base: usize, local_player: u64) -> VehicleSeat
 /// The local player's vehicle seat (read-only, for the 8 ms input poll).
 pub fn vehicle_seat() -> VehicleSeat {
     let base = READ_BASE.load(Ordering::Acquire);
-    let seat = if base == 0 || is_menu_or_paused() {
+    let seat = if base == 0 || !vehicle_in_play(base) {
         VehicleSeat::None
     } else {
         // SAFETY: `READ_BASE` is set only for the known build; `LOCAL_PLAYER` lies in its `.data`.
