@@ -240,19 +240,39 @@ fn same_key(bound: u8, held: u8) -> bool {
 
 const BUTTON_NAMES: &[(&str, u32)] = &[
     ("A", A),
+    ("sprint", A),
+    ("confirm", A),
     ("B", B),
+    ("reload", B),
+    ("cancel", B),
     ("X", X),
+    ("jump", X),
     ("Y", Y),
+    ("enter_vehicle", Y),
     ("LB", LEFT_SHOULDER),
+    ("weapon_wheel", LEFT_SHOULDER),
     ("RB", RIGHT_SHOULDER),
+    ("cover", RIGHT_SHOULDER),
     ("LS", LEFT_STICK),
+    ("crouch", LEFT_STICK),
     ("RS", RIGHT_STICK),
+    ("look_behind", RIGHT_STICK),
     ("Menu", MENU),
+    ("start", MENU),
+    ("pause", MENU),
+    ("map", MENU),
     ("View", VIEW),
+    ("back", VIEW),
+    ("select", VIEW),
     ("DpadUp", UP),
+    ("dpad_up", UP),
     ("DpadDown", DOWN),
+    ("dpad_down", DOWN),
     ("DpadLeft", LEFT),
+    ("dpad_left", LEFT),
     ("DpadRight", RIGHT),
+    ("dpad_right", RIGHT),
+    ("interact", RIGHT),
 ];
 /// The triggers, the left stick's four ways, the right stick's.
 const AXES: [&str; 10] = [
@@ -267,6 +287,25 @@ const AXES: [&str; 10] = [
     "LookDown",
     "LookUp",
 ];
+
+fn axis_index(name: &str) -> Option<usize> {
+    if let Some(i) = AXES.iter().position(|s| s.eq_ignore_ascii_case(name)) {
+        return Some(i);
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "aim_key" | "aim" => Some(0),
+        "shoot_key" | "fire" => Some(1),
+        "move_left" => Some(2),
+        "move_right" => Some(3),
+        "move_down" => Some(4),
+        "move_up" => Some(5),
+        "look_left" => Some(6),
+        "look_right" => Some(7),
+        "look_down" => Some(8),
+        "look_up" => Some(9),
+        _ => None,
+    }
+}
 
 /// Darner's own `bindings.ini`, for when `LARP_MNK_BINDINGS` names none.
 const DEFAULT_BINDINGS: &str = "\
@@ -311,25 +350,71 @@ fn key(name: &str) -> Option<u8> {
     Some(match name.as_str() {
         // The mouse buttons are the seat's (see the module); the wheel is not
         // read. Both are accepted so Darner's file loads as it is.
-        "MOUSE1" => 1,
-        "MOUSE2" => 2,
-        "MOUSE3" => 4,
-        "MOUSE4" => 5,
-        "MOUSE5" => 6,
-        "WHEELUP" => 0x0E,
-        "WHEELDOWN" => 0x0F,
-        "BACKSPACE" => 8,
+        "MOUSE1" | "LMB" => 1,
+        "MOUSE2" | "RMB" => 2,
+        "MOUSE3" | "MMB" => 4,
+        "MOUSE4" | "XBUTTON1" => 5,
+        "MOUSE5" | "XBUTTON2" => 6,
+        "WHEELUP" | "MWHEELUP" => 0x0E,
+        "WHEELDOWN" | "MWHEELDOWN" => 0x0F,
+        "BACKSPACE" | "BACK" => 8,
         "TAB" => 9,
-        "ENTER" => 13,
+        "ENTER" | "RETURN" => 13,
         "SHIFT" => 16,
-        "CTRL" => 17,
-        "ALT" => 18,
-        "ESC" => 27,
-        "SPACE" => 32,
-        "LEFT" => 37,
-        "UP" => 38,
-        "RIGHT" => 39,
-        "DOWN" => 40,
+        "LSHIFT" | "LEFT_SHIFT" | "LEFTSHIFT" => 0xA0,
+        "RSHIFT" | "RIGHT_SHIFT" | "RIGHTSHIFT" => 0xA1,
+        "CTRL" | "CONTROL" => 17,
+        "LCTRL" | "LCONTROL" | "LEFT_CTRL" | "LEFTCTRL" => 0xA2,
+        "RCTRL" | "RCONTROL" | "RIGHT_CTRL" | "RIGHTCTRL" => 0xA3,
+        "ALT" | "MENU" => 18,
+        "LALT" | "LMENU" | "LEFT_ALT" | "LEFTALT" => 0xA4,
+        "RALT" | "RMENU" | "RIGHT_ALT" | "RIGHTALT" => 0xA5,
+        "CAPSLOCK" | "CAPS" => 0x14,
+        "ESC" | "ESCAPE" => 27,
+        "SPACE" | "SPACEBAR" => 32,
+        "PAGEUP" | "PGUP" => 0x21,
+        "PAGEDOWN" | "PGDN" => 0x22,
+        "END" => 0x23,
+        "HOME" => 0x24,
+        "LEFT" | "ARROW_LEFT" => 37,
+        "UP" | "ARROW_UP" => 38,
+        "RIGHT" | "ARROW_RIGHT" => 39,
+        "DOWN" | "ARROW_DOWN" => 40,
+        "INSERT" | "INS" => 0x2D,
+        "DELETE" | "DEL" => 0x2E,
+        "NUM0" | "NUMPAD0" => 0x60,
+        "NUM1" | "NUMPAD1" => 0x61,
+        "NUM2" | "NUMPAD2" => 0x62,
+        "NUM3" | "NUMPAD3" => 0x63,
+        "NUM4" | "NUMPAD4" => 0x64,
+        "NUM5" | "NUMPAD5" => 0x65,
+        "NUM6" | "NUMPAD6" => 0x66,
+        "NUM7" | "NUMPAD7" => 0x67,
+        "NUM8" | "NUMPAD8" => 0x68,
+        "NUM9" | "NUMPAD9" => 0x69,
+        "F1" => 0x70,
+        "F2" => 0x71,
+        "F3" => 0x72,
+        "F4" => 0x73,
+        "F5" => 0x74,
+        "F6" => 0x75,
+        "F7" => 0x76,
+        "F8" => 0x77,
+        "F9" => 0x78,
+        "F10" => 0x79,
+        "F11" => 0x7A,
+        "F12" => 0x7B,
+        "SEMICOLON" | ";" => 0xBA,
+        "EQUALS" | "PLUS" | "=" => 0xBB,
+        "COMMA" | "," => 0xBC,
+        "MINUS" | "-" => 0xBD,
+        "PERIOD" | "DOT" | "." => 0xBE,
+        "SLASH" | "/" => 0xBF,
+        "GRAVE" | "TILDE" | "`" => 0xC0,
+        "LBRACKET" | "[" => 0xDB,
+        "BACKSLASH" | "\\" => 0xDC,
+        "RBRACKET" | "]" => 0xDD,
+        "QUOTE" | "'" => 0xDE,
         _ => return None,
     })
 }
@@ -342,19 +427,28 @@ fn parse(file: &str) -> Result<Bindings, String> {
     // A byte-order mark (Notepad, PowerShell 5's `Set-Content -Encoding utf8`) is no binding.
     let file = file.strip_prefix('\u{feff}').unwrap_or(file);
     for (i, line) in file.lines().enumerate() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+        let line = line.split(['#', ';']).next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('[') {
             continue;
         }
         let err = || format!("line {}: {}", i + 1, line);
         let (out, input) = line.split_once('=').ok_or_else(err)?;
         let out = out.trim();
-        // The old stick mode's setting; the native mouse has its own.
-        if out.eq_ignore_ascii_case("Sensitivity") {
+        // Scalar settings (not keybindings).
+        if out.eq_ignore_ascii_case("Sensitivity")
+            || out.eq_ignore_ascii_case("mouse_sensitivity")
+            || out.eq_ignore_ascii_case("invert_y")
+            || out.eq_ignore_ascii_case("wheel_invert")
+            || out.eq_ignore_ascii_case("vehicle_auto_center")
+        {
+            continue;
+        }
+        if input.trim().is_empty() {
             continue;
         }
         let keys = input
             .split(',')
+            .filter(|k| !k.trim().is_empty())
             .map(|k| key(k).ok_or_else(err))
             .collect::<Result<Vec<_>, _>>()?;
         if let Some((_, bit)) = BUTTON_NAMES
@@ -363,10 +457,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
         {
             b.buttons.extend(keys.into_iter().map(|k| (k, *bit)));
         } else {
-            let index = AXES
-                .iter()
-                .position(|s| s.eq_ignore_ascii_case(out))
-                .ok_or_else(err)?;
+            let index = axis_index(out).ok_or_else(err)?;
             b.axes[index].extend(keys);
         }
     }
@@ -374,7 +465,9 @@ fn parse(file: &str) -> Result<Bindings, String> {
 }
 
 static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
-    let (from, text) = match std::env::var_os("LARP_MNK_BINDINGS") {
+    let explicit_path = std::env::var_os("LARP_MNK_BINDINGS")
+        .or_else(|| std::env::var_os("LARP_CONTROLS_INI"));
+    let (from, text) = match explicit_path {
         Some(path) => match std::fs::read_to_string(&path) {
             Ok(text) => (path.to_string_lossy().into_owned(), text),
             Err(e) => {
@@ -489,12 +582,22 @@ pub fn printed_letters() -> [u8; 26] {
     })
 }
 
+fn mouse_vk_held(vk: u8) -> bool {
+    if !mouse_captured() || !matches!(vk, 1 | 2 | 4 | 5 | 6) {
+        return false;
+    }
+    let held = LATCHED.load(Ordering::Relaxed) & !SWALLOWED.load(Ordering::Relaxed);
+    (held & (1u32 << vk)) != 0
+}
+
 /// The pad from `bindings.ini` alone (`LARP_BINDINGS_ONLY=1`). Driving, MoveUp
 /// and MoveDown also press the right and left triggers.
 fn bound_only_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
     let held = |vk: u8| {
-        keys.iter()
-            .any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key))
+        mouse_vk_held(vk)
+            || keys
+                .iter()
+                .any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key))
     };
     let axis = |i: usize| -> f32 {
         if b.axes[i].iter().any(|&vk| held(vk)) {
@@ -549,9 +652,10 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
         })
         .fold(0, |all, (_, bit)| all | bit);
     let buttons = b.buttons.iter().fold(buttons, |all, &(vk, bit)| {
-        if keys
-            .iter()
-            .any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key))
+        if ((vk == 5 || vk == 6) && mouse_vk_held(vk))
+            || keys
+                .iter()
+                .any(|k| pad_key(k) == vk || same_key(vk, k.virtual_key))
         {
             all | bit
         } else {
@@ -769,7 +873,7 @@ fn focused() -> bool {
 
 /// The window's mouse button messages (the title's thread). Returns true
 /// for a click the title is not to see: the one that takes the mouse back.
-pub(crate) fn on_button(message: u32) -> bool {
+pub(crate) fn on_button(message: u32, wparam: usize) -> bool {
     let (bit, down) = match message {
         wm::WM_LBUTTONDOWN => (1 << 1, true),
         wm::WM_LBUTTONUP => (1 << 1, false),
@@ -777,6 +881,15 @@ pub(crate) fn on_button(message: u32) -> bool {
         wm::WM_RBUTTONUP => (1 << 2, false),
         wm::WM_MBUTTONDOWN => (1 << 4, true),
         wm::WM_MBUTTONUP => (1 << 4, false),
+        wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP => {
+            let hi = (wparam >> 16) as u16;
+            let bit = match hi {
+                1 => 1 << 5,
+                2 => 1 << 6,
+                _ => return false,
+            };
+            (bit, message == wm::WM_XBUTTONDOWN)
+        }
         _ => return false,
     };
     if down {

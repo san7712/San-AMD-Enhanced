@@ -25,8 +25,8 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("San AMD-Enhanced Launcher")]
 [assembly: System.Reflection.AssemblyProduct("San AMD-Enhanced")]
-[assembly: System.Reflection.AssemblyVersion("1.3.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.1.0")]
 
 public sealed class F10Option
 {
@@ -171,7 +171,7 @@ public class SanLauncherWindow : Window
     private const double MinRecommendedPagefileGb = 16.0;
     private const double MinRecommendedAvailCommitGb = 8.0;
 
-    private const string DefaultAppVersion = "1.3.0";
+    private const string DefaultAppVersion = "1.3.1";
 
     private readonly string baseDir;
     private readonly string cfgPath;
@@ -234,6 +234,60 @@ public class SanLauncherWindow : Window
     private bool mouseInvertY = false;
     private bool wheelInvert = false;
     private bool vehicleAutoCenter = true;
+
+    private sealed class KeybindDef
+    {
+        public readonly string IniKey;
+        public readonly string AliasKey;
+        public readonly string Label;
+        public readonly string DefaultPrimary;
+        public readonly string DefaultSecondary;
+        public string Primary;
+        public string Secondary;
+
+        public KeybindDef(string iniKey, string aliasKey, string label, string defPrimary, string defSecondary)
+        {
+            IniKey = iniKey;
+            AliasKey = aliasKey;
+            Label = label;
+            DefaultPrimary = defPrimary;
+            DefaultSecondary = defSecondary;
+            Primary = defPrimary;
+            Secondary = defSecondary;
+        }
+    }
+
+    private readonly KeybindDef[] keybindDefs = new KeybindDef[]
+    {
+        new KeybindDef("move_up", "MoveUp", "Move Forward / Accelerate", "W", ""),
+        new KeybindDef("move_down", "MoveDown", "Move Backward / Brake", "S", ""),
+        new KeybindDef("move_left", "MoveLeft", "Move Left / Steer Left", "A", ""),
+        new KeybindDef("move_right", "MoveRight", "Move Right / Steer Right", "D", ""),
+        new KeybindDef("jump", "X", "Jump / Climb", "Space", ""),
+        new KeybindDef("sprint", "A", "Sprint / Confirm", "LShift", "Enter"),
+        new KeybindDef("crouch", "LS", "Crouch / Stealth / Pitch Down", "LCtrl", ""),
+        new KeybindDef("interact", "interact", "Interact / Context Action", "E", ""),
+        new KeybindDef("enter_vehicle", "Y", "Enter / Exit Vehicle", "F", ""),
+        new KeybindDef("aim_key", "LT", "Aim / Vehicle Brake", "Mouse2", "Z"),
+        new KeybindDef("shoot_key", "RT", "Fire / Vehicle Accelerate", "Mouse1", "X"),
+        new KeybindDef("reload", "B", "Reload / Melee / Back", "R", "Backspace"),
+        new KeybindDef("weapon_wheel", "LB", "Weapon Wheel / Vehicle Aim", "Tab", "Mouse4"),
+        new KeybindDef("cover", "RB", "Cover / Handbrake / Focus", "Q", "Mouse5"),
+        new KeybindDef("look_behind", "RS", "Look Behind / Special", "Mouse3", "C"),
+        new KeybindDef("view", "View", "Change Camera View", "V", ""),
+        new KeybindDef("menu", "Menu", "Pause Menu", "Esc", "P"),
+        new KeybindDef("map", "map", "Open Map", "M", ""),
+        new KeybindDef("dpad_up", "DpadUp", "Phone / D-Pad Up", "Up", ""),
+        new KeybindDef("dpad_down", "DpadDown", "Character Switch / D-Pad Down", "Down", ""),
+        new KeybindDef("dpad_left", "DpadLeft", "Previous Radio / D-Pad Left", "Left", "WheelUp"),
+        new KeybindDef("dpad_right", "DpadRight", "Next Radio / D-Pad Right", "Right", "WheelDown")
+    };
+
+    private KeybindDef capturingBindDef = null;
+    private int capturingBindSlot = -1; // 0 = primary, 1 = secondary
+    private Border keybindCaptureBanner = null;
+    private TextBlock lblKeybindCapturePrompt = null;
+    private readonly Dictionary<string, Button> keybindBadgeButtons = new Dictionary<string, Button>(StringComparer.OrdinalIgnoreCase);
 
     // Two-way synced F10 settings (data\7952987A\settings.ini)
     private readonly Dictionary<string, string> f10Values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -309,6 +363,8 @@ public class SanLauncherWindow : Window
     private readonly List<Button> playRtBtns = new List<Button>();
     private ComboBox cmbQuickRes;
     private ComboBox cmbQuickFsr;
+    private ComboBox cmbQuickFsrVersion;
+    private ComboBox cmbQuickFrameGen;
     private ComboBox cmbQuickFps;
     private ComboBox cmbQuickHudPlacement;
     private ComboBox cmbQuickHudScale;
@@ -354,7 +410,6 @@ public class SanLauncherWindow : Window
     // Input page controls
     private readonly Dictionary<string, Button> inputModeBtns = new Dictionary<string, Button>(StringComparer.OrdinalIgnoreCase);
     private StackPanel pnlInputDynamic;
-    private TextBlock lblInputEnvPreview;
 
     // Settings page controls
     private readonly Dictionary<string, Button> settingsCatBtns = new Dictionary<string, Button>();
@@ -563,6 +618,9 @@ public class SanLauncherWindow : Window
         SetResourceReference(ForegroundProperty, "FgPrimary");
         SourceInitialized += delegate { ApplyTitleBarTheme(); };
         Activated += delegate { ReloadSettingsIniIfChanged(); };
+        PreviewKeyDown += OnWindowPreviewKeyDownForBind;
+        PreviewMouseDown += OnWindowPreviewMouseDownForBind;
+        PreviewMouseWheel += OnWindowPreviewMouseWheelForBind;
         Closing += delegate { windowClosing = true; StopWarmupIfRunning(); };
         Closed += delegate
         {
@@ -1937,6 +1995,7 @@ public class SanLauncherWindow : Window
 
         ApplyThemeResources();
         SaveLauncherConfig();
+        if (activeTab == "Input") RefreshInputModePanel();
         RefreshAll();
     }
 
@@ -2385,6 +2444,7 @@ public class SanLauncherWindow : Window
 
     private void SwitchTab(string name)
     {
+        CancelKeybindCapture();
         activeTab = name;
         foreach (KeyValuePair<string, Border> kv in navItems)
         {
@@ -2483,32 +2543,404 @@ public class SanLauncherWindow : Window
         }
     }
 
-    private string BuildInputEnvPreviewText()
+    private void CancelKeybindCapture()
     {
-        if (inputMode == "kbm")
+        if (capturingBindDef == null) return;
+        KeybindDef prevDef = capturingBindDef;
+        int prevSlot = capturingBindSlot;
+        capturingBindDef = null;
+        capturingBindSlot = -1;
+        if (keybindCaptureBanner != null)
+            keybindCaptureBanner.Visibility = Visibility.Collapsed;
+        UpdateSingleKeybindBadge(prevDef, prevSlot);
+    }
+
+    private void StartKeybindCapture(KeybindDef def, int slot)
+    {
+        if (capturingBindDef != null)
+            CancelKeybindCapture();
+        capturingBindDef = def;
+        capturingBindSlot = slot;
+        UpdateSingleKeybindBadge(def, slot);
+        if (lblKeybindCapturePrompt != null)
+            lblKeybindCapturePrompt.Text = "Listening for " + def.Label + " (" + (slot == 0 ? "Primary" : "Secondary") + ") \u2014 Press any key or mouse button... (Esc to cancel, Backspace/Del to clear)";
+        if (keybindCaptureBanner != null)
+            keybindCaptureBanner.Visibility = Visibility.Visible;
+        try { Focus(); } catch { }
+    }
+
+    private void ApplyCapturedKeybind(string token)
+    {
+        if (capturingBindDef == null) return;
+        KeybindDef def = capturingBindDef;
+        int slot = capturingBindSlot;
+        if (slot == 0)
+            def.Primary = token ?? "";
+        else
+            def.Secondary = token ?? "";
+        capturingBindDef = null;
+        capturingBindSlot = -1;
+        if (keybindCaptureBanner != null)
+            keybindCaptureBanner.Visibility = Visibility.Collapsed;
+        SaveControlsIni();
+        UpdateSingleKeybindBadge(def, 0);
+        UpdateSingleKeybindBadge(def, 1);
+    }
+
+    private void OnWindowPreviewKeyDownForBind(object sender, KeyEventArgs e)
+    {
+        if (capturingBindDef == null) return;
+        Key k = (e.Key == Key.System) ? e.SystemKey : e.Key;
+        e.Handled = true;
+        if (k == Key.Escape)
         {
-            string iniPath = GetEffectiveControlsIniPath();
-            string s = "LARP_CONTROLS=mnk   LARP_MNK=1   LARP_PROMPTS=keys   LARP_MOUSE_SENS=" + mouseSensitivity +
-                "   LARP_MOUSE_INVERT_Y=" + (mouseInvertY ? "1" : "0");
-            if (!string.IsNullOrEmpty(iniPath))
-                s += "   LARP_CONTROLS_INI=\"" + iniPath + "\"";
-            return s;
+            CancelKeybindCapture();
+            return;
         }
-        if (inputMode == "xbox")
+        if (k == Key.Back || k == Key.Delete)
         {
-            return "LARP_CONTROLS=pad   LARP_PROMPTS=xbox";
+            ApplyCapturedKeybind("");
+            return;
         }
-        if (inputMode == "playstation")
+        string token = WpfKeyToIniToken(k);
+        if (!string.IsNullOrEmpty(token))
+            ApplyCapturedKeybind(token);
+    }
+
+    private void OnWindowPreviewMouseDownForBind(object sender, MouseButtonEventArgs e)
+    {
+        if (capturingBindDef == null) return;
+        string token = null;
+        if (e.ChangedButton == MouseButton.Left) token = "Mouse1";
+        else if (e.ChangedButton == MouseButton.Right) token = "Mouse2";
+        else if (e.ChangedButton == MouseButton.Middle) token = "Mouse3";
+        else if (e.ChangedButton == MouseButton.XButton1) token = "Mouse4";
+        else if (e.ChangedButton == MouseButton.XButton2) token = "Mouse5";
+        if (string.IsNullOrEmpty(token)) return;
+        e.Handled = true;
+        ApplyCapturedKeybind(token);
+    }
+
+    private void OnWindowPreviewMouseWheelForBind(object sender, MouseWheelEventArgs e)
+    {
+        if (capturingBindDef == null) return;
+        if (e.Delta == 0) return;
+        e.Handled = true;
+        ApplyCapturedKeybind(e.Delta > 0 ? "WheelUp" : "WheelDown");
+    }
+
+    private static string WpfKeyToIniToken(Key k)
+    {
+        if (k >= Key.A && k <= Key.Z)
+            return ((char)('A' + (k - Key.A))).ToString();
+        if (k >= Key.D0 && k <= Key.D9)
+            return ((char)('0' + (k - Key.D0))).ToString();
+        if (k >= Key.NumPad0 && k <= Key.NumPad9)
+            return "Num" + (k - Key.NumPad0).ToString(CultureInfo.InvariantCulture);
+        if (k >= Key.F1 && k <= Key.F12)
+            return "F" + (1 + (k - Key.F1)).ToString(CultureInfo.InvariantCulture);
+
+        switch (k)
         {
-            string s = "LARP_CONTROLS=pad   LARP_PROMPTS=playstation";
-            if (dsTriggers == "1" || dsTriggers == "2" || dsTriggers == "3")
-                s += "   LARP_DS_TRIGGERS=" + dsTriggers;
-            string hex6;
-            if (!string.Equals(dsLightbar, "dynamic", StringComparison.OrdinalIgnoreCase) && TryNormalizeHexRgb(dsLightbar, out hex6))
-                s += "   LARP_DS_LIGHTBAR=" + hex6;
-            return s;
+            case Key.Space: return "Space";
+            case Key.Enter: return "Enter";
+            case Key.Tab: return "Tab";
+            case Key.LeftShift: return "LShift";
+            case Key.RightShift: return "RShift";
+            case Key.LeftCtrl: return "LCtrl";
+            case Key.RightCtrl: return "RCtrl";
+            case Key.LeftAlt: return "LAlt";
+            case Key.RightAlt: return "RAlt";
+            case Key.Capital: return "CapsLock";
+            case Key.Up: return "Up";
+            case Key.Down: return "Down";
+            case Key.Left: return "Left";
+            case Key.Right: return "Right";
+            case Key.Insert: return "Insert";
+            case Key.Home: return "Home";
+            case Key.End: return "End";
+            case Key.PageUp: return "PageUp";
+            case Key.PageDown: return "PageDown";
+            case Key.OemMinus: return "Minus";
+            case Key.OemPlus: return "Equals";
+            case Key.OemComma: return "Comma";
+            case Key.OemPeriod: return "Period";
+            case Key.OemQuestion: return "Slash";
+            case Key.OemSemicolon: return "Semicolon";
+            case Key.OemOpenBrackets: return "LBracket";
+            case Key.OemCloseBrackets: return "RBracket";
+            case Key.OemPipe: return "Backslash";
+            case Key.OemTilde: return "Grave";
+            case Key.OemQuotes: return "Quote";
+            default: return "";
         }
-        return "LARP_CONTROLS=auto   (forced input, prompt, and DualSense overrides cleared)";
+    }
+
+    private static string FormatKeyBadgeLabel(string rawToken)
+    {
+        if (string.IsNullOrEmpty(rawToken)) return "\u2014";
+        string u = rawToken.Trim().ToUpperInvariant();
+        if (u.Length == 0) return "\u2014";
+        switch (u)
+        {
+            case "MOUSE1": case "LMB": return "LMB";
+            case "MOUSE2": case "RMB": return "RMB";
+            case "MOUSE3": case "MMB": return "MMB";
+            case "MOUSE4": case "XBUTTON1": return "Mouse 4";
+            case "MOUSE5": case "XBUTTON2": return "Mouse 5";
+            case "WHEELUP": case "MWHEELUP": return "Wheel Up";
+            case "WHEELDOWN": case "MWHEELDOWN": return "Wheel Down";
+            case "LSHIFT": case "LEFT_SHIFT": case "LEFTSHIFT": return "L Shift";
+            case "RSHIFT": case "RIGHT_SHIFT": case "RIGHTSHIFT": return "R Shift";
+            case "SHIFT": return "Shift";
+            case "LCTRL": case "LCONTROL": case "LEFT_CTRL": case "LEFTCTRL": return "L Ctrl";
+            case "RCTRL": case "RCONTROL": case "RIGHT_CTRL": case "RIGHTCTRL": return "R Ctrl";
+            case "CTRL": case "CONTROL": return "Ctrl";
+            case "LALT": case "LMENU": case "LEFT_ALT": case "LEFTALT": return "L Alt";
+            case "RALT": case "RMENU": case "RIGHT_ALT": case "RIGHTALT": return "R Alt";
+            case "ALT": case "MENU": return "Alt";
+            case "SPACE": case "SPACEBAR": return "Space";
+            case "ENTER": case "RETURN": return "Enter";
+            case "TAB": return "Tab";
+            case "ESC": case "ESCAPE": return "Esc";
+            case "BACKSPACE": case "BACK": return "Backspace";
+            case "CAPSLOCK": case "CAPS": return "Caps Lock";
+            case "INSERT": case "INS": return "Ins";
+            case "DELETE": case "DEL": return "Del";
+            case "HOME": return "Home";
+            case "END": return "End";
+            case "PAGEUP": case "PGUP": return "PgUp";
+            case "PAGEDOWN": case "PGDN": return "PgDn";
+            case "UP": case "ARROW_UP": return "Up";
+            case "DOWN": case "ARROW_DOWN": return "Down";
+            case "LEFT": case "ARROW_LEFT": return "Left";
+            case "RIGHT": case "ARROW_RIGHT": return "Right";
+            case "MINUS": return "-";
+            case "EQUALS": case "PLUS": return "=";
+            case "COMMA": return ",";
+            case "PERIOD": case "DOT": return ".";
+            case "SLASH": return "/";
+            case "SEMICOLON": return ";";
+            case "LBRACKET": return "[";
+            case "RBRACKET": return "]";
+            case "BACKSLASH": return "\\";
+            case "GRAVE": case "TILDE": return "`";
+            case "QUOTE": return "'";
+        }
+        if (u.StartsWith("NUMPAD", StringComparison.Ordinal) && u.Length == 7)
+            return "Num " + u.Substring(6);
+        if (u.StartsWith("NUM", StringComparison.Ordinal) && u.Length == 4)
+            return "Num " + u.Substring(3);
+        return u;
+    }
+
+    private void UpdateSingleKeybindBadge(KeybindDef def, int slot)
+    {
+        if (def == null) return;
+        string dictKey = def.IniKey + ":" + slot.ToString(CultureInfo.InvariantCulture);
+        Button btn;
+        if (!keybindBadgeButtons.TryGetValue(dictKey, out btn) || btn == null) return;
+        bool isCapturing = (capturingBindDef == def && capturingBindSlot == slot);
+        string tok = (slot == 0) ? def.Primary : def.Secondary;
+        ApplyKeybindBadgeStyle(btn, tok, isCapturing);
+    }
+
+    private void ApplyKeybindBadgeStyle(Button btn, string token, bool isCapturing)
+    {
+        if (isCapturing)
+        {
+            btn.Content = "Press key...";
+            btn.Background = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D));
+            btn.Foreground = Brushes.White;
+            btn.BorderBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D));
+            btn.FontWeight = FontWeights.Bold;
+            return;
+        }
+        bool hasBind = !string.IsNullOrEmpty(token);
+        btn.Content = FormatKeyBadgeLabel(token);
+        btn.FontWeight = hasBind ? FontWeights.SemiBold : FontWeights.Normal;
+        if (hasBind)
+        {
+            if (darkMode)
+            {
+                btn.Background = new SolidColorBrush(Color.FromRgb(0x12, 0x16, 0x1F));
+                btn.BorderBrush = new SolidColorBrush(Color.FromRgb(0x36, 0x41, 0x56));
+            }
+            else
+            {
+                btn.SetResourceReference(Button.BackgroundProperty, "BgInput");
+                btn.SetResourceReference(Button.BorderBrushProperty, "BorderSub");
+            }
+            btn.SetResourceReference(Button.ForegroundProperty, "FgPrimary");
+        }
+        else
+        {
+            btn.Background = Brushes.Transparent;
+            if (darkMode)
+                btn.BorderBrush = new SolidColorBrush(Color.FromRgb(0x26, 0x2F, 0x40));
+            else
+                btn.SetResourceReference(Button.BorderBrushProperty, "BorderSub");
+            btn.SetResourceReference(Button.ForegroundProperty, "FgMuted");
+        }
+    }
+
+    private UIElement BuildKeybindingsTable()
+    {
+        keybindBadgeButtons.Clear();
+        StackPanel wrap = new StackPanel { Margin = new Thickness(0, 14, 0, 0) };
+
+        // Header bar: title + Reset to Defaults button
+        DockPanel headerBar = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+        Button btnResetBinds = MakeButton("Reset to Defaults", "BgInput", "FgPrimary", 132, 28, 11.5, false);
+        btnResetBinds.ToolTip = "Restore all keyboard and mouse bindings to their default controls.";
+        btnResetBinds.Click += delegate
+        {
+            CancelKeybindCapture();
+            for (int i = 0; i < keybindDefs.Length; i++)
+            {
+                keybindDefs[i].Primary = keybindDefs[i].DefaultPrimary;
+                keybindDefs[i].Secondary = keybindDefs[i].DefaultSecondary;
+            }
+            SaveControlsIni();
+            for (int i = 0; i < keybindDefs.Length; i++)
+            {
+                UpdateSingleKeybindBadge(keybindDefs[i], 0);
+                UpdateSingleKeybindBadge(keybindDefs[i], 1);
+            }
+        };
+        DockPanel.SetDock(btnResetBinds, Dock.Right);
+        headerBar.Children.Add(btnResetBinds);
+
+        StackPanel titleBlock = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        titleBlock.Children.Add(MakeSectionLabel("KEYBINDINGS"));
+        TextBlock sub = new TextBlock
+        {
+            Text = "Click any Primary or Secondary badge to assign a key, mouse button (including Mouse 4 & Mouse 5), or scroll wheel.",
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 1, 10, 0)
+        };
+        sub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+        titleBlock.Children.Add(sub);
+        headerBar.Children.Add(titleBlock);
+        wrap.Children.Add(headerBar);
+
+        // Capture status banner (shown while listening)
+        keybindCaptureBanner = new Border
+        {
+            CornerRadius = new CornerRadius(7),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 8, 12, 8),
+            Margin = new Thickness(0, 0, 0, 8),
+            Visibility = Visibility.Collapsed,
+            Background = darkMode ? new SolidColorBrush(Color.FromRgb(0x28, 0x16, 0x1B)) : new SolidColorBrush(Color.FromRgb(0xFD, 0xED, 0xEE)),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D))
+        };
+        lblKeybindCapturePrompt = new TextBlock
+        {
+            Text = "Press any key or mouse button... (Esc to cancel, Backspace/Del to clear)",
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap
+        };
+        lblKeybindCapturePrompt.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        keybindCaptureBanner.Child = lblKeybindCapturePrompt;
+        wrap.Children.Add(keybindCaptureBanner);
+
+        // Table container
+        Border tableFrame = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Background = darkMode ? new SolidColorBrush(Color.FromRgb(0x12, 0x16, 0x1F)) : (Brush)TryFindResource("BgInput"),
+            BorderBrush = darkMode ? new SolidColorBrush(Color.FromRgb(0x36, 0x41, 0x56)) : (Brush)TryFindResource("BorderSub")
+        };
+        StackPanel rows = new StackPanel();
+
+        // Column header row
+        Border hdrRow = new Border
+        {
+            Padding = new Thickness(12, 8, 12, 8),
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            CornerRadius = new CornerRadius(7, 7, 0, 0),
+            Background = darkMode ? new SolidColorBrush(Color.FromRgb(0x17, 0x1C, 0x26)) : (Brush)TryFindResource("BgCard"),
+            BorderBrush = darkMode ? new SolidColorBrush(Color.FromRgb(0x36, 0x41, 0x56)) : (Brush)TryFindResource("BorderSub")
+        };
+        Grid hdrGrid = new Grid();
+        hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(126) });
+        hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(126) });
+
+        TextBlock hAct = new TextBlock { Text = "ACTION", FontSize = 11, FontWeight = FontWeights.Bold };
+        hAct.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+        hdrGrid.Children.Add(hAct);
+
+        TextBlock hPri = new TextBlock { Text = "PRIMARY", FontSize = 11, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
+        hPri.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+        Grid.SetColumn(hPri, 1);
+        hdrGrid.Children.Add(hPri);
+
+        TextBlock hSec = new TextBlock { Text = "SECONDARY", FontSize = 11, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
+        hSec.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+        Grid.SetColumn(hSec, 2);
+        hdrGrid.Children.Add(hSec);
+
+        hdrRow.Child = hdrGrid;
+        rows.Children.Add(hdrRow);
+
+        for (int i = 0; i < keybindDefs.Length; i++)
+        {
+            KeybindDef def = keybindDefs[i];
+            bool isLast = (i == keybindDefs.Length - 1);
+            Border rowBorder = new Border
+            {
+                Padding = new Thickness(12, 6, 12, 6),
+                BorderThickness = isLast ? new Thickness(0) : new Thickness(0, 0, 0, 1),
+                CornerRadius = isLast ? new CornerRadius(0, 0, 7, 7) : new CornerRadius(0),
+                Background = (i % 2 == 1)
+                    ? (darkMode ? new SolidColorBrush(Color.FromRgb(0x17, 0x1C, 0x26)) : (Brush)TryFindResource("BgCard"))
+                    : Brushes.Transparent,
+                BorderBrush = darkMode ? new SolidColorBrush(Color.FromRgb(0x23, 0x2B, 0x3A)) : (Brush)TryFindResource("BorderSub")
+            };
+
+            Grid rGrid = new Grid();
+            rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(126) });
+            rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(126) });
+
+            TextBlock lblAction = new TextBlock
+            {
+                Text = def.Label,
+                FontSize = 12.5,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 10, 0)
+            };
+            lblAction.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+            rGrid.Children.Add(lblAction);
+
+            for (int slot = 0; slot < 2; slot++)
+            {
+                int capSlot = slot;
+                Button badge = MakeButton("", "BgInput", "FgPrimary", 112, 28, 12, true);
+                badge.Padding = new Thickness(8, 0, 8, 0);
+                badge.HorizontalAlignment = HorizontalAlignment.Center;
+                badge.ToolTip = "Click to bind a key or mouse button (Esc to cancel, Backspace/Del to clear).";
+                badge.Click += delegate { StartKeybindCapture(def, capSlot); };
+                string dictKey = def.IniKey + ":" + capSlot.ToString(CultureInfo.InvariantCulture);
+                keybindBadgeButtons[dictKey] = badge;
+                ApplyKeybindBadgeStyle(badge, capSlot == 0 ? def.Primary : def.Secondary, false);
+                Grid.SetColumn(badge, slot + 1);
+                rGrid.Children.Add(badge);
+            }
+
+            rowBorder.Child = rGrid;
+            rows.Children.Add(rowBorder);
+        }
+
+        tableFrame.Child = rows;
+        wrap.Children.Add(tableFrame);
+        return wrap;
     }
 
     private UIElement BuildInputPage()
@@ -2521,21 +2953,21 @@ public class SanLauncherWindow : Window
         Border pageWrap = new Border { Padding = new Thickness(28, 22, 28, 22) };
         StackPanel sp = new StackPanel();
 
-        sp.Children.Add(MakeTitle("Input", "Select your active input profile. Only the controls relevant to the selected mode are displayed and applied at launch."));
+        sp.Children.Add(MakeTitle("Input", "Choose how you want to play. Controls and on-screen button prompts adjust automatically to your selection."));
 
         // 4-Way Mode Selector Card
         StackPanel modeCard = new StackPanel();
         modeCard.Children.Add(MakeSectionLabel("INPUT MODE"));
 
-        Grid segGrid = new Grid { Margin = new Thickness(0, 4, 0, 8) };
+        Grid segGrid = new Grid { Margin = new Thickness(0, 4, 0, 2) };
         string[] modeKeys = new string[] { "auto", "kbm", "xbox", "playstation" };
         string[] modeLabels = new string[] { "Auto", "KBM", "Xbox", "PlayStation" };
         string[] modeTips = new string[]
         {
-            "Auto-detect active input devices and clear forced overrides (LARP_CONTROLS=auto).",
-            "Lock to Mouse & Keyboard with sensitivity, Invert Y, and controls.ini path.",
-            "Lock to Xbox controller input with stock Xbox prompts (LARP_CONTROLS=pad, LARP_PROMPTS=xbox).",
-            "Lock to PlayStation DualSense/DS4 with adaptive triggers and light bar controls."
+            "Automatically switches between controller and keyboard & mouse as you play.",
+            "Play with keyboard and mouse, including sensitivity options and custom keybindings.",
+            "Play with an Xbox controller and Xbox on-screen button prompts.",
+            "Play with a PlayStation controller, PlayStation button prompts, and DualSense features."
         };
         for (int i = 0; i < modeKeys.Length; i++)
         {
@@ -2563,25 +2995,6 @@ public class SanLauncherWindow : Window
         }
         modeCard.Children.Add(segGrid);
 
-        Border envBox = new Border
-        {
-            CornerRadius = new CornerRadius(8),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(10, 7, 10, 7),
-            Margin = new Thickness(0, 2, 0, 0)
-        };
-        envBox.SetResourceReference(Border.BackgroundProperty, "BgInput");
-        envBox.SetResourceReference(Border.BorderBrushProperty, "BorderSub");
-        lblInputEnvPreview = new TextBlock
-        {
-            FontFamily = new FontFamily("Consolas, Courier New"),
-            FontSize = 11.5,
-            TextWrapping = TextWrapping.Wrap
-        };
-        lblInputEnvPreview.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
-        envBox.Child = lblInputEnvPreview;
-        modeCard.Children.Add(envBox);
-
         sp.Children.Add(MakeCard(modeCard));
 
         pnlInputDynamic = new StackPanel();
@@ -2592,6 +3005,17 @@ public class SanLauncherWindow : Window
 
         RefreshInputModePanel();
         return sv;
+    }
+
+    private string GetInputModeSummaryText()
+    {
+        if (inputMode == "kbm")
+            return "Keyboard & mouse with sensitivity options and customizable keybindings.";
+        if (inputMode == "xbox")
+            return "Xbox controller with standard Xbox button prompts.";
+        if (inputMode == "playstation")
+            return "PlayStation controller with PlayStation button prompts and DualSense features.";
+        return "Automatically switches between controller and keyboard & mouse as you play.";
     }
 
     private void SyncLegacyInputFields()
@@ -2620,6 +3044,7 @@ public class SanLauncherWindow : Window
 
     private void RefreshInputModePanel()
     {
+        CancelKeybindCapture();
         foreach (KeyValuePair<string, Button> kv in inputModeBtns)
         {
             bool active = string.Equals(kv.Key, inputMode, StringComparison.OrdinalIgnoreCase);
@@ -2627,8 +3052,6 @@ public class SanLauncherWindow : Window
             kv.Value.SetResourceReference(Button.ForegroundProperty, active ? "AccentFg" : "FgPrimary");
             kv.Value.SetResourceReference(Button.BorderBrushProperty, active ? "Accent" : "BorderSub");
         }
-        if (lblInputEnvPreview != null)
-            lblInputEnvPreview.Text = "Launch Env: " + BuildInputEnvPreviewText();
         if (pnlInputDynamic == null) return;
 
         suppressSync = true;
@@ -2642,7 +3065,7 @@ public class SanLauncherWindow : Window
                 card.Children.Add(MakeSectionLabel("AUTO DETECT"));
                 TextBlock desc = new TextBlock
                 {
-                    Text = "Automatic input detection is active (LARP_CONTROLS=auto). Forced mouse/keyboard, button prompt, and DualSense override environment variables are cleared so larp automatically adapts to whichever device you use.",
+                    Text = "Automatically switches between controller and keyboard & mouse as you play.",
                     FontSize = 12.5,
                     TextWrapping = TextWrapping.Wrap,
                     Margin = new Thickness(0, 4, 0, 2)
@@ -2652,12 +3075,12 @@ public class SanLauncherWindow : Window
             }
             else if (inputMode == "kbm")
             {
-                card.Children.Add(MakeSectionLabel("KEYBOARD & MOUSE (KBM)"));
+                card.Children.Add(MakeSectionLabel("KEYBOARD & MOUSE"));
 
                 card.Children.Add(MakeTitledComboRow(
                     "Mouse Sensitivity",
-                    "Camera look sensitivity passed via LARP_MOUSE_SENS and synced to controls.ini.",
-                    "Env: LARP_MOUSE_SENS",
+                    "Adjust how fast the camera turns.",
+                    "Adjust how fast the camera turns.",
                     new object[] { "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0" },
                     mouseSensitivity,
                     delegate(string v)
@@ -2665,53 +3088,71 @@ public class SanLauncherWindow : Window
                         mouseSensitivity = v;
                         SaveControlsIni();
                         SaveLauncherConfig();
-                        if (lblInputEnvPreview != null) lblInputEnvPreview.Text = "Launch Env: " + BuildInputEnvPreviewText();
                     }));
 
                 card.Children.Add(MakeTitledToggleRow(
-                    "Invert Mouse Y",
-                    "Reverses vertical mouse camera movement (LARP_MOUSE_INVERT_Y).",
-                    "Env: LARP_MOUSE_INVERT_Y",
+                    "Invert Vertical Look",
+                    "Flip up and down camera movement.",
+                    "Flip up and down camera movement.",
                     mouseInvertY,
                     delegate(bool b)
                     {
                         mouseInvertY = b;
                         SaveControlsIni();
                         SaveLauncherConfig();
-                        if (lblInputEnvPreview != null) lblInputEnvPreview.Text = "Launch Env: " + BuildInputEnvPreviewText();
                     }));
 
                 card.Children.Add(MakeTitledToggleRow(
                     "Invert Scroll Wheel",
-                    "Reverses scroll wheel direction in menus and weapon wheels (controls.ini).",
-                    "controls.ini: wheel_invert",
+                    "Reverse scroll direction in menus and weapon wheels.",
+                    "Reverse scroll direction in menus and weapon wheels.",
                     wheelInvert,
                     delegate(bool b) { wheelInvert = b; SaveControlsIni(); }));
 
                 card.Children.Add(MakeTitledToggleRow(
-                    "Vehicle Camera Auto-Center",
-                    "Automatically centers the camera behind vehicles while driving (controls.ini).",
-                    "controls.ini: vehicle_auto_center",
+                    "Auto-Center Vehicle Camera",
+                    "Gently centers the camera behind you while driving.",
+                    "Gently centers the camera behind you while driving.",
                     vehicleAutoCenter,
                     delegate(bool b) { vehicleAutoCenter = b; SaveControlsIni(); }));
 
-                Border div = MakeDivider();
-                div.Margin = new Thickness(0, 12, 0, 10);
-                card.Children.Add(div);
+                card.Children.Add(BuildKeybindingsTable());
 
-                TextBlock iniLab = new TextBlock { Text = "controls.ini Path (LARP_CONTROLS_INI)", FontSize = 12.5, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4) };
+                // Collapsed-by-default subtle Advanced expander at the bottom of KBM section
+                Border advDiv = MakeDivider();
+                advDiv.Margin = new Thickness(0, 14, 0, 8);
+                card.Children.Add(advDiv);
+
+                Expander advExp = new Expander
+                {
+                    IsExpanded = false,
+                    Margin = new Thickness(0, 0, 0, 0),
+                    BorderThickness = new Thickness(0),
+                    Background = Brushes.Transparent
+                };
+                TextBlock advHeader = new TextBlock
+                {
+                    Text = "Advanced",
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold
+                };
+                advHeader.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+                advExp.Header = advHeader;
+
+                StackPanel advBody = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+                TextBlock iniLab = new TextBlock { Text = "Custom Keybindings File", FontSize = 12.5, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4) };
                 iniLab.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
-                card.Children.Add(iniLab);
+                advBody.Children.Add(iniLab);
 
                 TextBlock iniSub = new TextBlock
                 {
-                    Text = "Leave blank to use the default launcher controls.ini, or select a custom bindings file.",
+                    Text = "Use the default location or pick a custom bindings file on disk.",
                     FontSize = 11.5,
                     Margin = new Thickness(0, 0, 0, 8),
                     TextWrapping = TextWrapping.Wrap
                 };
                 iniSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
-                card.Children.Add(iniSub);
+                advBody.Children.Add(iniSub);
 
                 Grid iniRow = new Grid { Margin = new Thickness(0, 0, 0, 10) };
                 iniRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -2736,7 +3177,6 @@ public class SanLauncherWindow : Window
                     string defPath = System.IO.Path.Combine(baseDir, "data", "7952987A", "controls.ini");
                     controlsIniCustomPath = string.Equals(entered, defPath, StringComparison.OrdinalIgnoreCase) ? "" : entered;
                     SaveLauncherConfig();
-                    if (lblInputEnvPreview != null) lblInputEnvPreview.Text = "Launch Env: " + BuildInputEnvPreviewText();
                 };
                 iniRow.Children.Add(txtIniPath);
 
@@ -2748,30 +3188,34 @@ public class SanLauncherWindow : Window
 
                 Button btnResetIni = MakeButton("Reset", "BgInput", "FgPrimary", 68, 32, 12, false);
                 btnResetIni.Margin = new Thickness(6, 0, 0, 0);
-                btnResetIni.ToolTip = "Reset to default controls.ini path";
+                btnResetIni.ToolTip = "Restore the default bindings file location.";
                 btnResetIni.Click += delegate
                 {
                     controlsIniCustomPath = "";
+                    LoadControlsIni();
                     SaveLauncherConfig();
                     RefreshInputModePanel();
                 };
                 Grid.SetColumn(btnResetIni, 2);
                 iniRow.Children.Add(btnResetIni);
 
-                card.Children.Add(iniRow);
+                advBody.Children.Add(iniRow);
 
                 StackPanel ctrlBtns = new StackPanel { Orientation = Orientation.Horizontal };
-                Button btnEditCtrl = MakeButton("Open / Edit controls.ini", "Accent", "AccentFg", 180, 32, 12, true);
+                Button btnEditCtrl = MakeButton("Open raw file", "BgInput", "FgPrimary", 128, 30, 12, false);
                 btnEditCtrl.Click += delegate { OpenControlsIni(); };
                 ctrlBtns.Children.Add(btnEditCtrl);
-                card.Children.Add(ctrlBtns);
+                advBody.Children.Add(ctrlBtns);
+
+                advExp.Content = advBody;
+                card.Children.Add(advExp);
             }
             else if (inputMode == "xbox")
             {
                 card.Children.Add(MakeSectionLabel("XBOX CONTROLLER"));
                 TextBlock desc = new TextBlock
                 {
-                    Text = "Locks gameplay input to Xbox gamepad mode (LARP_CONTROLS=pad) with stock Xbox button prompts (LARP_PROMPTS=xbox). Mouse camera hook and DualSense overrides are disabled.",
+                    Text = "Plays with an Xbox controller and displays standard Xbox button prompts throughout menus and gameplay.",
                     FontSize = 12.5,
                     TextWrapping = TextWrapping.Wrap,
                     Margin = new Thickness(0, 4, 0, 2)
@@ -2781,36 +3225,45 @@ public class SanLauncherWindow : Window
             }
             else if (inputMode == "playstation")
             {
-                card.Children.Add(MakeSectionLabel("PLAYSTATION DUALSENSE / DS4"));
+                card.Children.Add(MakeSectionLabel("PLAYSTATION CONTROLLER"));
+
+                TextBlock psDesc = new TextBlock
+                {
+                    Text = "Plays with a PlayStation controller and displays PlayStation button prompts, with optional DualSense trigger resistance and light bar color.",
+                    FontSize = 12.5,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 4, 0, 10)
+                };
+                psDesc.SetResourceReference(TextBlock.ForegroundProperty, "FgSecondary");
+                card.Children.Add(psDesc);
 
                 card.Children.Add(MakeTitledComboRow(
-                    "DualSense Adaptive Trigger Intensity",
-                    "Controls haptic trigger resistance on DualSense controllers (LARP_DS_TRIGGERS).",
-                    "Env: LARP_DS_TRIGGERS (Off / 1=Weak / 2=Medium / 3=Strong)",
+                    "DualSense Trigger Resistance",
+                    "Adjust how much resistance you feel on DualSense adaptive triggers.",
+                    "Adjust how much resistance you feel on DualSense adaptive triggers.",
                     new object[]
                     {
                         new ComboChoice("0", "Off"),
-                        new ComboChoice("1", "Weak (1 \u2014 Title Effects)"),
-                        new ComboChoice("2", "Medium (2 \u2014 Firm Resistance)"),
-                        new ComboChoice("3", "Strong (3 \u2014 PlayStation Preset)")
+                        new ComboChoice("1", "Weak"),
+                        new ComboChoice("2", "Medium"),
+                        new ComboChoice("3", "Strong")
                     },
                     dsTriggers,
                     delegate(string v)
                     {
                         dsTriggers = v;
                         SaveLauncherConfig();
-                        if (lblInputEnvPreview != null) lblInputEnvPreview.Text = "Launch Env: " + BuildInputEnvPreviewText();
                     }));
 
                 bool isCustomLb = !string.Equals(dsLightbar, "dynamic", StringComparison.OrdinalIgnoreCase);
                 card.Children.Add(MakeTitledComboRow(
-                    "DualSense / DS4 Light Bar",
-                    "Use dynamic in-game lighting or lock the controller light bar to a 6-hex-digit RGB color.",
-                    "Env: LARP_DS_LIGHTBAR (Dynamic or RRGGBB hex)",
+                    "Light Bar Color",
+                    "Let the game change your controller light bar automatically, or pick a custom color.",
+                    "Let the game change your controller light bar automatically, or pick a custom color.",
                     new object[]
                     {
-                        new ComboChoice("dynamic", "Dynamic (Game Default)"),
-                        new ComboChoice("custom", "Custom RGB Hex")
+                        new ComboChoice("dynamic", "Match Game (Dynamic)"),
+                        new ComboChoice("custom", "Custom Color")
                     },
                     isCustomLb ? "custom" : "dynamic",
                     delegate(string v)
@@ -2865,7 +3318,7 @@ public class SanLauncherWindow : Window
 
                     TextBlock lblHexStatus = new TextBlock
                     {
-                        Text = "6-hex-digit RGB (e.g. E5484D)",
+                        Text = "6-character color code (e.g. E5484D)",
                         FontSize = 11.5,
                         Margin = new Thickness(10, 0, 0, 0),
                         VerticalAlignment = VerticalAlignment.Center
@@ -2882,14 +3335,13 @@ public class SanLauncherWindow : Window
                         {
                             dsLightbar = norm;
                             swatch.Background = new SolidColorBrush(HexRgbToColor(norm));
-                            lblHexStatus.Text = "Valid RGB: #" + norm;
+                            lblHexStatus.Text = "Color applied: #" + norm;
                             lblHexStatus.SetResourceReference(TextBlock.ForegroundProperty, "OkGreen");
                             SaveLauncherConfig();
-                            if (lblInputEnvPreview != null) lblInputEnvPreview.Text = "Launch Env: " + BuildInputEnvPreviewText();
                         }
                         else
                         {
-                            lblHexStatus.Text = "Enter 6 hex digits (0-9, A-F)";
+                            lblHexStatus.Text = "Enter 6 hex characters (0-9, A-F)";
                             lblHexStatus.SetResourceReference(TextBlock.ForegroundProperty, "WarnAmber");
                         }
                     };
@@ -2912,7 +3364,7 @@ public class SanLauncherWindow : Window
                         Button pb = MakeButton(pName, "BgInput", "FgPrimary", 0, 28, 11.5, false);
                         pb.Padding = new Thickness(10, 0, 10, 0);
                         pb.Margin = new Thickness(0, 0, 6, 4);
-                        pb.ToolTip = "#" + pHex;
+                        pb.ToolTip = pName + " (#" + pHex + ")";
                         pb.Click += delegate
                         {
                             dsLightbar = pHex;
@@ -3275,6 +3727,51 @@ public class SanLauncherWindow : Window
         row2.Children.Add(colFsr);
 
         qStack.Children.Add(row2);
+
+        // Quick Controls Row 2B: Compact two-column row for FSR Version | Frame Generation
+        Grid rowFsrFg = new Grid { Margin = new Thickness(0, 9, 0, 0) };
+        rowFsrFg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        rowFsrFg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        rowFsrFg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        StackPanel colFsrVer = new StackPanel();
+        colFsrVer.Children.Add(MakeFieldLabel("FSR Version"));
+        cmbQuickFsrVersion = MakeCombo(new object[]
+        {
+            new ComboChoice("auto", "Auto"),
+            new ComboChoice("3.1", "FSR 3.1"),
+            new ComboChoice("4", "FSR 4")
+        });
+        cmbQuickFsrVersion.Margin = new Thickness(0, 4, 0, 0);
+        cmbQuickFsrVersion.SelectionChanged += delegate
+        {
+            if (suppressSync || cmbQuickFsrVersion.SelectedItem == null) return;
+            fsrVersion = GetComboRawValue(cmbQuickFsrVersion);
+            SaveLauncherConfig();
+            RefreshAll();
+        };
+        colFsrVer.Children.Add(cmbQuickFsrVersion);
+        rowFsrFg.Children.Add(colFsrVer);
+
+        StackPanel colFrameGen = new StackPanel();
+        colFrameGen.Children.Add(MakeFieldLabel("Frame Generation"));
+        cmbQuickFrameGen = MakeCombo(new object[]
+        {
+            new ComboChoice("off", "Off"),
+            new ComboChoice("fsr", "FSR FG"),
+            new ComboChoice("xess", "XeSS FG")
+        });
+        cmbQuickFrameGen.Margin = new Thickness(0, 4, 0, 0);
+        cmbQuickFrameGen.SelectionChanged += delegate
+        {
+            if (suppressSync || cmbQuickFrameGen.SelectedItem == null) return;
+            ApplyQuickFrameGenChoice(GetComboRawValue(cmbQuickFrameGen));
+        };
+        colFrameGen.Children.Add(cmbQuickFrameGen);
+        Grid.SetColumn(colFrameGen, 2);
+        rowFsrFg.Children.Add(colFrameGen);
+
+        qStack.Children.Add(rowFsrFg);
 
         // Quick Controls Row 3: Custom WxH | HUD Placement | HUD Scale
         Grid row3 = new Grid { Margin = new Thickness(0, 9, 0, 0) };
@@ -4075,7 +4572,7 @@ public class SanLauncherWindow : Window
                     StackPanel inText = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
                     TextBlock inTitle = new TextBlock { Text = "Active Input Profile: " + inputMode.ToUpperInvariant(), FontSize = 13, FontWeight = FontWeights.SemiBold };
                     inTitle.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
-                    TextBlock inSub = new TextBlock { Text = BuildInputEnvPreviewText(), FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) };
+                    TextBlock inSub = new TextBlock { Text = GetInputModeSummaryText(), FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) };
                     inSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
                     inText.Children.Add(inTitle);
                     inText.Children.Add(inSub);
@@ -4576,6 +5073,8 @@ public class SanLauncherWindow : Window
             if (txtSettingsCustomRes != null && !txtSettingsCustomRes.IsKeyboardFocusWithin)
                 txtSettingsCustomRes.Text = customFieldText;
             RefreshDynamicFsrCombos();
+            SelectComboValue(cmbQuickFsrVersion, string.IsNullOrEmpty(fsrVersion) ? "auto" : fsrVersion);
+            SelectComboValue(cmbQuickFrameGen, GetQuickFrameGenChoice());
             SelectComboValue(cmbQuickFps, fpsCap);
             SelectComboValue(cmbSetupThreads, preloadThreads);
 
@@ -7501,10 +8000,16 @@ public class SanLauncherWindow : Window
 
     private void LoadControlsIni()
     {
+        for (int i = 0; i < keybindDefs.Length; i++)
+        {
+            keybindDefs[i].Primary = keybindDefs[i].DefaultPrimary;
+            keybindDefs[i].Secondary = keybindDefs[i].DefaultSecondary;
+        }
         string path = GetControlsIniPath(false);
         if (!File.Exists(path)) return;
         try
         {
+            Dictionary<string, string> entries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             string text = File.ReadAllText(path, Encoding.UTF8);
             if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
             using (StringReader sr = new StringReader(text))
@@ -7521,11 +8026,29 @@ public class SanLauncherWindow : Window
                     int c = v.IndexOfAny(new char[] { ';', '#' });
                     if (c >= 0) v = v.Substring(0, c);
                     v = v.Trim();
+                    entries[k] = v;
                     if (k == "sensitivity" || k == "mouse_sensitivity") mouseSensitivity = v;
                     else if (k == "invert_y") mouseInvertY = (v == "1" || string.Equals(v, "true", StringComparison.OrdinalIgnoreCase));
                     else if (k == "wheel_invert") wheelInvert = (v == "1" || string.Equals(v, "true", StringComparison.OrdinalIgnoreCase));
                     else if (k == "vehicle_auto_center") vehicleAutoCenter = !(v == "0" || string.Equals(v, "false", StringComparison.OrdinalIgnoreCase));
                 }
+            }
+            for (int i = 0; i < keybindDefs.Length; i++)
+            {
+                KeybindDef def = keybindDefs[i];
+                string val;
+                if (!entries.TryGetValue(def.IniKey, out val) && !string.IsNullOrEmpty(def.AliasKey))
+                    entries.TryGetValue(def.AliasKey, out val);
+                if (val == null) continue;
+                string[] parts = val.Split(',');
+                List<string> toks = new List<string>();
+                for (int p = 0; p < parts.Length; p++)
+                {
+                    string t = parts[p].Trim();
+                    if (t.Length > 0) toks.Add(t);
+                }
+                def.Primary = toks.Count > 0 ? toks[0] : "";
+                def.Secondary = toks.Count > 1 ? toks[1] : "";
             }
         }
         catch { }
@@ -7556,12 +8079,82 @@ public class SanLauncherWindow : Window
             SetFlatIniLine(lines, "wheel_invert", wheelInvert ? "1" : "0");
             SetFlatIniLine(lines, "vehicle_auto_center", vehicleAutoCenter ? "1" : "0");
 
+            for (int i = 0; i < keybindDefs.Length; i++)
+            {
+                KeybindDef def = keybindDefs[i];
+                string p = def.Primary != null ? def.Primary.Trim() : "";
+                string s = def.Secondary != null ? def.Secondary.Trim() : "";
+                if (p.Length > 0 && s.Length > 0)
+                    SetFlatIniLine(lines, def.IniKey, p + ", " + s);
+                else if (p.Length > 0)
+                    SetFlatIniLine(lines, def.IniKey, p);
+                else if (s.Length > 0)
+                    SetFlatIniLine(lines, def.IniKey, s);
+                else
+                    RemoveFlatIniLine(lines, def.IniKey);
+            }
+
             string tmp = path + ".new";
             File.WriteAllText(tmp, string.Join("\n", lines.ToArray()) + "\n", new UTF8Encoding(false));
             if (File.Exists(path)) File.Replace(tmp, path, null);
             else File.Move(tmp, path);
         }
         catch { }
+    }
+
+    private static void RemoveFlatIniLine(List<string> lines, string key)
+    {
+        for (int i = lines.Count - 1; i >= 0; i--)
+        {
+            string t = lines[i].Trim();
+            if (t.Length == 0 || t.StartsWith(";") || t.StartsWith("#") || t.StartsWith("[")) continue;
+            int eq = t.IndexOf('=');
+            if (eq <= 0) continue;
+            string k = t.Substring(0, eq).Trim();
+            if (string.Equals(k, key, StringComparison.OrdinalIgnoreCase))
+                lines.RemoveAt(i);
+        }
+    }
+
+    private string GetQuickFrameGenChoice()
+    {
+        string fgMode = GetF10Value("frame_generation");
+        string fgBackend = GetF10Value("frame_generator");
+        if (string.Equals(fgMode, "off", StringComparison.OrdinalIgnoreCase))
+            return "off";
+        if (string.Equals(fgMode, "default", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.Equals(fgBackend, "xess", StringComparison.OrdinalIgnoreCase)) return "xess";
+            if (string.Equals(fgBackend, "fsr", StringComparison.OrdinalIgnoreCase)) return "fsr";
+            return "off";
+        }
+        if (string.Equals(fgBackend, "xess", StringComparison.OrdinalIgnoreCase))
+            return "xess";
+        return "fsr";
+    }
+
+    private void ApplyQuickFrameGenChoice(string choice)
+    {
+        if (string.Equals(choice, "off", StringComparison.OrdinalIgnoreCase))
+        {
+            f10Values["frame_generation"] = "off";
+        }
+        else if (string.Equals(choice, "xess", StringComparison.OrdinalIgnoreCase))
+        {
+            string curFg = GetF10Value("frame_generation");
+            if (string.Equals(curFg, "off", StringComparison.OrdinalIgnoreCase) || string.Equals(curFg, "default", StringComparison.OrdinalIgnoreCase))
+                f10Values["frame_generation"] = "2x";
+            f10Values["frame_generator"] = "xess";
+        }
+        else
+        {
+            string curFg = GetF10Value("frame_generation");
+            if (string.Equals(curFg, "off", StringComparison.OrdinalIgnoreCase) || string.Equals(curFg, "default", StringComparison.OrdinalIgnoreCase))
+                f10Values["frame_generation"] = "2x";
+            f10Values["frame_generator"] = "fsr";
+        }
+        SaveSettingsIni();
+        RefreshAll();
     }
 
     private void OpenControlsIni()

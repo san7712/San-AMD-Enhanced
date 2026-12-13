@@ -76,12 +76,12 @@ const MB_X2: u32 = 1 << 4;
 struct Bindings {
     // Map of virtual key code -> button bit
     buttons: Vec<(u8, u32)>,
-    left_trigger_vk: u8,
-    right_trigger_vk: u8,
-    move_up: u8,
-    move_down: u8,
-    move_left: u8,
-    move_right: u8,
+    left_trigger_vks: Vec<u8>,
+    right_trigger_vks: Vec<u8>,
+    move_up: Vec<u8>,
+    move_down: Vec<u8>,
+    move_left: Vec<u8>,
+    move_right: Vec<u8>,
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -98,6 +98,13 @@ fn parse_vk(name: &str) -> Option<u8> {
         }
     }
     match s.as_str() {
+        "MOUSE1" | "LMB" => Some(0x01),
+        "MOUSE2" | "RMB" => Some(0x02),
+        "MOUSE3" | "MMB" => Some(0x04),
+        "MOUSE4" | "XBUTTON1" => Some(0x05),
+        "MOUSE5" | "XBUTTON2" => Some(0x06),
+        "WHEELUP" | "MWHEELUP" => Some(0x0E),
+        "WHEELDOWN" | "MWHEELDOWN" => Some(0x0F),
         "SPACE" | "SPACEBAR" => Some(0x20),
         "SHIFT" => Some(0x10),
         "LSHIFT" | "LEFT_SHIFT" | "LEFTSHIFT" => Some(0xA0),
@@ -312,10 +319,6 @@ fn load_config() -> &'static Bindings {
         buttons.push((b'3', LEFT));
         buttons.push((b'4', RIGHT));
 
-        let single_key = |names: &[&str], default: u8| -> u8 {
-            key_for(names, default).into_iter().next().unwrap_or(default)
-        };
-
         tracing::info!(
             sensitivity = sens,
             invert_y,
@@ -326,12 +329,12 @@ fn load_config() -> &'static Bindings {
 
         Bindings {
             buttons,
-            left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
-            right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
-            move_up: single_key(&["moveup", "move_up"], b'W'),
-            move_down: single_key(&["movedown", "move_down"], b'S'),
-            move_left: single_key(&["moveleft", "move_left"], b'A'),
-            move_right: single_key(&["moveright", "move_right"], b'D'),
+            left_trigger_vks: key_for(&["lt", "aim_key"], b'Z'),
+            right_trigger_vks: key_for(&["rt", "shoot_key"], b'X'),
+            move_up: key_for(&["moveup", "move_up"], b'W'),
+            move_down: key_for(&["movedown", "move_down"], b'S'),
+            move_left: key_for(&["moveleft", "move_left"], b'A'),
+            move_right: key_for(&["moveright", "move_right"], b'D'),
         }
     })
 }
@@ -720,7 +723,19 @@ fn is_alt_system_chord(keys: &[KeyState]) -> bool {
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
+    let mb = polled_mouse_buttons(CAPTURED.load(Ordering::Relaxed));
+    let wheel = wheel_press();
     let on = |vk: u8| -> f32 {
+        match vk {
+            0x01 => return if mb & MB_LEFT != 0 { 1.0 } else { 0.0 },
+            0x02 => return if mb & MB_RIGHT != 0 { 1.0 } else { 0.0 },
+            0x04 => return if mb & MB_MIDDLE != 0 { 1.0 } else { 0.0 },
+            0x05 => return if mb & MB_X1 != 0 { 1.0 } else { 0.0 },
+            0x06 => return if mb & MB_X2 != 0 { 1.0 } else { 0.0 },
+            0x0E => return if wheel > 0 { 1.0 } else { 0.0 },
+            0x0F => return if wheel < 0 { 1.0 } else { 0.0 },
+            _ => {}
+        }
         if matches!(vk, 0x09 | 0x0D | 0x12 | 0x73 | 0xA4 | 0xA5) && is_alt_system_chord(keys) {
             return 0.0;
         }
@@ -730,6 +745,22 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             0.0
         }
     };
+    let on_any = |vks: &[u8]| -> f32 {
+        if vks.iter().any(|&vk| on(vk) != 0.0) {
+            1.0
+        } else {
+            0.0
+        }
+    };
+    let is_bound = |vk: u8| -> bool {
+        cfg.buttons.iter().any(|&(bvk, _)| bvk == vk)
+            || cfg.left_trigger_vks.contains(&vk)
+            || cfg.right_trigger_vks.contains(&vk)
+            || cfg.move_up.contains(&vk)
+            || cfg.move_down.contains(&vk)
+            || cfg.move_left.contains(&vk)
+            || cfg.move_right.contains(&vk)
+    };
 
     let mut buttons = cfg
         .buttons
@@ -737,26 +768,32 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         .filter(|(vk, _)| on(*vk) != 0.0)
         .fold(0u32, |all, (_, bit)| all | bit);
 
-    let mb = polled_mouse_buttons(CAPTURED.load(Ordering::Relaxed));
-    if mb & MB_MIDDLE != 0 {
+    if mb & MB_MIDDLE != 0 && !is_bound(0x04) {
         buttons |= RIGHT_STICK;
     }
-    if mb & MB_X1 != 0 {
+    if mb & MB_X1 != 0 && !is_bound(0x05) {
         buttons |= LEFT_SHOULDER;
     }
-    if mb & MB_X2 != 0 {
+    if mb & MB_X2 != 0 && !is_bound(0x06) {
         buttons |= RIGHT_SHOULDER;
     }
 
-    let wheel = wheel_press();
-    if wheel > 0 {
+    if wheel > 0 && !is_bound(0x0E) {
         buttons |= LEFT;
-    } else if wheel < 0 {
+    } else if wheel < 0 && !is_bound(0x0F) {
         buttons |= RIGHT;
     }
 
-    let left_trigger = if mb & MB_RIGHT != 0 { 1.0 } else { on(cfg.left_trigger_vk) };
-    let right_trigger = if mb & MB_LEFT != 0 { 1.0 } else { on(cfg.right_trigger_vk) };
+    let left_trigger = if mb & MB_RIGHT != 0 && !is_bound(0x02) {
+        1.0
+    } else {
+        on_any(&cfg.left_trigger_vks)
+    };
+    let right_trigger = if mb & MB_LEFT != 0 && !is_bound(0x01) {
+        1.0
+    } else {
+        on_any(&cfg.right_trigger_vks)
+    };
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
@@ -780,8 +817,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         buttons,
         left_trigger,
         right_trigger,
-        left_x: on(cfg.move_right) - on(cfg.move_left),
-        left_y: on(cfg.move_up) - on(cfg.move_down),
+        left_x: on_any(&cfg.move_right) - on_any(&cfg.move_left),
+        left_y: on_any(&cfg.move_up) - on_any(&cfg.move_down),
         right_x: rx,
         right_y: ry,
     }

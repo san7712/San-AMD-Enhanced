@@ -187,9 +187,15 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
             }
             return Some(1);
         }
-        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_RBUTTONDOWN | wm::WM_RBUTTONUP | wm::WM_MBUTTONDOWN
-        | wm::WM_MBUTTONUP => {
-            if mnk::on_button(message) {
+        wm::WM_LBUTTONDOWN
+        | wm::WM_LBUTTONUP
+        | wm::WM_RBUTTONDOWN
+        | wm::WM_RBUTTONUP
+        | wm::WM_MBUTTONDOWN
+        | wm::WM_MBUTTONUP
+        | wm::WM_XBUTTONDOWN
+        | wm::WM_XBUTTONUP => {
+            if mnk::on_button(message, wparam) {
                 return Some(0);
             }
         }
