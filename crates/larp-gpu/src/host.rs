@@ -14366,7 +14366,10 @@ fn buffers() -> u32 {
             }
         }
     });
-    resolve_swap_buffers(override_count, crate::dlssfg::active_or_asked())
+    // XeSS FG asked for: count it from the start. Intel's swap chain is made
+    // before `xefg::presents()` turns true, and resizing it to another buffer
+    // count right after (frame 1) crashed its first present (local fix).
+    resolve_swap_buffers(override_count, crate::dlssfg::active_or_asked() || crate::xefg::on())
 }
 
 /// Whether the swap chain was made to present without waiting for the
