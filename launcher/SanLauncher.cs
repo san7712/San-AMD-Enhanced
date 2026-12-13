@@ -25,8 +25,8 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("San AMD-Enhanced Launcher")]
 [assembly: System.Reflection.AssemblyProduct("San AMD-Enhanced")]
-[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.0.0")]
 
 public sealed class F10Option
 {
@@ -168,7 +168,7 @@ public class SanLauncherWindow : Window
         }
     }
 
-    private const string DefaultAppVersion = "1.2.0";
+    private const string DefaultAppVersion = "1.3.0";
 
     private readonly string baseDir;
     private readonly string cfgPath;
