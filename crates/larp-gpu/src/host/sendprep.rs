@@ -33,10 +33,7 @@ fn min_weight() -> u64 {
         std::env::var("LARP_SEND_AS_PREPARED_MIN_WEIGHT")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or_else(|| {
-                let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
-                if logical <= 12 { 512 } else { 256 }
-            })
+            .unwrap_or(64)
     })
 }
 
