@@ -257,37 +257,253 @@ public class SanLauncherWindow : Window
         }
     }
 
+    private sealed class KeybindActionRow
+    {
+        public readonly string ActionLabel;
+        public readonly string BindKey;
+
+        public KeybindActionRow(string actionLabel, string bindKey)
+        {
+            ActionLabel = actionLabel;
+            BindKey = bindKey;
+        }
+    }
+
+    private sealed class KeybindCategoryDef
+    {
+        public readonly string Name;
+        public readonly string ToolTip;
+        public readonly KeybindActionRow[] Rows;
+
+        public KeybindCategoryDef(string name, string toolTip, KeybindActionRow[] rows)
+        {
+            Name = name;
+            ToolTip = toolTip;
+            Rows = rows;
+        }
+    }
+
     private readonly KeybindDef[] keybindDefs = new KeybindDef[]
     {
-        new KeybindDef("move_up", "MoveUp", "Move Forward / Accelerate", "W", ""),
-        new KeybindDef("move_down", "MoveDown", "Move Backward / Brake", "S", ""),
-        new KeybindDef("move_left", "MoveLeft", "Move Left / Steer Left", "A", ""),
-        new KeybindDef("move_right", "MoveRight", "Move Right / Steer Right", "D", ""),
-        new KeybindDef("jump", "X", "Jump / Climb", "Space", ""),
-        new KeybindDef("sprint", "A", "Sprint / Confirm", "LShift", "Enter"),
-        new KeybindDef("crouch", "LS", "Crouch / Stealth / Pitch Down", "LCtrl", ""),
-        new KeybindDef("interact", "interact", "Interact / Context Action", "E", ""),
-        new KeybindDef("enter_vehicle", "Y", "Enter / Exit Vehicle", "F", ""),
-        new KeybindDef("aim_key", "LT", "Aim / Vehicle Brake", "Mouse2", "Z"),
-        new KeybindDef("shoot_key", "RT", "Fire / Vehicle Accelerate", "Mouse1", "X"),
-        new KeybindDef("reload", "B", "Reload / Melee / Back", "R", "Backspace"),
-        new KeybindDef("weapon_wheel", "LB", "Weapon Wheel / Vehicle Aim", "Tab", "Mouse4"),
-        new KeybindDef("cover", "RB", "Cover / Handbrake / Focus", "Q", "Mouse5"),
-        new KeybindDef("look_behind", "RS", "Look Behind / Special", "Mouse3", "C"),
-        new KeybindDef("view", "View", "Change Camera View", "V", ""),
-        new KeybindDef("menu", "Menu", "Pause Menu", "Esc", "P"),
-        new KeybindDef("map", "map", "Open Map", "M", ""),
-        new KeybindDef("dpad_up", "DpadUp", "Phone / D-Pad Up", "Up", ""),
-        new KeybindDef("dpad_down", "DpadDown", "Character Switch / D-Pad Down", "Down", ""),
-        new KeybindDef("dpad_left", "DpadLeft", "Previous Radio / D-Pad Left", "Left", "WheelUp"),
-        new KeybindDef("dpad_right", "DpadRight", "Next Radio / D-Pad Right", "Right", "WheelDown")
+        new KeybindDef("MoveUp", "move_up", "Move Forward", "W", ""),
+        new KeybindDef("MoveDown", "move_down", "Move Backward", "S", ""),
+        new KeybindDef("MoveLeft", "move_left", "Move Left", "A", ""),
+        new KeybindDef("MoveRight", "move_right", "Move Right", "D", ""),
+        new KeybindDef("LS", "crouch", "Run", "LCtrl", ""),
+        new KeybindDef("A", "sprint", "Jump / Climb", "LShift", "Enter"),
+        new KeybindDef("B", "reload", "Crouch", "R", "Backspace"),
+        new KeybindDef("X", "jump", "Melee", "Space", ""),
+        new KeybindDef("Y", "enter_vehicle", "Interact", "F", ""),
+        new KeybindDef("LT", "aim_key", "Aim / Interact", "Mouse2", "Z"),
+        new KeybindDef("RT", "shoot_key", "Shoot", "Mouse1", "X"),
+        new KeybindDef("LB", "weapon_wheel", "Holster", "Tab", "Mouse4"),
+        new KeybindDef("RB", "cover", "Cover", "Q", "Mouse5"),
+        new KeybindDef("RS", "look_behind", "Look Behind", "Mouse3", "C"),
+        new KeybindDef("DpadUp", "dpad_up", "Cellphone", "Up", ""),
+        new KeybindDef("DpadDown", "dpad_down", "Objective / Minimap", "Down", ""),
+        new KeybindDef("DpadLeft", "dpad_left", "Radio Controls", "Left", "WheelUp"),
+        new KeybindDef("DpadRight", "dpad_right", "Detonate Explosives", "Right", "WheelDown"),
+        new KeybindDef("View", "view", "Map", "V", "M"),
+        new KeybindDef("Menu", "menu", "Pause", "Esc", "P")
     };
 
+    private readonly KeybindCategoryDef[] keybindCategories = new KeybindCategoryDef[]
+    {
+        new KeybindCategoryDef(
+            "On Foot",
+            "On-foot movement, combat, interaction, and gadgets.",
+            new KeybindActionRow[]
+            {
+                new KeybindActionRow("Move Forward", "MoveUp"),
+                new KeybindActionRow("Move Backward", "MoveDown"),
+                new KeybindActionRow("Move Left", "MoveLeft"),
+                new KeybindActionRow("Move Right", "MoveRight"),
+                new KeybindActionRow("Run", "LS"),
+                new KeybindActionRow("Jump / Climb", "A"),
+                new KeybindActionRow("Crouch", "B"),
+                new KeybindActionRow("Melee", "X"),
+                new KeybindActionRow("Interact", "Y"),
+                new KeybindActionRow("Aim / Interact", "LT"),
+                new KeybindActionRow("Shoot", "RT"),
+                new KeybindActionRow("Holster", "LB"),
+                new KeybindActionRow("Cover", "RB"),
+                new KeybindActionRow("Look Behind", "RS"),
+                new KeybindActionRow("Cellphone", "DpadUp"),
+                new KeybindActionRow("Radio Controls", "DpadLeft"),
+                new KeybindActionRow("Objective / Minimap", "DpadDown"),
+                new KeybindActionRow("Detonate Explosives", "DpadRight"),
+                new KeybindActionRow("Map", "View"),
+                new KeybindActionRow("Pause", "Menu")
+            }),
+        new KeybindCategoryDef(
+            "Aiming",
+            "Weapon aiming, zoom, shoulder switching, and explosives.",
+            new KeybindActionRow[]
+            {
+                new KeybindActionRow("Aim / Interact", "LT"),
+                new KeybindActionRow("Shoot", "RT"),
+                new KeybindActionRow("Holster", "LB"),
+                new KeybindActionRow("Cover", "RB"),
+                new KeybindActionRow("Quick Swap Weapon", "Y"),
+                new KeybindActionRow("Melee", "X"),
+                new KeybindActionRow("Crouch", "B"),
+                new KeybindActionRow("Run", "LS"),
+                new KeybindActionRow("Zoom / Throw Path", "RS"),
+                new KeybindActionRow("Zoom Scope In", "DpadUp"),
+                new KeybindActionRow("Switch Shoulder", "DpadLeft"),
+                new KeybindActionRow("Zoom Scope Out", "DpadDown"),
+                new KeybindActionRow("Detonate Explosives", "DpadRight"),
+                new KeybindActionRow("Map", "View"),
+                new KeybindActionRow("Pause", "Menu")
+            }),
+        new KeybindCategoryDef(
+            "Melee",
+            "Close-quarters combat, lock-on, grapple, and dodging.",
+            new KeybindActionRow[]
+            {
+                new KeybindActionRow("Move Forward", "MoveUp"),
+                new KeybindActionRow("Move Backward", "MoveDown"),
+                new KeybindActionRow("Move Left", "MoveLeft"),
+                new KeybindActionRow("Move Right", "MoveRight"),
+                new KeybindActionRow("Lock-On / Strafe", "LT"),
+                new KeybindActionRow("Grapple", "RT"),
+                new KeybindActionRow("Punch / Kick", "X"),
+                new KeybindActionRow("Block / Dodge", "A"),
+                new KeybindActionRow("Map", "View"),
+                new KeybindActionRow("Pause", "Menu")
+            }),
+        new KeybindCategoryDef(
+            "Vehicles",
+            "Land and water vehicles: steering, acceleration, weapons, and lights.",
+            new KeybindActionRow[]
+            {
+                new KeybindActionRow("Turn Left", "MoveLeft"),
+                new KeybindActionRow("Turn Right", "MoveRight"),
+                new KeybindActionRow("Pitch / Lean Forward", "MoveUp"),
+                new KeybindActionRow("Pitch / Lean Back", "MoveDown"),
+                new KeybindActionRow("Accelerate", "RT"),
+                new KeybindActionRow("Brake / Reverse", "LT"),
+                new KeybindActionRow("Handbrake", "A"),
+                new KeybindActionRow("Exit Vehicle", "Y"),
+                new KeybindActionRow("Shoot", "RB"),
+                new KeybindActionRow("Holster", "LB"),
+                new KeybindActionRow("Melee", "X"),
+                new KeybindActionRow("Headlights", "B"),
+                new KeybindActionRow("Horn / Nitrous", "LS"),
+                new KeybindActionRow("Look Behind", "RS"),
+                new KeybindActionRow("Cellphone", "DpadUp"),
+                new KeybindActionRow("Indicate Left", "DpadLeft"),
+                new KeybindActionRow("Objective / Minimap", "DpadDown"),
+                new KeybindActionRow("Indicate Right", "DpadRight"),
+                new KeybindActionRow("Map", "View"),
+                new KeybindActionRow("Pause", "Menu")
+            }),
+        new KeybindCategoryDef(
+            "Aircraft",
+            "Airplanes and helicopters: pitch, roll, yaw, throttle, and undercarriage.",
+            new KeybindActionRow[]
+            {
+                new KeybindActionRow("Pitch Down", "MoveUp"),
+                new KeybindActionRow("Pitch Up", "MoveDown"),
+                new KeybindActionRow("Roll Left", "MoveLeft"),
+                new KeybindActionRow("Roll Right", "MoveRight"),
+                new KeybindActionRow("Throttle Up", "RT"),
+                new KeybindActionRow("Throttle Down", "LT"),
+                new KeybindActionRow("Yaw Left", "X"),
+                new KeybindActionRow("Yaw Right", "B"),
+                new KeybindActionRow("Exit Vehicle", "Y"),
+                new KeybindActionRow("Shoot", "RB"),
+                new KeybindActionRow("Holster", "LB"),
+                new KeybindActionRow("Undercarriage", "LS"),
+                new KeybindActionRow("Look Behind", "RS"),
+                new KeybindActionRow("Cellphone", "DpadUp"),
+                new KeybindActionRow("Radio Controls", "DpadLeft"),
+                new KeybindActionRow("Objective / Minimap", "DpadDown"),
+                new KeybindActionRow("Partner Menu", "DpadRight"),
+                new KeybindActionRow("Map", "View"),
+                new KeybindActionRow("Pause", "Menu")
+            }),
+        new KeybindCategoryDef(
+            "Bicycle",
+            "Bicycles: pedaling, leaning, sprinting, bunnyhop, and bell.",
+            new KeybindActionRow[]
+            {
+                new KeybindActionRow("Lean Forward", "MoveUp"),
+                new KeybindActionRow("Lean Back", "MoveDown"),
+                new KeybindActionRow("Turn Left", "MoveLeft"),
+                new KeybindActionRow("Turn Right", "MoveRight"),
+                new KeybindActionRow("Pedal / Move Forward", "RT"),
+                new KeybindActionRow("Brake / Reverse", "LT"),
+                new KeybindActionRow("Sprint", "A"),
+                new KeybindActionRow("Bunnyhop", "B"),
+                new KeybindActionRow("Dismount", "Y"),
+                new KeybindActionRow("Shoot", "RB"),
+                new KeybindActionRow("Holster", "LB"),
+                new KeybindActionRow("Melee", "X"),
+                new KeybindActionRow("Bell", "LS"),
+                new KeybindActionRow("Look Behind", "RS"),
+                new KeybindActionRow("Cellphone", "DpadUp"),
+                new KeybindActionRow("Objective / Minimap", "DpadDown"),
+                new KeybindActionRow("Partner Menu", "DpadRight"),
+                new KeybindActionRow("Map", "View"),
+                new KeybindActionRow("Pause", "Menu")
+            }),
+        new KeybindCategoryDef(
+            "Swimming",
+            "Surface and underwater movement, diving, and swimming combat.",
+            new KeybindActionRow[]
+            {
+                new KeybindActionRow("Swim Forward", "MoveUp"),
+                new KeybindActionRow("Swim Backward", "MoveDown"),
+                new KeybindActionRow("Swim Left", "MoveLeft"),
+                new KeybindActionRow("Swim Right", "MoveRight"),
+                new KeybindActionRow("Swim Faster", "LS"),
+                new KeybindActionRow("Dive", "RB"),
+                new KeybindActionRow("Surface", "A"),
+                new KeybindActionRow("Aim / Strafe", "LT"),
+                new KeybindActionRow("Shoot", "RT"),
+                new KeybindActionRow("Holster", "LB"),
+                new KeybindActionRow("Melee", "X"),
+                new KeybindActionRow("Look Behind", "RS"),
+                new KeybindActionRow("Radio Controls", "DpadLeft"),
+                new KeybindActionRow("Objective / Minimap", "DpadDown"),
+                new KeybindActionRow("Partner Menu", "DpadRight"),
+                new KeybindActionRow("Map", "View"),
+                new KeybindActionRow("Pause", "Menu")
+            }),
+        new KeybindCategoryDef(
+            "Parachute",
+            "Skydiving and parachute controls, braking, and menus.",
+            new KeybindActionRow[]
+            {
+                new KeybindActionRow("Dive / Pitch Forward", "MoveUp"),
+                new KeybindActionRow("Pull Back / Glide", "MoveDown"),
+                new KeybindActionRow("Turn Left", "MoveLeft"),
+                new KeybindActionRow("Turn Right", "MoveRight"),
+                new KeybindActionRow("Open Parachute", "A"),
+                new KeybindActionRow("Detach Parachute", "Y"),
+                new KeybindActionRow("Brake Left", "LT"),
+                new KeybindActionRow("Brake Right", "RT"),
+                new KeybindActionRow("Shoot", "RB"),
+                new KeybindActionRow("Loadout", "LB"),
+                new KeybindActionRow("Look Behind", "RS"),
+                new KeybindActionRow("Waink App", "DpadUp"),
+                new KeybindActionRow("Radio Menu", "DpadLeft"),
+                new KeybindActionRow("Quick Navigation", "DpadDown"),
+                new KeybindActionRow("Partner Menu", "DpadRight"),
+                new KeybindActionRow("Map", "View"),
+                new KeybindActionRow("Pause", "Menu")
+            })
+    };
+
+    private string selectedKeybindCategory = "On Foot";
     private KeybindDef capturingBindDef = null;
     private int capturingBindSlot = -1; // 0 = primary, 1 = secondary
     private Border keybindCaptureBanner = null;
     private TextBlock lblKeybindCapturePrompt = null;
-    private readonly Dictionary<string, Button> keybindBadgeButtons = new Dictionary<string, Button>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Button> keybindCategoryPills = new Dictionary<string, Button>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, StackPanel> keybindCategoryPanels = new Dictionary<string, StackPanel>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<Button>> keybindBadgeButtons = new Dictionary<string, List<Button>>(StringComparer.OrdinalIgnoreCase);
 
     // Two-way synced F10 settings (data\7952987A\settings.ini)
     private readonly Dictionary<string, string> f10Values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -2543,6 +2759,16 @@ public class SanLauncherWindow : Window
         }
     }
 
+    private KeybindDef FindKeybindDef(string bindKey)
+    {
+        for (int i = 0; i < keybindDefs.Length; i++)
+        {
+            if (string.Equals(keybindDefs[i].IniKey, bindKey, StringComparison.OrdinalIgnoreCase))
+                return keybindDefs[i];
+        }
+        return null;
+    }
+
     private void CancelKeybindCapture()
     {
         if (capturingBindDef == null) return;
@@ -2555,15 +2781,16 @@ public class SanLauncherWindow : Window
         UpdateSingleKeybindBadge(prevDef, prevSlot);
     }
 
-    private void StartKeybindCapture(KeybindDef def, int slot)
+    private void StartKeybindCapture(KeybindDef def, int slot, string actionLabel)
     {
         if (capturingBindDef != null)
             CancelKeybindCapture();
         capturingBindDef = def;
         capturingBindSlot = slot;
         UpdateSingleKeybindBadge(def, slot);
+        string shownLabel = !string.IsNullOrEmpty(actionLabel) ? actionLabel : def.Label;
         if (lblKeybindCapturePrompt != null)
-            lblKeybindCapturePrompt.Text = "Listening for " + def.Label + " (" + (slot == 0 ? "Primary" : "Secondary") + ") \u2014 Press any key or mouse button... (Esc to cancel, Backspace/Del to clear)";
+            lblKeybindCapturePrompt.Text = "Listening for " + shownLabel + " (" + (slot == 0 ? "Primary" : "Secondary") + ") \u2014 Press any key or mouse button... (Esc to cancel, Backspace/Del to clear)";
         if (keybindCaptureBanner != null)
             keybindCaptureBanner.Visibility = Visibility.Visible;
         try { Focus(); } catch { }
@@ -2738,11 +2965,57 @@ public class SanLauncherWindow : Window
     {
         if (def == null) return;
         string dictKey = def.IniKey + ":" + slot.ToString(CultureInfo.InvariantCulture);
-        Button btn;
-        if (!keybindBadgeButtons.TryGetValue(dictKey, out btn) || btn == null) return;
+        List<Button> btns;
+        if (!keybindBadgeButtons.TryGetValue(dictKey, out btns) || btns == null) return;
         bool isCapturing = (capturingBindDef == def && capturingBindSlot == slot);
         string tok = (slot == 0) ? def.Primary : def.Secondary;
-        ApplyKeybindBadgeStyle(btn, tok, isCapturing);
+        for (int i = 0; i < btns.Count; i++)
+        {
+            if (btns[i] != null)
+                ApplyKeybindBadgeStyle(btns[i], tok, isCapturing);
+        }
+    }
+
+    private void SelectKeybindCategory(string categoryName)
+    {
+        if (string.IsNullOrEmpty(categoryName) || !keybindCategoryPanels.ContainsKey(categoryName))
+            categoryName = "On Foot";
+        CancelKeybindCapture();
+        selectedKeybindCategory = categoryName;
+
+        foreach (KeyValuePair<string, Button> kv in keybindCategoryPills)
+        {
+            bool active = string.Equals(kv.Key, selectedKeybindCategory, StringComparison.OrdinalIgnoreCase);
+            Button pill = kv.Value;
+            if (active)
+            {
+                pill.Background = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D));
+                pill.BorderBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D));
+                pill.Foreground = Brushes.White;
+                pill.FontWeight = FontWeights.Bold;
+            }
+            else
+            {
+                if (darkMode)
+                {
+                    pill.Background = new SolidColorBrush(Color.FromRgb(0x17, 0x1C, 0x26));
+                    pill.BorderBrush = new SolidColorBrush(Color.FromRgb(0x26, 0x2F, 0x40));
+                }
+                else
+                {
+                    pill.SetResourceReference(Button.BackgroundProperty, "BgCard");
+                    pill.SetResourceReference(Button.BorderBrushProperty, "BorderSub");
+                }
+                pill.SetResourceReference(Button.ForegroundProperty, "FgSecondary");
+                pill.FontWeight = FontWeights.SemiBold;
+            }
+        }
+
+        foreach (KeyValuePair<string, StackPanel> kv in keybindCategoryPanels)
+        {
+            bool active = string.Equals(kv.Key, selectedKeybindCategory, StringComparison.OrdinalIgnoreCase);
+            kv.Value.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+        }
     }
 
     private void ApplyKeybindBadgeStyle(Button btn, string token, bool isCapturing)
@@ -2787,12 +3060,14 @@ public class SanLauncherWindow : Window
     private UIElement BuildKeybindingsTable()
     {
         keybindBadgeButtons.Clear();
+        keybindCategoryPills.Clear();
+        keybindCategoryPanels.Clear();
         StackPanel wrap = new StackPanel { Margin = new Thickness(0, 14, 0, 0) };
 
         // Header bar: title + Reset to Defaults button
-        DockPanel headerBar = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+        DockPanel headerBar = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
         Button btnResetBinds = MakeButton("Reset to Defaults", "BgInput", "FgPrimary", 132, 28, 11.5, false);
-        btnResetBinds.ToolTip = "Restore all keyboard and mouse bindings to their default controls.";
+        btnResetBinds.ToolTip = "Restore all keyboard and mouse bindings across every category to their default controls.";
         btnResetBinds.Click += delegate
         {
             CancelKeybindCapture();
@@ -2815,7 +3090,7 @@ public class SanLauncherWindow : Window
         titleBlock.Children.Add(MakeSectionLabel("KEYBINDINGS"));
         TextBlock sub = new TextBlock
         {
-            Text = "Click any Primary or Secondary badge to assign a key, mouse button (including Mouse 4 & Mouse 5), or scroll wheel.",
+            Text = "Click any Primary or Secondary badge to assign a key, mouse button (including Mouse 4 & Mouse 5), or scroll wheel. Shared controls stay synced across categories.",
             FontSize = 11.5,
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 1, 10, 0)
@@ -2824,6 +3099,38 @@ public class SanLauncherWindow : Window
         titleBlock.Children.Add(sub);
         headerBar.Children.Add(titleBlock);
         wrap.Children.Add(headerBar);
+
+        // Horizontal category filter pill bar (8 in-game control categories)
+        Border pillBarFrame = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(4),
+            Margin = new Thickness(0, 0, 0, 10),
+            Background = darkMode ? new SolidColorBrush(Color.FromRgb(0x12, 0x16, 0x1F)) : (Brush)TryFindResource("BgInput"),
+            BorderBrush = darkMode ? new SolidColorBrush(Color.FromRgb(0x36, 0x41, 0x56)) : (Brush)TryFindResource("BorderSub")
+        };
+        Grid pillGrid = new Grid();
+        for (int c = 0; c < keybindCategories.Length; c++)
+        {
+            if (c > 0)
+                pillGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(4) });
+            pillGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        }
+        for (int c = 0; c < keybindCategories.Length; c++)
+        {
+            KeybindCategoryDef cat = keybindCategories[c];
+            string catName = cat.Name;
+            Button pill = MakeButton(catName, "BgInput", "FgSecondary", 0, 30, 11.5, true);
+            pill.Padding = new Thickness(4, 0, 4, 0);
+            pill.ToolTip = cat.ToolTip;
+            pill.Click += delegate { SelectKeybindCategory(catName); };
+            keybindCategoryPills[catName] = pill;
+            Grid.SetColumn(pill, c * 2);
+            pillGrid.Children.Add(pill);
+        }
+        pillBarFrame.Child = pillGrid;
+        wrap.Children.Add(pillBarFrame);
 
         // Capture status banner (shown while listening)
         keybindCaptureBanner = new Border
@@ -2855,7 +3162,7 @@ public class SanLauncherWindow : Window
             Background = darkMode ? new SolidColorBrush(Color.FromRgb(0x12, 0x16, 0x1F)) : (Brush)TryFindResource("BgInput"),
             BorderBrush = darkMode ? new SolidColorBrush(Color.FromRgb(0x36, 0x41, 0x56)) : (Brush)TryFindResource("BorderSub")
         };
-        StackPanel rows = new StackPanel();
+        StackPanel tableBody = new StackPanel();
 
         // Column header row
         Border hdrRow = new Border
@@ -2886,60 +3193,84 @@ public class SanLauncherWindow : Window
         hdrGrid.Children.Add(hSec);
 
         hdrRow.Child = hdrGrid;
-        rows.Children.Add(hdrRow);
+        tableBody.Children.Add(hdrRow);
 
-        for (int i = 0; i < keybindDefs.Length; i++)
+        // Pre-build all 8 category row panels inside one host Grid for instant, flicker-free switching
+        Grid rowsHost = new Grid();
+        for (int c = 0; c < keybindCategories.Length; c++)
         {
-            KeybindDef def = keybindDefs[i];
-            bool isLast = (i == keybindDefs.Length - 1);
-            Border rowBorder = new Border
-            {
-                Padding = new Thickness(12, 6, 12, 6),
-                BorderThickness = isLast ? new Thickness(0) : new Thickness(0, 0, 0, 1),
-                CornerRadius = isLast ? new CornerRadius(0, 0, 7, 7) : new CornerRadius(0),
-                Background = (i % 2 == 1)
-                    ? (darkMode ? new SolidColorBrush(Color.FromRgb(0x17, 0x1C, 0x26)) : (Brush)TryFindResource("BgCard"))
-                    : Brushes.Transparent,
-                BorderBrush = darkMode ? new SolidColorBrush(Color.FromRgb(0x23, 0x2B, 0x3A)) : (Brush)TryFindResource("BorderSub")
-            };
+            KeybindCategoryDef cat = keybindCategories[c];
+            StackPanel catRows = new StackPanel { Visibility = Visibility.Collapsed };
 
-            Grid rGrid = new Grid();
-            rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(126) });
-            rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(126) });
-
-            TextBlock lblAction = new TextBlock
+            for (int i = 0; i < cat.Rows.Length; i++)
             {
-                Text = def.Label,
-                FontSize = 12.5,
-                VerticalAlignment = VerticalAlignment.Center,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Margin = new Thickness(0, 0, 10, 0)
-            };
-            lblAction.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
-            rGrid.Children.Add(lblAction);
+                KeybindActionRow actionRow = cat.Rows[i];
+                KeybindDef def = FindKeybindDef(actionRow.BindKey);
+                if (def == null) continue;
+                bool isLast = (i == cat.Rows.Length - 1);
+                Border rowBorder = new Border
+                {
+                    Padding = new Thickness(12, 6, 12, 6),
+                    BorderThickness = isLast ? new Thickness(0) : new Thickness(0, 0, 0, 1),
+                    CornerRadius = isLast ? new CornerRadius(0, 0, 7, 7) : new CornerRadius(0),
+                    Background = (i % 2 == 1)
+                        ? (darkMode ? new SolidColorBrush(Color.FromRgb(0x17, 0x1C, 0x26)) : (Brush)TryFindResource("BgCard"))
+                        : Brushes.Transparent,
+                    BorderBrush = darkMode ? new SolidColorBrush(Color.FromRgb(0x23, 0x2B, 0x3A)) : (Brush)TryFindResource("BorderSub")
+                };
 
-            for (int slot = 0; slot < 2; slot++)
-            {
-                int capSlot = slot;
-                Button badge = MakeButton("", "BgInput", "FgPrimary", 112, 28, 12, true);
-                badge.Padding = new Thickness(8, 0, 8, 0);
-                badge.HorizontalAlignment = HorizontalAlignment.Center;
-                badge.ToolTip = "Click to bind a key or mouse button (Esc to cancel, Backspace/Del to clear).";
-                badge.Click += delegate { StartKeybindCapture(def, capSlot); };
-                string dictKey = def.IniKey + ":" + capSlot.ToString(CultureInfo.InvariantCulture);
-                keybindBadgeButtons[dictKey] = badge;
-                ApplyKeybindBadgeStyle(badge, capSlot == 0 ? def.Primary : def.Secondary, false);
-                Grid.SetColumn(badge, slot + 1);
-                rGrid.Children.Add(badge);
+                Grid rGrid = new Grid();
+                rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(126) });
+                rGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(126) });
+
+                TextBlock lblAction = new TextBlock
+                {
+                    Text = actionRow.ActionLabel,
+                    FontSize = 12.5,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    Margin = new Thickness(0, 0, 10, 0)
+                };
+                lblAction.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+                rGrid.Children.Add(lblAction);
+
+                for (int slot = 0; slot < 2; slot++)
+                {
+                    KeybindDef capDef = def;
+                    string capLabel = actionRow.ActionLabel;
+                    int capSlot = slot;
+                    Button badge = MakeButton("", "BgInput", "FgPrimary", 112, 28, 12, true);
+                    badge.Padding = new Thickness(8, 0, 8, 0);
+                    badge.HorizontalAlignment = HorizontalAlignment.Center;
+                    badge.ToolTip = "Click to bind a key or mouse button (Esc to cancel, Backspace/Del to clear).";
+                    badge.Click += delegate { StartKeybindCapture(capDef, capSlot, capLabel); };
+                    string dictKey = def.IniKey + ":" + capSlot.ToString(CultureInfo.InvariantCulture);
+                    List<Button> list;
+                    if (!keybindBadgeButtons.TryGetValue(dictKey, out list))
+                    {
+                        list = new List<Button>();
+                        keybindBadgeButtons[dictKey] = list;
+                    }
+                    list.Add(badge);
+                    ApplyKeybindBadgeStyle(badge, capSlot == 0 ? def.Primary : def.Secondary, false);
+                    Grid.SetColumn(badge, slot + 1);
+                    rGrid.Children.Add(badge);
+                }
+
+                rowBorder.Child = rGrid;
+                catRows.Children.Add(rowBorder);
             }
 
-            rowBorder.Child = rGrid;
-            rows.Children.Add(rowBorder);
+            keybindCategoryPanels[cat.Name] = catRows;
+            rowsHost.Children.Add(catRows);
         }
 
-        tableFrame.Child = rows;
+        tableBody.Children.Add(rowsHost);
+        tableFrame.Child = tableBody;
         wrap.Children.Add(tableFrame);
+
+        SelectKeybindCategory(selectedKeybindCategory);
         return wrap;
     }
 
@@ -8050,6 +8381,11 @@ public class SanLauncherWindow : Window
                 def.Primary = toks.Count > 0 ? toks[0] : "";
                 def.Secondary = toks.Count > 1 ? toks[1] : "";
             }
+            for (int i = 0; i < keybindDefs.Length; i++)
+            {
+                UpdateSingleKeybindBadge(keybindDefs[i], 0);
+                UpdateSingleKeybindBadge(keybindDefs[i], 1);
+            }
         }
         catch { }
     }
@@ -8082,6 +8418,8 @@ public class SanLauncherWindow : Window
             for (int i = 0; i < keybindDefs.Length; i++)
             {
                 KeybindDef def = keybindDefs[i];
+                if (!string.IsNullOrEmpty(def.AliasKey) && !string.Equals(def.AliasKey, def.IniKey, StringComparison.OrdinalIgnoreCase))
+                    RemoveFlatIniLine(lines, def.AliasKey);
                 string p = def.Primary != null ? def.Primary.Trim() : "";
                 string s = def.Secondary != null ? def.Secondary.Trim() : "";
                 if (p.Length > 0 && s.Length > 0)
