@@ -106,7 +106,7 @@
                      "setting.exposure.label":  "Pozlama (EV)",
                      "setting.film_grain.about":  "Deneysel: oyunun görüntünün üzerine bindirdiği gren. Kapalı, onu kaldırır. Oyunda henüz doğrulanmadı. Yalnızca oyun sürümü 1.0.2.1.",
                      "setting.film_grain.label":  "Film greni",
-                     "setting.first_person.about":  "Karakterin gözünden görünüm, yürürken ve sürerken (oyunda var ama hiçbir kontrol açmıyor). F7 de değiştirir. Yalnızca oyun sürümü 1.0.2.1.",
+                     "setting.first_person.about":  "Karakterin gözünden görünüm, yürürken ve sürerken (oyunda var ama hiçbir kontrol açmıyor). F8 de değiştirir. Yalnızca oyun sürümü 1.0.2.1.",
                      "setting.first_person.label":  "Birinci şahıs görünümü",
                      "setting.frame_generation.about":  "Oyun kareleri arasına eklenen kare sayısı: 1 ila 3 (2x–4x; FSR 1 kare üretir). DLSS veya FSR gerekir.",
                      "setting.frame_generation.label":  "Kare üretimi",

@@ -717,7 +717,7 @@ public class SanLauncherWindow : Window
         new F10Option("picture", "hdr", "Picture", "HDR10 Output", OffOn),
         new F10Option("picture", "hdr_paper_white", "Picture", "HDR Paper White (nits)", new string[] { "default", "80", "100", "120", "150", "203", "250", "300", "400", "500" }),
         new F10Option("picture", "hdr_peak_nits", "Picture", "HDR Peak Brightness (nits)", new string[] { "default", "400", "600", "800", "1000", "1500", "2000", "4000" }),
-        new F10Option("picture", "first_person", "Picture", "First-Person View (F7)", OffOn),
+        new F10Option("picture", "first_person", "Picture", "First-Person View (F8)", OffOn),
         new F10Option("picture", "darner_mouse", "Picture", "Mouse & Keyboard (Darner)", OffOn),
         new F10Option("picture", "weather_fix", "Picture", "Dynamic Weather Fix (Experimental)", OffOn),
         new F10Option("picture", "vignette", "Picture", "ScreenFX: Vignette", OffOn),

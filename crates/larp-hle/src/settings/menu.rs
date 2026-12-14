@@ -23,7 +23,7 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
-/// Not the menu's: F7 switches the `first_person` option, menu open or not.
+/// Not the menu's: F8 switches the `first_person` option, menu open or not.
 pub const FIRST_PERSON: u32 = 0x200;
 /// Queued mouse actions from `WndProc` while the F10 menu is open, drained on
 /// the input poll thread under `settings::state()` so `WndProc` never blocks on

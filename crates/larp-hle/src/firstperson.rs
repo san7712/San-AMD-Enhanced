@@ -1,6 +1,6 @@
 //! The title's first-person view, which no control of its reaches
 //! (`larp_game::hooks::FirstPerson`): the settings' `first_person`, its
-//! row of the menu, or F7.
+//! row of the menu, or F8.
 //!
 //! The title's own test for that view is true when its view mode is 2; its
 //! camera selector then picks the first-person camera. While the option is

@@ -109,7 +109,7 @@
                      "setting.exposure.label":  "Exposition (EV)",
                      "setting.film_grain.about":  "Expérimental : le bruit que le jeu superpose à l\u0027image. Désactivé le retire. Pas encore confirmé en jeu. Version 1.0.2.1 du jeu uniquement.",
                      "setting.film_grain.label":  "Grain de film",
-                     "setting.first_person.about":  "Vue depuis les yeux du personnage, à pied et en conduisant (présente dans le jeu, sans commande pour l\u0027activer). F7 la bascule aussi. Version du jeu 1.0.2.1 uniquement.",
+                     "setting.first_person.about":  "Vue depuis les yeux du personnage, à pied et en conduisant (présente dans le jeu, sans commande pour l\u0027activer). F8 la bascule aussi. Version du jeu 1.0.2.1 uniquement.",
                      "setting.first_person.label":  "Vue à la première personne",
                      "setting.frame_generation.about":  "Images générées entre chaque image du titre : 1 à 3 (2x à 4x ; FSR en génère 1). Nécessite DLSS ou FSR.",
                      "setting.frame_generation.label":  "Génération d\u0027images",

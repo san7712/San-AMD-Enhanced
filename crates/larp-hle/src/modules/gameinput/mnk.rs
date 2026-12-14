@@ -57,7 +57,7 @@ const MAX_MOUSE_SENS: f32 = 0.015;
 const RAW_RAD_THRESHOLD: f32 = 0.05;
 const DEFAULT_WHEEL_SENS: f32 = 0.008;
 const WHEEL_DEADZONE: f32 = 0.28;
-/// The key that lets the mouse go and takes it back (F7 to F10 are the layer's own).
+/// The key that lets the mouse go and takes it back (F8 to F10 are the layer's own).
 pub(crate) const VK_TOGGLE: u32 = 0x75; // F6
 pub(crate) const VK_SENS_DOWN: u32 = 0xDB; // [
 pub(crate) const VK_SENS_UP: u32 = 0xDD; // ]
