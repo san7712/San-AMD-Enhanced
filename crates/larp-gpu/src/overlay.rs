@@ -43,10 +43,21 @@ pub enum Tone {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Band {
     Plain,
+    /// A card-styled row (`BgCard` surface with subtle `BorderSub` edges).
+    Card,
     /// The panel's title row.
     Title,
     /// The row the cursor is on.
     Selected,
+    /// An interactive option row with an optional value badge and scrollbar.
+    Option {
+        selected: bool,
+        editing: bool,
+        val_col: u16,
+        val_end: u16,
+        scroll_track: bool,
+        scroll_thumb: bool,
+    },
     /// A thin row with a line across.
     Rule,
     /// A bar graph across the row, oldest bar first, the newest against
@@ -310,25 +321,45 @@ impl Look {
     }
 }
 
-// Dark-theme palette matched to launcher/SanLauncher.cs (ApplyThemeResources dark mode).
-const BACKGROUND: [u8; 3] = [18, 22, 31];     // BgSidebar #12161F
-const BORDER: [u8; 3] = [54, 65, 86];         // BorderStrong #364156
-const TITLE_BAND: [u8; 3] = [23, 28, 38];     // BgCard #171C26
-const SELECTED_BAND: [u8; 3] = [43, 24, 28];  // AccentSoft #2B181C
-pub const ACCENT: [u8; 3] = [229, 72, 77];    // Accent #E5484D
-pub const ACCENT_HOV: [u8; 3] = [240, 90, 95]; // AccentHov #F05A5F
-const RULE: [u8; 3] = [34, 41, 56];           // Divider #222938
-const MARK: [u8; 3] = [243, 245, 248];        // FgPrimary #F3F5F8
+// Dark-theme palette matched 1:1 to launcher/SanLauncher.cs (Obsidian Studio dark mode).
+pub const BG_APP: [u8; 3] = [13, 16, 22];             // BgApp #0D1016
+pub const BG_SIDEBAR: [u8; 3] = [18, 22, 31];         // BgSidebar #12161F
+pub const BG_CARD: [u8; 3] = [23, 28, 38];            // BgCard #171C26
+pub const BG_INPUT: [u8; 3] = [16, 20, 29];           // BgInput #10141D
+pub const BG_PILL: [u8; 3] = [27, 33, 46];            // BgPill #1B212E
+pub const BORDER_SUB: [u8; 3] = [38, 46, 61];         // BorderSub #262E3D
+pub const BORDER_STRONG: [u8; 3] = [54, 65, 86];      // BorderStrong #364156
+pub const DIVIDER: [u8; 3] = [34, 41, 56];            // Divider #222938
+pub const FG_PRIMARY: [u8; 3] = [243, 245, 248];      // FgPrimary #F3F5F8
+pub const FG_SECONDARY: [u8; 3] = [152, 162, 179];    // FgSecondary/FgMuted #98A2B3
+pub const ACCENT: [u8; 3] = [229, 72, 77];            // Accent #E5484D
+pub const ACCENT_HOV: [u8; 3] = [240, 90, 95];        // AccentHov #F05A5F
+pub const ACCENT_FG: [u8; 3] = [255, 255, 255];       // AccentFg #FFFFFF
+pub const ACCENT_SOFT: [u8; 3] = [43, 24, 28];        // AccentSoft #2B181C
+pub const SWITCH_TRACK_OFF: [u8; 3] = [37, 45, 61];   // SwitchTrackOff #252D3D
+pub const SCROLL_TRACK: [u8; 3] = [15, 19, 27];       // ScrollTrack #0F131B
+pub const SCROLL_THUMB: [u8; 3] = [46, 55, 72];       // ScrollThumb #2E3748
+pub const SCROLL_THUMB_HOVER: [u8; 3] = [67, 80, 104]; // ScrollThumbHover #435068
+pub const OK_GREEN: [u8; 3] = [61, 214, 140];         // OkGreen #3DD68C
+pub const WARN_AMBER: [u8; 3] = [245, 185, 66];       // WarnAmber #F5B942
+pub const ERR_RED: [u8; 3] = [255, 107, 107];         // ErrRed #FF6B6B
+
+const BACKGROUND: [u8; 3] = BG_APP;
+const BORDER: [u8; 3] = BORDER_STRONG;
+const TITLE_BAND: [u8; 3] = BG_CARD;
+const SELECTED_BAND: [u8; 3] = ACCENT_SOFT;
+const RULE: [u8; 3] = DIVIDER;
+const MARK: [u8; 3] = FG_PRIMARY;
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [243, 245, 248], // FgPrimary #F3F5F8
-        Tone::Text => [216, 222, 232],    // crisp high-contrast body text
-        Tone::Dim => [152, 162, 179],     // FgSecondary/FgMuted #98A2B3
-        Tone::Value => [146, 210, 255],   // crisp readable value highlight
-        Tone::Fixed => [245, 185, 66],    // WarnAmber #F5B942
-        Tone::Now => [61, 214, 140],      // OkGreen #3DD68C
-        Tone::Later => [245, 185, 66],    // WarnAmber #F5B942
+        Tone::Heading => FG_PRIMARY,
+        Tone::Text => FG_PRIMARY,
+        Tone::Dim => FG_SECONDARY,
+        Tone::Value => FG_PRIMARY,
+        Tone::Fixed => WARN_AMBER,
+        Tone::Now => OK_GREEN,
+        Tone::Later => WARN_AMBER,
         Tone::Rgb(colour) => colour,
     }
 }
@@ -339,7 +370,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
-        Band::Plain | Band::Selected => look.row,
+        Band::Plain | Band::Card | Band::Selected | Band::Option { .. } => look.row,
     }
 }
 
@@ -374,6 +405,71 @@ pub(crate) struct Picture {
     pub(crate) pixels: Vec<[u8; 3]>,
 }
 
+fn fill_rounded_rect(
+    pixels: &mut [[u8; 3]],
+    width: u32,
+    height: u32,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    radius: u32,
+    fill_col: [u8; 3],
+    border_col: Option<[u8; 3]>,
+) {
+    let x0 = x0.min(width);
+    let x1 = x1.min(width);
+    let y0 = y0.min(height);
+    let y1 = y1.min(height);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+    let r = radius.min(rw / 2).min(rh / 2);
+    let inset_for = |y: u32| -> u32 {
+        if r == 0 {
+            return 0;
+        }
+        let dy = if y - y0 < r {
+            r - (y - y0)
+        } else if y1 - 1 - y < r {
+            r - (y1 - 1 - y)
+        } else {
+            return 0;
+        };
+        let root = ((r * r).saturating_sub(dy * dy) as f32).sqrt().round() as u32;
+        r.saturating_sub(root)
+    };
+    for y in y0..y1 {
+        let inset = inset_for(y);
+        let lx0 = (x0 + inset).min(x1);
+        let lx1 = x1.saturating_sub(inset).max(lx0);
+        if lx0 >= lx1 {
+            continue;
+        }
+        let row = (y * width) as usize;
+        if let Some(bc) = border_col {
+            if y == y0 || y == y1 - 1 {
+                pixels[row + lx0 as usize..row + lx1 as usize].fill(bc);
+            } else {
+                let prev = inset_for(y.saturating_sub(1));
+                let next = inset_for(y + 1);
+                let edge_w = 1 + inset.abs_diff(prev).max(inset.abs_diff(next));
+                let inner_l = (lx0 + edge_w).min(lx1);
+                let inner_r = lx1.saturating_sub(edge_w).max(inner_l);
+                pixels[row + lx0 as usize..row + inner_l as usize].fill(bc);
+                if inner_l < inner_r {
+                    pixels[row + inner_l as usize..row + inner_r as usize].fill(fill_col);
+                }
+                pixels[row + inner_r as usize..row + lx1 as usize].fill(bc);
+            }
+        } else {
+            pixels[row + lx0 as usize..row + lx1 as usize].fill(fill_col);
+        }
+    }
+}
+
 /// Draws `panel` as `look` has it. An edge is its place before scaling
 /// times the look's scale, rounded to a pixel. A glyph's pixels are laid
 /// over the picture by how much of each of the picture's they cover, so
@@ -385,7 +481,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
     let mut pixels = vec![BACKGROUND; (width * height) as usize];
-    let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
+    let fill = |pixels: &mut [[u8; 3]], x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
         let (x0, x1) = (x0.min(width), x1.min(width));
         for y in y0..y1.min(height) {
             let row = (y * width) as usize;
@@ -395,47 +491,155 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
     };
     if look.border {
-        fill(0, 0, width, one, BORDER);
-        fill(0, height - one, width, height, BORDER);
-        fill(0, 0, one, height, BORDER);
-        fill(width - one, 0, width, height, BORDER);
+        fill(&mut pixels, 0, 0, width, one, BORDER);
+        fill(&mut pixels, 0, height - one, width, height, BORDER);
+        fill(&mut pixels, 0, 0, one, height, BORDER);
+        fill(&mut pixels, width - one, 0, width, height, BORDER);
+        // Subtle 1px inner corner bevel matching SanLauncher's rounded outer border.
+        let bevel = px(2).min(width / 4).min(height / 4);
+        if bevel > one {
+            fill(&mut pixels, one, one, one + bevel, one + bevel, BORDER_SUB);
+            fill(&mut pixels, width - one - bevel, one, width - one, one + bevel, BORDER_SUB);
+            fill(&mut pixels, one, height - one - bevel, one + bevel, height - one, BORDER_SUB);
+            fill(&mut pixels, width - one - bevel, height - one - bevel, width - one, height - one, BORDER_SUB);
+        }
     }
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
     // glyphs' size (1, or 2 for a head row's first span), text, colour.
     let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
-    for row in &panel.rows {
+    let rad_sm = px(4).max(1);
+    let rad_md = px(6).max(1);
+    for (row_idx, row) in panel.rows.iter().enumerate() {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
+        let prev_is_card = row_idx > 0 && panel.rows[row_idx - 1].band == Band::Card;
+        let next_is_card = panel.rows.get(row_idx + 1).is_some_and(|r| r.band == Band::Card);
         match &row.band {
             Band::Title => {
-                fill(one, y0, width - one, y1, TITLE_BAND);
+                fill(&mut pixels, one, y0, width - one, y1, TITLE_BAND);
                 let accent_h = px(2).max(1);
-                fill(one, y0, width - one, (y0 + accent_h).min(y1), ACCENT);
-                fill(one, y1.saturating_sub(one), width - one, y1, RULE);
+                fill(&mut pixels, one, y0, width - one, (y0 + accent_h).min(y1), ACCENT);
+                fill(&mut pixels, one, y1.saturating_sub(one), width - one, y1, RULE);
+                // Render tab pills in the title bar when present (F10 menu tabs).
+                let pad_y = px(5).max(2);
+                let pill_y0 = (y0 + pad_y).min(y1);
+                let pill_y1 = y1.saturating_sub(pad_y).max(pill_y0);
+                let mut tab_overrides: Vec<(usize, [u8; 3])> = Vec::new();
+                for (n, span) in row.spans.iter().enumerate() {
+                    if span.column > 1 && span.text.len() >= 3 {
+                        let is_active = span.text.starts_with('[') && span.text.ends_with(']');
+                        let is_inactive = span.text.starts_with(' ') && span.text.ends_with(' ');
+                        if is_active || is_inactive {
+                            let sx0 = px(look.margin + u32::from(span.column) * CELL_W).saturating_sub(px(2));
+                            let chars = larp_core::i18n::display_width(&span.text) as u32;
+                            let sx1 = (px(look.margin + (u32::from(span.column) + chars) * CELL_W) + px(2)).min(width - one);
+                            if is_active {
+                                fill_rounded_rect(&mut pixels, width, height, sx0, pill_y0, sx1, pill_y1, rad_sm, ACCENT, None);
+                                tab_overrides.push((n, ACCENT_FG));
+                            } else {
+                                fill_rounded_rect(&mut pixels, width, height, sx0, pill_y0, sx1, pill_y1, rad_sm, BG_PILL, Some(BORDER_SUB));
+                                tab_overrides.push((n, FG_SECONDARY));
+                            }
+                        }
+                    }
+                }
+                let first = y + rh.saturating_sub(GLYPH_H) / 2;
+                for (n, span) in row.spans.iter().enumerate() {
+                    let col = tab_overrides
+                        .iter()
+                        .find(|&&(idx, _)| idx == n)
+                        .map_or_else(|| tone(span.tone), |&(_, c)| c);
+                    texts.push((u32::from(span.column), first, 1, span.text.as_str(), col));
+                }
+                y += rh;
+                continue;
+            }
+            Band::Card => {
+                let left = px(look.margin / 2);
+                let right = width - left;
+                fill(&mut pixels, left, y0, right, y1, BG_CARD);
+                fill(&mut pixels, left, y0, (left + one).min(right), y1, BORDER_SUB);
+                fill(&mut pixels, right.saturating_sub(one), y0, right, y1, BORDER_SUB);
+                if !prev_is_card {
+                    fill(&mut pixels, left, y0, right, (y0 + one).min(y1), BORDER_SUB);
+                }
+                if !next_is_card {
+                    fill(&mut pixels, left, y1.saturating_sub(one), right, y1, BORDER_SUB);
+                }
             }
             Band::Selected => {
                 let left = px(look.margin / 2);
                 let right = width - left;
-                fill(left, y0, right, y1, SELECTED_BAND);
+                fill_rounded_rect(&mut pixels, width, height, left, y0, right, y1, rad_sm, SELECTED_BAND, Some(BORDER_SUB));
                 let bar_w = px(3).max(2);
-                fill(left, y0, (left + bar_w).min(right), y1, ACCENT);
+                fill(&mut pixels, left + one, y0 + one, (left + one + bar_w).min(right), y1.saturating_sub(one), ACCENT);
+            }
+            Band::Option {
+                selected,
+                editing,
+                val_col,
+                val_end,
+                scroll_track,
+                scroll_thumb,
+            } => {
+                let left = px(look.margin / 2);
+                let scroll_space = if *scroll_track { px(8) } else { 0 };
+                let right = width - left - scroll_space;
+                if *selected {
+                    fill_rounded_rect(&mut pixels, width, height, left, y0, right, y1, rad_sm, SELECTED_BAND, Some(BORDER_SUB));
+                    let bar_w = px(3).max(2);
+                    fill(&mut pixels, left + one, y0 + one, (left + one + bar_w).min(right), y1.saturating_sub(one), ACCENT);
+                }
+                let vx0 = px(look.margin + u32::from(*val_col) * CELL_W).saturating_sub(px(4));
+                let vx1 = px(look.margin + u32::from(*val_end) * CELL_W).min(right.saturating_sub(px(4)));
+                let vy0 = y0 + px(2).max(1);
+                let vy1 = y1.saturating_sub(px(2).max(1)).max(vy0);
+                if vx1 > vx0 + px(4) && vy1 > vy0 + px(4) {
+                    if *editing {
+                        fill_rounded_rect(&mut pixels, width, height, vx0, vy0, vx1, vy1, rad_sm, ACCENT_SOFT, Some(ACCENT));
+                    } else {
+                        fill_rounded_rect(&mut pixels, width, height, vx0, vy0, vx1, vy1, rad_sm, BG_INPUT, Some(BORDER_SUB));
+                    }
+                }
+                if *scroll_track {
+                    let sx0 = (right + px(3)).min(width - one);
+                    let sx1 = (sx0 + px(4).max(2)).min(width - one);
+                    fill(&mut pixels, sx0, y0, sx1, y1, SCROLL_TRACK);
+                    if *scroll_thumb {
+                        let thumb_col = if *selected { SCROLL_THUMB_HOVER } else { SCROLL_THUMB };
+                        fill_rounded_rect(&mut pixels, width, height, sx0, y0, sx1, y1, px(2), thumb_col, None);
+                    }
+                }
             }
             Band::Rule => {
                 let line = px(y + rh / 2);
-                fill(px(look.margin), line, width - px(look.margin), line + one, RULE);
+                fill(&mut pixels, px(look.margin), line, width - px(look.margin), line + one, RULE);
             }
             Band::Bars(bars) => {
-                // A baseline, and the bars standing on it in slots of three
+                // Rounded input frame, baseline, and the frame-time bars in slots of three
                 // (two of bar, one of gap) before scaling.
                 let (left, right) = (look.margin, w - look.margin);
-                let base = y + rh - 1;
-                fill(px(left), px(base), px(right), y1, RULE);
+                let frame_pad = px(4).max(1);
+                fill_rounded_rect(
+                    &mut pixels,
+                    width,
+                    height,
+                    px(left).saturating_sub(frame_pad),
+                    y0,
+                    (px(right) + frame_pad).min(width - one),
+                    y1,
+                    rad_md,
+                    BG_INPUT,
+                    Some(BORDER_SUB),
+                );
+                let base = y + rh - 2;
+                fill(&mut pixels, px(left), px(base), px(right), (px(base) + one).min(y1), RULE);
                 let shown = bars.len().min(((right - left) / 3) as usize);
                 let mut x = right - shown as u32 * 3;
                 for &(tall, tone_of) in &bars[bars.len() - shown..] {
-                    let bar = (u32::from(tall) * (rh - 2) / 255).max(u32::from(tall > 0));
-                    fill(px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
+                    let bar = (u32::from(tall) * (rh - 4) / 255).max(u32::from(tall > 0));
+                    fill(&mut pixels, px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
                     x += 3;
                 }
                 y += rh;
@@ -445,17 +649,17 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (left, right) = (px(look.margin), px(w - look.margin));
                 let (top, bottom) = (px(y + 1), px(y + 1 + u32::from(*thick)));
                 let bottom = bottom.max(top + 1);
-                fill(left, top, right, bottom, RULE);
+                fill_rounded_rect(&mut pixels, width, height, left, top, right, bottom, px(2), SWITCH_TRACK_OFF, None);
                 let along = |at: u64| left + (at * u64::from(right - left) / u64::from(u16::MAX)) as u32;
                 let mut at = 0u64;
                 for &(len, colour) in parts {
                     let next = (at + u64::from(len)).min(u64::from(u16::MAX));
-                    fill(along(at), top, along(next), bottom, colour);
+                    fill(&mut pixels, along(at), top, along(next), bottom, colour);
                     at = next;
                 }
                 if let Some(mark) = mark {
                     let x = along(u64::from(*mark)).min(right - one);
-                    fill(x, y0, x + one, y1, MARK);
+                    fill(&mut pixels, x, y0, x + one, y1, MARK);
                 }
                 y += rh;
                 continue;

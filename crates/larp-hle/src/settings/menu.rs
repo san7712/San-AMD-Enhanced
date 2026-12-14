@@ -595,13 +595,24 @@ fn show(s: &State) {
         ],
     ));
     rows.push(rule());
+    let has_scroll = list.len() > VISIBLE;
+    let (thumb_start, thumb_len) = if has_scroll {
+        let len = ((VISIBLE * VISIBLE) / list.len()).max(1).min(VISIBLE);
+        let max_top = list.len().saturating_sub(VISIBLE).max(1);
+        let start = (top * (VISIBLE - len) + max_top / 2) / max_top;
+        (start, len)
+    } else {
+        (0, 0)
+    };
     for slot in 0..VISIBLE {
+        let scroll_thumb = has_scroll && slot >= thumb_start && slot < thumb_start + thumb_len;
         let Some(&o) = list.get(top + slot) else {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
         };
         let opt = &s.opts[o];
         let selected = top + slot == at;
+        let editing = selected && opt.env.is_none() && s.menu.edit.is_some();
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = Vec::with_capacity(4);
         if selected {
@@ -629,10 +640,13 @@ fn show(s: &State) {
             }
         }
         rows.push(row(
-            if selected {
-                Band::Selected
-            } else {
-                Band::Plain
+            Band::Option {
+                selected,
+                editing,
+                val_col: VALUE_AT,
+                val_end: WHEN_AT - 1,
+                scroll_track: has_scroll,
+                scroll_thumb,
             },
             spans,
         ));
@@ -642,7 +656,7 @@ fn show(s: &State) {
     let mut about = selected.map_or_else(Vec::new, |o| wrap(setting_about(o.def), (COLUMNS - 2) as usize));
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+        rows.push(row(Band::Card, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
@@ -671,14 +685,14 @@ fn show(s: &State) {
     let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
     for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
+        rows.push(row(Band::Card, vec![span(1, line, effect_tone)]));
     }
     let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    rows.push(row(Band::Card, vec![span(1, line, Tone::Later)]));
     if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
         let last = rows.len() - 1;
         rows[last] = row(
-            Band::Plain,
+            Band::Card,
             vec![span(
                 1,
                 larp_core::i18n::text("menu.status.no_hooks"),

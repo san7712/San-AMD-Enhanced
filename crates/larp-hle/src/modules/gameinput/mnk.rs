@@ -325,6 +325,10 @@ const BUTTON_NAMES: &[(&str, u32)] = &[
     ("crouch", LEFT_STICK),
     ("RS", RIGHT_STICK),
     ("look_behind", RIGHT_STICK),
+    ("Focus", LEFT_STICK | RIGHT_STICK),
+    ("l3_r3", LEFT_STICK | RIGHT_STICK),
+    ("l3r3", LEFT_STICK | RIGHT_STICK),
+    ("special_ability", LEFT_STICK | RIGHT_STICK),
     ("Menu", MENU),
     ("start", MENU),
     ("pause", MENU),
@@ -392,6 +396,7 @@ LB = Tab
 RB = Q
 LS = Ctrl
 RS = Mouse3
+Focus = CapsLock
 Menu = Esc
 View = V
 DpadUp = Up
@@ -1241,5 +1246,18 @@ mod tests {
         // Alt+Tab must not leak Tab (LB) into gameplay.
         let pad_alt_tab = stand_in_pad_with(&held(&[0xA4, 0x09]), &b, VehicleSeat::None, 0, 0);
         assert_eq!(pad_alt_tab.buttons, 0);
+    }
+
+    #[test]
+    fn focus_chord_sets_left_and_right_stick_simultaneously() {
+        let b = parse("Focus = CapsLock\n").unwrap();
+        let pad = stand_in_pad_with(&held(&[0x14]), &b, VehicleSeat::None, 0, 0);
+        assert_eq!(pad.buttons, LEFT_STICK | RIGHT_STICK);
+
+        let b_only = bound_only_pad(&held(&[0x14]), &b, false, 0, 0);
+        assert_eq!(b_only.buttons, LEFT_STICK | RIGHT_STICK);
+
+        let driving = stand_in_pad_with(&held(&[0x14]), &b, VehicleSeat::Driver, 0, 0);
+        assert_eq!(driving.buttons, LEFT_STICK | RIGHT_STICK);
     }
 }

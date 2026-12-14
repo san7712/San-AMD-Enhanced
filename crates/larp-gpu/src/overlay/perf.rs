@@ -288,7 +288,7 @@ mod sampler {
         let vram_spilling =
             input.vram_target > 0 && input.shared_used >= TWO_GIB && input.vram_used >= input.vram_target;
         if vram_over_budget || vram_high_stage || vram_spilling {
-            return ("VRAM!", Tone::Rgb([255, 107, 107]));
+            return ("VRAM!", Tone::Rgb(crate::overlay::ERR_RED));
         }
         if input.pipelines_making > 0 {
             return ("Shaders", Tone::Fixed);
@@ -449,7 +449,10 @@ mod sampler {
             Some((maker, rest)) if larp_core::i18n::display_width(name) > room && matches!(maker, "AMD" | "Intel" | "NVIDIA") => rest,
             _ => name,
         };
-        pair(name, Tone::Text, value, Tone::Value)
+        Row {
+            band: Band::Card,
+            spans: vec![span(0, name, Tone::Text), right(value, Tone::Value)],
+        }
     }
 
     /// A name as a processor's brand string or a card's driver gives it,
@@ -626,13 +629,13 @@ mod sampler {
 
     /// The rate frame generation presents at, in the head; and ray tracing,
     /// the layer's upscaler and frame generation while they run (`OkGreen` #3DD68C).
-    const GENERATED: [u8; 3] = [61, 214, 140];
+    const GENERATED: [u8; 3] = crate::overlay::OK_GREEN;
 
     /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
-    /// together, and the card's memory no pool names.
-    const FREE: [u8; 3] = [112, 132, 162];
-    const OTHER: [u8; 3] = [136, 140, 150];
-    const UNNAMED: [u8; 3] = [84, 92, 110];
+    /// together, and the card's memory no pool names (aligned to SanLauncher slate tones).
+    const FREE: [u8; 3] = crate::overlay::SCROLL_THUMB_HOVER;
+    const OTHER: [u8; 3] = crate::overlay::FG_SECONDARY;
+    const UNNAMED: [u8; 3] = crate::overlay::BORDER_STRONG;
 
     /// A pool with less than this on the card has no row of its own.
     const ROW_LEAST: u64 = 64 << 20;
@@ -829,7 +832,7 @@ mod sampler {
                     rows.push(line("CPU", "--", Tone::Dim));
                 }
                 if let Some(g) = groups {
-                    let vram_tone = if g[0][1] > g[0][0] { Tone::Rgb([255, 107, 107]) } else { Tone::Value };
+                    let vram_tone = if g[0][1] > g[0][0] { Tone::Rgb(crate::overlay::ERR_RED) } else { Tone::Value };
                     rows.push(line("VRAM", format!("{:.1} / {:.1} GB", gb(g[0][1]), gb(g[0][0])), vram_tone));
                 }
                 rows.push(Row { band: Band::Rule, spans: Vec::new() });
@@ -862,7 +865,10 @@ mod sampler {
             rows.push(device(cpu_name(), format!("{:.1} GB  {frame_time}", gb(commit))));
             if let Some((load, used, installed)) = ram() {
                 let total = format!("{:.0} GB RAM", gb(installed));
-                rows.push(pair(&total, Tone::Text, format!("{load}%  {:.1} GB", gb(used)), Tone::Value));
+                rows.push(Row {
+                    band: Band::Card,
+                    spans: vec![span(0, &total, Tone::Dim), right(format!("{load}%  {:.1} GB", gb(used)), Tone::Value)],
+                });
             }
             if let Some(name) = gpu_name() {
                 let figures = [
@@ -888,7 +894,13 @@ mod sampler {
                 .times
                 .iter()
                 .map(|&ms| {
-                    let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Value };
+                    let tone = if ms > 2.5 * median {
+                        Tone::Rgb(crate::overlay::ERR_RED)
+                    } else if ms > 1.5 * median {
+                        Tone::Fixed
+                    } else {
+                        Tone::Now
+                    };
                     ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
                 })
                 .collect();
@@ -914,7 +926,7 @@ mod sampler {
             }
             rows.push(line("Commit", format!("{:.1} GB", gb(commit)), Tone::Value));
             if let (Some(g), Some(target)) = (groups, target) {
-                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Rgb([255, 107, 107]) } else { Tone::Value };
+                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Rgb(crate::overlay::ERR_RED) } else { Tone::Value };
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
                 memory(&mut rows, g[0][0], g[0][1]);
                 if g[1][1] >= 1 << 29 {
