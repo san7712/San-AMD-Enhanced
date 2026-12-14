@@ -6,9 +6,17 @@ A beginner-friendly **Xbox Series X|S → Windows 10/11 x64 Direct3D 12 translat
 
 ---
 
-## v1.3.1 Release Highlights
+## v1.4.0 Release Highlights
 
-`v1.3.1` rolls up every CPU, GPU, D3D12, VRAM, upscaler, overlay, launcher, and input breakthrough shipped since `v1.1.0` (including the `v1.2.0` Vice City CPU/RT overhaul and the `v1.3` milestone) into one polished release. See [`RELEASE_NOTES_v1.3.1.md`](RELEASE_NOTES_v1.3.1.md) for the complete changelog.
+`v1.4.0` preserves `v1.3.1`'s full 4K console-accurate lighting, GI, ray tracing, and performance stack (see [`RELEASE_NOTES_v1.3.1.md`](RELEASE_NOTES_v1.3.1.md)) while adding startup stability, unified overlay theming, and built-in VISE Mod Menu support:
+
+- **XeSS Frame Generation Launch Crash Fix:** Resolved the `libxess_fg.dll` (`0xC0000005`) startup access violation by skipping the XeSS FG hook when disabled and fixing swapchain `BufferCount` and lifetime handling.
+- **Integrated VISE Mod Menu (Remodeled 4K UI):** Added a **VISE Mod Menu** toggle in `SanLauncher`'s **Start** tab (OFF by default via `xinput1_4.dll.disabled`), remodeled the VISE logo and layout for crisp 4K rendering in `SanLauncher`'s Obsidian & Crimson palette, bound VISE to **F7**, remapped `larp`'s First-Person View toggle to **F8**, and disabled `vise-mnk.asi` by default.
+- **Unified Overlay Theme (`F9`, `F10`, and Pipeline Toast):** Applied `SanLauncher`'s Obsidian / Crimson / Rose / Silver palette across the **F9 Performance** overlay, **F10 Settings** menu, and **Compiling pipelines** progress toast.
+- **F10 Layout & Text Overlap Fixes:** Rebalanced F10 column gutters, enforced row ellipsis clipping, and shortened verbose default labels (`default (auto)`).
+- **Inputs — `Focus (L3 + R3)`:** Added the `Focus (L3 + R3)` chord binding to `larp` and `SanLauncher`'s Inputs tab (default: `CapsLock`).
+
+### Preserved v1.3.1 Core Stack
 
 - **CPU, GPU & D3D12 Performance Stack:** RAGE 9 `rage_opt` + 4-way subrender split with deadlock-proof FIFO reservation (`>=2` workers), `WaitOnAddress` native fence waits, adaptive `sendprep` splitting (`min_weight = 64`), `coalesce_sends` graphics prelude batching, GPU compute BC texture detiling, DirectStorage `inflate_cache`, 3-level lock-free pagetable, parallel RT BLAS/TLAS builds, and Enhanced Barrier dedup/subsumption — built with deterministic Fat LTO (`x86-64-v3`).
 - **Tiered VRAM Engineering (8 GB → 24 GB+):** Small host-copy 4-to-1 heap packing on `<10 GiB` AMD GPUs, alias-pool sharing on `<12 GiB` GPUs (reclaiming ~600–1,170 MiB VRAM), automatic Dynamic VRAM Governor on `<=10.5 GiB` cards, 64 MiB mip reaper budget, and RX 9070 XT `0x887A0006` hang fixes (`split_join` + 5-hash `DEFAULT_NO_LIVE_QUADS`).
@@ -29,9 +37,11 @@ A beginner-friendly **Xbox Series X|S → Windows 10/11 x64 Direct3D 12 translat
 ### In-Game Hotkeys & Overlays
 | Key / Input | Action |
 |---|---|
+| **F7** | Open / close the **VISE Mod Menu** when enabled via the Launcher **Start** tab (OFF by default). |
+| **F8** | Toggle First-Person View (remapped from `F7` to avoid conflicts with VISE). |
 | **F9** | Cycle performance overlay: **Off → Compact → Detailed → Off** (zero overhead when hidden; 4 Hz refresh when shown). |
 | **F10** | Open / close the in-game settings menu (supports **mouse click**, **right-click**, **scroll wheel**, keyboard, and controller). |
-| **Mouse 4 / 5 & Wheel** | Bindable directly in the Launcher **Input** tab visual keybinder. |
+| **CapsLock / Mouse 4 / 5 & Wheel** | Default **Focus (L3 + R3)** chord (`CapsLock`) and mouse bindings; customizable in the Launcher **Input** tab visual keybinder. |
 
 ---
 
@@ -50,7 +60,7 @@ A beginner-friendly **Xbox Series X|S → Windows 10/11 x64 Direct3D 12 translat
 ## 3. Quick Start
 
 1. **Download & Install**
-   - Grab **`San-AMD-Enhanced-1.3.1-Setup.exe`** *(or **`San-AMD-Enhanced-1.3.1-Portable.zip`**)* from [**Releases**](https://github.com/san7712/San-AMD-Enhanced/releases).
+   - Grab **`San-AMD-Enhanced-1.4.0-Setup.exe`** *(or **`San-AMD-Enhanced-1.4.0-Portable.zip`**)* from [**Releases**](https://github.com/san7712/San-AMD-Enhanced/releases).
    - Run `Setup.exe` (no admin rights needed) and launch **San AMD-Enhanced**.
 2. **Select Your Game Folder (`Setup` Tab)**
    - Click **Select Game Folder** and point to the root folder containing your legally obtained unpacked Xbox files (`game_scarlett_master.exe` is found automatically).
@@ -107,3 +117,4 @@ $wpf = "$fw\WPF"
   - SDL3 (`libsdl-org/SDL`)
   - AMD FidelityFX SDK (`GPUOpen-LibrariesAndSDKs/FidelityFX-SDK`)
   - Intel XeSS SDK (`v3.0.2`, downloaded on-demand by the user into `bin\xess\`)
+  - [VISE](https://github.com/letilav0/VISE) by `letilav0` (MIT License — included as `bin\LICENSE-VISE.txt`)

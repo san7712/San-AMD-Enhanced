@@ -3,6 +3,23 @@
 Changes of this fork (`san7712/San-AMD-Enhanced`, upstream `llama-spec/larp-amd-enhanced` / `iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.4.0] - 2026-12-14
+
+### Added
+- **Integrated VISE Mod Menu (4K Obsidian & Crimson UI):**
+  - Added a **VISE Mod Menu** toggle to `SanLauncher`'s **Start** tab (OFF by default via `xinput1_4.dll.disabled` for clean vanilla launches).
+  - Remodeled the VISE menu layout and logo for crisp native 4K HiDPI rendering matching `SanLauncher`'s Obsidian & Crimson palette, with `vise-mnk.asi` disabled by default.
+  - Bound the VISE Mod Menu to **F7** in-game and included VISE's MIT license (`bin\LICENSE-VISE.txt`).
+- **Inputs — `Focus (L3 + R3)` Binding:** Added the `Focus (L3 + R3)` controller chord binding to `larp`'s KBM backend and `SanLauncher`'s Inputs tab (default: `CapsLock`).
+
+### Changed
+- **Unified Overlay Theme (`F9`, `F10`, and Pipeline Toast):** Unified colors across the **F9 Performance** overlay, **F10 Settings** menu, and **Compiling pipelines** progress toast with `SanLauncher`'s Obsidian / Crimson / Rose / Silver palette.
+- **First-Person Mod Hotkey Remap:** Remapped `larp`'s First-Person View toggle from `F7` to **F8** to eliminate hotkey conflicts with the VISE Mod Menu (`F10` remains `larp` Settings).
+
+### Fixed
+- **XeSS Frame Generation Launch Crash:** Fixed the `libxess_fg.dll` (`0xC0000005`) startup access violation by skipping the XeSS FG hook when disabled and fixing swapchain `BufferCount` and lifetime handling.
+- **F10 Layout & Text Overlap:** Rebalanced F10 column spacing with dedicated gutters, enforced ellipsis clipping on rows, and shortened verbose default labels (e.g., `Borderless fullscreen` -> `default (auto)`).
+
 ## [1.1.0] - 2026-12-12
 
 ### Added
