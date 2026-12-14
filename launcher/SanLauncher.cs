@@ -247,6 +247,7 @@ public class SanLauncherWindow : Window
     private bool disableWatchdog = false;
     private bool silentAdvisor = false;
     private bool skipIntro = false;
+    private bool viseModMenu = false;
     private bool autoCheckUpdates = true;
     private bool hardwareGuardrailWarned = false;
     private bool weatherFixSaveBackedUp = false;
@@ -619,6 +620,7 @@ public class SanLauncherWindow : Window
     private TextBlock lblPlayWarmupStatus;
     private TextBlock lblPlayWarmupEta;
     private CheckBox chkPlaySkipIntro;
+    private CheckBox chkPlayViseMenu;
     private long? cachedCacheMb = null;
     private bool cacheScanRunning = false;
 
@@ -3906,6 +3908,13 @@ public class SanLauncherWindow : Window
         quickMetaRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         quickMetaRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
+        WrapPanel quickTogglesWrap = new WrapPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
         StackPanel skipIntroRow = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -3931,7 +3940,66 @@ public class SanLauncherWindow : Window
         lblSkipIntro.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
         lblSkipIntro.MouseLeftButtonUp += delegate { chkPlaySkipIntro.IsChecked = !(chkPlaySkipIntro.IsChecked == true); };
         skipIntroRow.Children.Add(lblSkipIntro);
-        quickMetaRow.Children.Add(skipIntroRow);
+        quickTogglesWrap.Children.Add(skipIntroRow);
+
+        StackPanel viseMenuRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 16, 0),
+            ToolTip = "Enable VISE Mod Menu overlay (In-game: F7; F10 remains larp settings)."
+        };
+        ToolTipService.SetInitialShowDelay(viseMenuRow, 150);
+        chkPlayViseMenu = MakeSwitch(viseModMenu);
+        chkPlayViseMenu.Checked += delegate
+        {
+            if (!suppressSync)
+            {
+                viseModMenu = true;
+                SaveLauncherConfig();
+                ApplyViseRuntimeState(System.IO.Path.Combine(baseDir, "bin"), false);
+                RefreshAll();
+            }
+        };
+        chkPlayViseMenu.Unchecked += delegate
+        {
+            if (!suppressSync)
+            {
+                viseModMenu = false;
+                SaveLauncherConfig();
+                ApplyViseRuntimeState(System.IO.Path.Combine(baseDir, "bin"), false);
+                RefreshAll();
+            }
+        };
+        viseMenuRow.Children.Add(chkPlayViseMenu);
+        StackPanel viseLabelStack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(9, 0, 0, 0),
+            Cursor = Cursors.Hand
+        };
+        TextBlock lblViseMenu = new TextBlock
+        {
+            Text = "VISE Mod Menu",
+            FontSize = 12.5,
+            FontWeight = FontWeights.Medium
+        };
+        lblViseMenu.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        TextBlock lblViseMenuSub = new TextBlock
+        {
+            Text = "In-game: F7",
+            FontSize = 10.5
+        };
+        lblViseMenuSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+        viseLabelStack.Children.Add(lblViseMenu);
+        viseLabelStack.Children.Add(lblViseMenuSub);
+        viseLabelStack.MouseLeftButtonUp += delegate { chkPlayViseMenu.IsChecked = !(chkPlayViseMenu.IsChecked == true); };
+        viseMenuRow.Children.Add(viseLabelStack);
+        quickTogglesWrap.Children.Add(viseMenuRow);
+
+        quickMetaRow.Children.Add(quickTogglesWrap);
 
         lblPlaySummary = new TextBlock
         {
@@ -5610,6 +5678,8 @@ public class SanLauncherWindow : Window
                 chkAutoUpdates.IsChecked = autoCheckUpdates;
             if (chkPlaySkipIntro != null)
                 chkPlaySkipIntro.IsChecked = skipIntro;
+            if (chkPlayViseMenu != null)
+                chkPlayViseMenu.IsChecked = viseModMenu;
             if (chkSettingsSkipIntro != null)
                 chkSettingsSkipIntro.IsChecked = skipIntro;
             if (cmbSettingsTheme != null)
@@ -6779,6 +6849,7 @@ public class SanLauncherWindow : Window
             }
             SaveLauncherConfig();
             SaveSettingsIni();
+            ApplyViseRuntimeState(binDir, true);
         }
         catch (Exception ex)
         {
@@ -7455,6 +7526,61 @@ public class SanLauncherWindow : Window
             : "Game folder not configured yet \u2014 click to open Setup";
     }
 
+    private void ApplyViseRuntimeState(string binDir, bool throwOnError)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(binDir) || !Directory.Exists(binDir)) return;
+            string xinputActive = System.IO.Path.Combine(binDir, "xinput1_4.dll");
+            string xinputDisabled = System.IO.Path.Combine(binDir, "xinput1_4.dll.disabled");
+            string pluginsDir = System.IO.Path.Combine(binDir, "plugins");
+
+            if (viseModMenu)
+            {
+                if (!File.Exists(xinputActive) && File.Exists(xinputDisabled))
+                {
+                    File.Move(xinputDisabled, xinputActive);
+                }
+                string mnkActive = System.IO.Path.Combine(pluginsDir, "vise-mnk.asi");
+                if (File.Exists(mnkActive))
+                {
+                    string mnkDisabledDir = System.IO.Path.Combine(pluginsDir, "disabled");
+                    Directory.CreateDirectory(mnkDisabledDir);
+                    string mnkDisabled = System.IO.Path.Combine(mnkDisabledDir, "vise-mnk.asi");
+                    if (File.Exists(mnkDisabled)) File.Delete(mnkDisabled);
+                    File.Move(mnkActive, mnkDisabled);
+                }
+                string viseIni = System.IO.Path.Combine(binDir, "vise.ini");
+                if (!File.Exists(viseIni))
+                {
+                    File.WriteAllText(viseIni,
+                        "[vise]\r\ntick_hz = 60\r\nlog_level = info\r\nenable_luau_watch = true\r\n",
+                        new UTF8Encoding(false));
+                }
+                Directory.CreateDirectory(pluginsDir);
+                string menuSettingsPath = System.IO.Path.Combine(pluginsDir, "vise-menu-settings.json");
+                if (!File.Exists(menuSettingsPath))
+                {
+                    File.WriteAllText(menuSettingsPath,
+                        "{\n  \"ui\": {\n    \"theme\": 5,\n    \"toggle_vk\": 118\n  }\n}\n",
+                        new UTF8Encoding(false));
+                }
+            }
+            else
+            {
+                if (File.Exists(xinputActive))
+                {
+                    if (File.Exists(xinputDisabled)) File.Delete(xinputDisabled);
+                    File.Move(xinputActive, xinputDisabled);
+                }
+            }
+        }
+        catch
+        {
+            if (throwOnError) throw;
+        }
+    }
+
     private void LaunchGame()
     {
         if (isLaunchingGame) return;
@@ -7571,6 +7697,7 @@ public class SanLauncherWindow : Window
             }
             SaveLauncherConfig();
             SaveSettingsIni();
+            ApplyViseRuntimeState(binDir, true);
         }
         catch (Exception ex)
         {
@@ -9427,6 +9554,7 @@ public class SanLauncherWindow : Window
                 "disable_watchdog=" + (disableWatchdog ? "1" : "0"),
                 "silent_advisor=" + (silentAdvisor ? "1" : "0"),
                 "skip_intro=" + (skipIntro ? "1" : "0"),
+                "vise_mod_menu=" + (viseModMenu ? "1" : "0"),
                 "auto_check_updates=" + (autoCheckUpdates ? "1" : "0"),
                 "hw_guardrail_warned=" + (hardwareGuardrailWarned ? "1" : "0"),
                 "weather_fix_save_backed_up=" + (weatherFixSaveBackedUp ? "1" : "0")
@@ -9524,6 +9652,7 @@ public class SanLauncherWindow : Window
                 else if (k == "disable_watchdog") disableWatchdog = (v == "1");
                 else if (k == "silent_advisor") silentAdvisor = (v == "1");
                 else if (k == "skip_intro") skipIntro = (v == "1");
+                else if (k == "vise_mod_menu") viseModMenu = (v == "1");
                 else if (k == "auto_check_updates") autoCheckUpdates = (v != "0");
                 else if (k == "hw_guardrail_warned") hardwareGuardrailWarned = (v == "1");
                 else if (k == "weather_fix_save_backed_up") weatherFixSaveBackedUp = (v == "1");
