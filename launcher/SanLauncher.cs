@@ -248,6 +248,7 @@ public class SanLauncherWindow : Window
     private bool silentAdvisor = false;
     private bool skipIntro = false;
     private bool viseModMenu = false;
+    private bool spotifyRadio = false;
     private bool depthOfField = true;
     private bool ultimatePack = false;
     private bool viceCityPack = false;
@@ -624,6 +625,7 @@ public class SanLauncherWindow : Window
     private TextBlock lblPlayWarmupEta;
     private CheckBox chkPlaySkipIntro;
     private CheckBox chkPlayViseMenu;
+    private CheckBox chkPlaySpotifyRadio;
     private long? cachedCacheMb = null;
     private bool cacheScanRunning = false;
 
@@ -836,6 +838,13 @@ public class SanLauncherWindow : Window
         new F10Option("untested", "tex_lod_scale_slod4", "Textures", "Texture Distance, Far 4", new string[] { "default", "8", "16", "24", "32", "48", "64", "128" })
     };
 
+    private SanLauncherWindow(bool headlessSync)
+    {
+        baseDir = AppDomain.CurrentDomain.BaseDirectory;
+        cfgPath = System.IO.Path.Combine(baseDir, "launcher.cfg");
+        LoadLauncherConfig();
+    }
+
     public SanLauncherWindow()
     {
         baseDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -844,6 +853,8 @@ public class SanLauncherWindow : Window
 
         DetectSystemMemory();
         LoadLauncherConfig();
+        ApplyViseRuntimeState(System.IO.Path.Combine(baseDir, "bin"), false);
+        ApplySpotifyRadioRuntimeState(baseDir, false);
         DetectGpuHardware();
         AutoValidateOrLocateGameExe();
         LoadSettingsIni();
@@ -4003,6 +4014,63 @@ public class SanLauncherWindow : Window
         viseMenuRow.Children.Add(viseLabelStack);
         quickTogglesWrap.Children.Add(viseMenuRow);
 
+        StackPanel spotifyRadioRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 16, 0),
+            ToolTip = "Enable GTA VI Spotify Radio station (requires Spotify Desktop app + Windows 11). Radio wheel: select Spotify; D-pad Left + X/B (or Square/Circle) skips tracks."
+        };
+        ToolTipService.SetInitialShowDelay(spotifyRadioRow, 150);
+        chkPlaySpotifyRadio = MakeSwitch(spotifyRadio);
+        chkPlaySpotifyRadio.Checked += delegate
+        {
+            if (!suppressSync)
+            {
+                spotifyRadio = true;
+                SaveLauncherConfig();
+                ApplySpotifyRadioRuntimeState(baseDir, false);
+                RefreshAll();
+            }
+        };
+        chkPlaySpotifyRadio.Unchecked += delegate
+        {
+            if (!suppressSync)
+            {
+                spotifyRadio = false;
+                SaveLauncherConfig();
+                ApplySpotifyRadioRuntimeState(baseDir, false);
+                RefreshAll();
+            }
+        };
+        spotifyRadioRow.Children.Add(chkPlaySpotifyRadio);
+        StackPanel spotifyLabelStack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(9, 0, 0, 0),
+            Cursor = Cursors.Hand
+        };
+        TextBlock lblSpotifyRadio = new TextBlock
+        {
+            Text = "Spotify Radio",
+            FontSize = 12.5,
+            FontWeight = FontWeights.Medium
+        };
+        lblSpotifyRadio.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        TextBlock lblSpotifyRadioSub = new TextBlock
+        {
+            Text = "Wheel: Spotify (Win11)",
+            FontSize = 10.5
+        };
+        lblSpotifyRadioSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+        spotifyLabelStack.Children.Add(lblSpotifyRadio);
+        spotifyLabelStack.Children.Add(lblSpotifyRadioSub);
+        spotifyLabelStack.MouseLeftButtonUp += delegate { chkPlaySpotifyRadio.IsChecked = !(chkPlaySpotifyRadio.IsChecked == true); };
+        spotifyRadioRow.Children.Add(spotifyLabelStack);
+        quickTogglesWrap.Children.Add(spotifyRadioRow);
+
         quickMetaRow.Children.Add(quickTogglesWrap);
 
         lblPlaySummary = new TextBlock
@@ -5711,6 +5779,8 @@ public class SanLauncherWindow : Window
                 chkPlaySkipIntro.IsChecked = skipIntro;
             if (chkPlayViseMenu != null)
                 chkPlayViseMenu.IsChecked = viseModMenu;
+            if (chkPlaySpotifyRadio != null)
+                chkPlaySpotifyRadio.IsChecked = spotifyRadio;
             if (chkSettingsSkipIntro != null)
                 chkSettingsSkipIntro.IsChecked = skipIntro;
             if (cmbSettingsTheme != null)
@@ -6881,6 +6951,7 @@ public class SanLauncherWindow : Window
             SaveLauncherConfig();
             SaveSettingsIni();
             ApplyViseRuntimeState(binDir, true);
+            ApplySpotifyRadioRuntimeState(baseDir, true);
         }
         catch (Exception ex)
         {
@@ -7612,6 +7683,42 @@ public class SanLauncherWindow : Window
         }
     }
 
+    private void ApplySpotifyRadioRuntimeState(string rootDir, bool throwOnError)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(rootDir)) return;
+            string modsDir = System.IO.Path.Combine(rootDir, "mods");
+            if (!Directory.Exists(modsDir)) return;
+            string radioActive = System.IO.Path.Combine(modsDir, "vi_radio.asi");
+            string radioDisabled = System.IO.Path.Combine(modsDir, "vi_radio.asi.disabled");
+
+            if (spotifyRadio)
+            {
+                if (!File.Exists(radioActive) && File.Exists(radioDisabled))
+                {
+                    File.Move(radioDisabled, radioActive);
+                }
+                else if (File.Exists(radioActive) && File.Exists(radioDisabled))
+                {
+                    File.Delete(radioDisabled);
+                }
+            }
+            else
+            {
+                if (File.Exists(radioActive))
+                {
+                    if (File.Exists(radioDisabled)) File.Delete(radioDisabled);
+                    File.Move(radioActive, radioDisabled);
+                }
+            }
+        }
+        catch
+        {
+            if (throwOnError) throw;
+        }
+    }
+
     private void LaunchGame()
     {
         if (isLaunchingGame) return;
@@ -7729,6 +7836,7 @@ public class SanLauncherWindow : Window
             SaveLauncherConfig();
             SaveSettingsIni();
             ApplyViseRuntimeState(binDir, true);
+            ApplySpotifyRadioRuntimeState(baseDir, true);
         }
         catch (Exception ex)
         {
@@ -9607,6 +9715,7 @@ public class SanLauncherWindow : Window
                 "silent_advisor=" + (silentAdvisor ? "1" : "0"),
                 "skip_intro=" + (skipIntro ? "1" : "0"),
                 "vise_mod_menu=" + (viseModMenu ? "1" : "0"),
+                "spotify_radio=" + (spotifyRadio ? "1" : "0"),
                 "depth_of_field=" + (depthOfField ? "1" : "0"),
                 "ultimate_pack=" + (ultimatePack ? "1" : "0"),
                 "vice_city_pack=" + (viceCityPack ? "1" : "0"),
@@ -9708,6 +9817,7 @@ public class SanLauncherWindow : Window
                 else if (k == "silent_advisor") silentAdvisor = (v == "1");
                 else if (k == "skip_intro") skipIntro = (v == "1");
                 else if (k == "vise_mod_menu") viseModMenu = (v == "1");
+                else if (k == "spotify_radio") spotifyRadio = (v == "1");
                 else if (k == "depth_of_field") depthOfField = (v != "0");
                 else if (k == "ultimate_pack") ultimatePack = (v == "1");
                 else if (k == "vice_city_pack") viceCityPack = (v == "1");
@@ -10594,8 +10704,16 @@ public class SanLauncherWindow : Window
     }
 
     [STAThread]
-    public static void Main()
+    public static void Main(string[] args)
     {
+        if (args != null && args.Length > 0 && string.Equals(args[0], "--sync-mods", StringComparison.OrdinalIgnoreCase))
+        {
+            string root = AppDomain.CurrentDomain.BaseDirectory;
+            SanLauncherWindow syncHelper = new SanLauncherWindow(true);
+            syncHelper.ApplyViseRuntimeState(System.IO.Path.Combine(root, "bin"), true);
+            syncHelper.ApplySpotifyRadioRuntimeState(root, true);
+            return;
+        }
         EnablePerMonitorDpi();
         try
         {

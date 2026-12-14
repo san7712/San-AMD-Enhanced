@@ -128,6 +128,10 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$stage\locales" | Out-Null
             Copy-Item "locales\*" "$stage\locales\" -Recurse -Force
           }
+          if (Test-Path "launcher\mods") {
+            New-Item -ItemType Directory -Force -Path "$stage\mods" | Out-Null
+            Copy-Item "launcher\mods\*" "$stage\mods\" -Recurse -Force
+          }
           Copy-Item "README.md" "$stage\README.md" -Force
           Copy-Item "LICENSE" "$stage\LICENSE" -Force
           [System.IO.File]::WriteAllText("$PWD\$stage\version.txt", "$ver", (New-Object System.Text.UTF8Encoding($false)))
