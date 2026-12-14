@@ -340,8 +340,9 @@ pub const SWITCH_TRACK_OFF: [u8; 3] = [37, 45, 61];   // SwitchTrackOff #252D3D
 pub const SCROLL_TRACK: [u8; 3] = [15, 19, 27];       // ScrollTrack #0F131B
 pub const SCROLL_THUMB: [u8; 3] = [46, 55, 72];       // ScrollThumb #2E3748
 pub const SCROLL_THUMB_HOVER: [u8; 3] = [67, 80, 104]; // ScrollThumbHover #435068
-pub const OK_GREEN: [u8; 3] = [61, 214, 140];         // OkGreen #3DD68C
-pub const WARN_AMBER: [u8; 3] = [245, 185, 66];       // WarnAmber #F5B942
+pub const FG_SILVER: [u8; 3] = [214, 220, 230];       // Crisp silver-white status text
+pub const ROSE_MID: [u8; 3] = [242, 139, 144];        // Soft rose (moderate spikes)
+pub const ROSE_SOFT: [u8; 3] = [248, 198, 200];       // Soft rose-white (overridden values / notes)
 pub const ERR_RED: [u8; 3] = [255, 107, 107];         // ErrRed #FF6B6B
 
 const BACKGROUND: [u8; 3] = BG_APP;
@@ -357,9 +358,9 @@ fn tone(tone: Tone) -> [u8; 3] {
         Tone::Text => FG_PRIMARY,
         Tone::Dim => FG_SECONDARY,
         Tone::Value => FG_PRIMARY,
-        Tone::Fixed => WARN_AMBER,
-        Tone::Now => OK_GREEN,
-        Tone::Later => WARN_AMBER,
+        Tone::Fixed => ACCENT,
+        Tone::Now => FG_SILVER,
+        Tone::Later => ACCENT,
         Tone::Rgb(colour) => colour,
     }
 }

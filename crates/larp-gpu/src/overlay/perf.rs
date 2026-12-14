@@ -607,33 +607,33 @@ mod sampler {
         if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
     }
 
-    /// A pool's colour, distinct from the others' on the panel's dark
-    /// ground.
+    /// A pool's colour, in distinct tonal steps strictly within SanLauncher's
+    /// dark obsidian + crimson/rose + silver/slate/charcoal palette.
     fn colour(pool: Pool) -> [u8; 3] {
         match pool {
-            Pool::Streamed => [86, 156, 255],
-            Pool::Textures => [255, 146, 72],
-            Pool::Copies => [96, 206, 124],
-            Pool::FedHeap => [236, 206, 76],
-            Pool::Geometry => [184, 124, 255],
-            Pool::RayTracing => [255, 98, 124],
-            Pool::Bind => [80, 214, 214],
-            Pool::FrameGen => [244, 124, 206],
-            Pool::Sharpen => [140, 232, 176],
-            Pool::Upload => [168, 196, 92],
-            Pool::ReadBack => [204, 164, 126],
-            Pool::Diagnostics => [164, 164, 196],
-            Pool::AliasPool => [226, 232, 120],
+            Pool::Textures => crate::overlay::ACCENT, // vivid crimson #E5484D
+            Pool::Streamed => [194, 88, 96],          // muted rose
+            Pool::FedHeap => [245, 168, 172],         // warm blush
+            Pool::RayTracing => [255, 118, 124],      // bright rose-crimson
+            Pool::Geometry => crate::overlay::FG_PRIMARY, // crisp silver #F3F5F8
+            Pool::Copies => [180, 188, 202],          // cool silver-gray
+            Pool::FrameGen => [216, 132, 140],        // dusty rose
+            Pool::Bind => [142, 152, 170],            // mid slate
+            Pool::Sharpen => [234, 202, 205],         // pale blush
+            Pool::Upload => [118, 128, 146],          // slate gray
+            Pool::ReadBack => [164, 92, 100],         // deep rose
+            Pool::Diagnostics => [94, 104, 122],      // dark slate
+            Pool::AliasPool => [138, 62, 70],         // dark crimson
         }
     }
 
     /// The rate frame generation presents at, in the head; and ray tracing,
-    /// the layer's upscaler and frame generation while they run (`OkGreen` #3DD68C).
-    const GENERATED: [u8; 3] = crate::overlay::OK_GREEN;
+    /// the layer's upscaler and frame generation while they run (soft rose-crimson).
+    const GENERATED: [u8; 3] = crate::overlay::ACCENT_HOV;
 
     /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
-    /// together, and the card's memory no pool names (aligned to SanLauncher slate tones).
-    const FREE: [u8; 3] = crate::overlay::SCROLL_THUMB_HOVER;
+    /// together, and the card's memory no pool names (aligned to SanLauncher slate/charcoal tones).
+    const FREE: [u8; 3] = [70, 80, 98];
     const OTHER: [u8; 3] = crate::overlay::FG_SECONDARY;
     const UNNAMED: [u8; 3] = crate::overlay::BORDER_STRONG;
 
@@ -895,11 +895,11 @@ mod sampler {
                 .iter()
                 .map(|&ms| {
                     let tone = if ms > 2.5 * median {
-                        Tone::Rgb(crate::overlay::ERR_RED)
+                        Tone::Rgb(crate::overlay::ACCENT)
                     } else if ms > 1.5 * median {
-                        Tone::Fixed
+                        Tone::Rgb(crate::overlay::ROSE_MID)
                     } else {
-                        Tone::Now
+                        Tone::Dim
                     };
                     ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
                 })
@@ -968,7 +968,7 @@ mod sampler {
                 rows.push(line(
                     larp_core::i18n::text("perf.compiling"),
                     larp_core::i18n::format("perf.compiling_detail", &[&making, &queued]),
-                    Tone::Fixed,
+                    Tone::Rgb(crate::overlay::ACCENT_HOV),
                 ));
             }
             Panel { columns: COLUMNS, rows }

@@ -1635,13 +1635,16 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
         columns: COLUMNS,
         rows: vec![
             Row {
-                band: Band::Plain,
+                band: Band::Title,
                 spans: vec![
-                    Span { column: 0, text: title.into(), tone: Tone::Text },
+                    Span { column: 0, text: title.into(), tone: Tone::Heading },
                     Span { column: COLUMNS.saturating_sub(count_w), text: count, tone: Tone::Value },
                 ],
             },
-            Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
+            Row {
+                band: Band::Meter { parts: vec![(filled, crate::overlay::ACCENT)], mark: None, thick: 4 },
+                spans: Vec::new(),
+            },
             Row { band: Band::Plain, spans: vec![Span { column: 0, text: HINT.into(), tone: Tone::Dim }] },
         ],
     }

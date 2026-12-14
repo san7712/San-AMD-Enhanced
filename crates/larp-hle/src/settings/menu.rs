@@ -86,12 +86,15 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 
-const COLUMNS: u16 = 76;
+const COLUMNS: u16 = 82;
 /// Options shown at once; the list scrolls past them.
 const VISIBLE: usize = 14;
 const LABEL_AT: u16 = 2;
+const LABEL_W: usize = 30;
 const VALUE_AT: u16 = 34;
-const WHEN_AT: u16 = 60;
+const VALUE_W: usize = 29;
+const WHEN_AT: u16 = 65;
+const WHEN_W: usize = 14;
 /// Rows of the selected option's description.
 const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
@@ -503,6 +506,44 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// Clips `text` so its display width is at most `max_cols`, appending `...` when truncated.
+fn fit_ellipsis(text: &str, max_cols: usize) -> String {
+    if larp_core::i18n::display_width(text) <= max_cols {
+        return text.to_owned();
+    }
+    if max_cols <= 3 {
+        let mut used = 0usize;
+        return text
+            .chars()
+            .take_while(|&c| {
+                let cw = larp_core::i18n::char_width(c);
+                if used + cw <= max_cols {
+                    used += cw;
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect();
+    }
+    let limit = max_cols - 3;
+    let mut used = 0usize;
+    let mut out: String = text
+        .chars()
+        .take_while(|&c| {
+            let cw = larp_core::i18n::char_width(c);
+            if used + cw <= limit {
+                used += cw;
+                true
+            } else {
+                false
+            }
+        })
+        .collect();
+    out.push_str("...");
+    out
+}
+
 fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
     Span {
         column,
@@ -587,11 +628,14 @@ fn show(s: &State) {
         Page::Picture => larp_core::i18n::text("menu.page_about.picture"),
         Page::Untested => larp_core::i18n::text("menu.page_about.untested"),
     };
+    let count = format!("{}/{}", at + 1, list.len());
+    let count_col = (COLUMNS - 2).saturating_sub(larp_core::i18n::display_width(&count) as u16);
+    let about_room = usize::from(count_col).saturating_sub(2);
     rows.push(row(
         Band::Plain,
         vec![
-            span(1, about_page, Tone::Dim),
-            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
+            span(1, fit_ellipsis(about_page, about_room), Tone::Dim),
+            span(count_col, count, Tone::Dim),
         ],
     ));
     rows.push(rule());
@@ -618,25 +662,34 @@ fn show(s: &State) {
         if selected {
             spans.push(span(0, ">", Tone::Rgb(overlay::ACCENT)));
         }
-        spans.push(span(LABEL_AT, setting_label(opt.def), label_tone));
+        spans.push(span(LABEL_AT, fit_ellipsis(setting_label(opt.def), LABEL_W), label_tone));
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(WHEN_AT, larp_core::i18n::text("menu.when.env"), Tone::Fixed));
-            }
-            (None, Some(e)) => {
                 spans.push(span(
                     VALUE_AT,
-                    format!("< {} >", opt.display_text(pick(e))),
-                    Tone::Heading,
+                    fit_ellipsis(text, VALUE_W),
+                    Tone::Rgb(overlay::ROSE_SOFT),
                 ));
+                spans.push(span(
+                    WHEN_AT,
+                    fit_ellipsis(larp_core::i18n::text("menu.when.env"), WHEN_W),
+                    Tone::Rgb(overlay::ACCENT),
+                ));
+            }
+            (None, Some(e)) => {
+                let inner = fit_ellipsis(&opt.display_text(pick(e)), VALUE_W.saturating_sub(4));
+                spans.push(span(VALUE_AT, format!("< {inner} >"), Tone::Heading));
                 let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+                spans.push(span(WHEN_AT, fit_ellipsis(w, WHEN_W), t));
             }
             (None, None) => {
-                spans.push(span(VALUE_AT, opt.display_current(), Tone::Value));
+                spans.push(span(
+                    VALUE_AT,
+                    fit_ellipsis(&opt.display_current(), VALUE_W),
+                    Tone::Value,
+                ));
                 let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+                spans.push(span(WHEN_AT, fit_ellipsis(w, WHEN_W), t));
             }
         }
         rows.push(row(
@@ -662,7 +715,7 @@ fn show(s: &State) {
         Some(o) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
                 larp_core::i18n::format("menu.effect.env", &[&var, text]),
-                Tone::Fixed,
+                Tone::Rgb(overlay::ROSE_SOFT),
                 String::new(),
             ),
             _ => {
@@ -688,7 +741,7 @@ fn show(s: &State) {
         rows.push(row(Band::Card, vec![span(1, line, effect_tone)]));
     }
     let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Card, vec![span(1, line, Tone::Later)]));
+    rows.push(row(Band::Card, vec![span(1, line, Tone::Rgb(overlay::ROSE_SOFT))]));
     if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
         let last = rows.len() - 1;
         rows[last] = row(
@@ -696,7 +749,7 @@ fn show(s: &State) {
             vec![span(
                 1,
                 larp_core::i18n::text("menu.status.no_hooks"),
-                Tone::Fixed,
+                Tone::Rgb(overlay::ACCENT_HOV),
             )],
         );
     }
@@ -809,5 +862,39 @@ mod mouse_tests {
         assert!(drain_mouse(&mut s), "accumulated -120 should step once");
         assert_eq!(s.menu.cursor[0], 1);
         assert_eq!(s.menu.wheel_rem, 0);
+    }
+
+    #[test]
+    fn fit_ellipsis_clips_ascii_and_cjk_with_bounds() {
+        assert_eq!(fit_ellipsis("Settings", 8), "Settings");
+        assert_eq!(fit_ellipsis("Very long option label", 10), "Very lo...");
+        assert_eq!(fit_ellipsis("abc", 3), "abc");
+        assert_eq!(fit_ellipsis("abcd", 3), "abc");
+        assert_eq!(fit_ellipsis("中文测试字符串", 7), "中文...");
+        assert!(larp_core::i18n::display_width(&fit_ellipsis("中文测试字符串", 7)) <= 7);
+    }
+
+    #[test]
+    fn option_columns_never_overlap_across_all_settings() {
+        let s = test_state(Menu::default());
+        for opt in &s.opts {
+            let label = fit_ellipsis(setting_label(opt.def), LABEL_W);
+            let value = fit_ellipsis(&opt.display_current(), VALUE_W);
+            let editing = format!("< {} >", fit_ellipsis(&opt.display_current(), VALUE_W.saturating_sub(4)));
+            let (when_str, _) = when_text(opt.when(true));
+            let when_clipped = fit_ellipsis(when_str, WHEN_W);
+
+            let label_end = usize::from(LABEL_AT) + larp_core::i18n::display_width(&label);
+            let value_end = usize::from(VALUE_AT) + larp_core::i18n::display_width(&value);
+            let edit_end = usize::from(VALUE_AT) + larp_core::i18n::display_width(&editing);
+            let when_end = usize::from(WHEN_AT) + larp_core::i18n::display_width(&when_clipped);
+
+            assert!(label_end + 2 <= usize::from(VALUE_AT), "label collided for {}", opt.def.key);
+            assert!(value_end + 2 <= usize::from(WHEN_AT), "value collided for {}", opt.def.key);
+            assert!(edit_end + 2 <= usize::from(WHEN_AT), "edit value collided for {}", opt.def.key);
+            assert!(when_end <= usize::from(COLUMNS) - 2, "when overflowed for {}", opt.def.key);
+        }
+        let borderless = s.opts.iter().find(|o| o.def.key == "borderless").unwrap();
+        assert_eq!(borderless.display_current(), "default (auto)");
     }
 }
