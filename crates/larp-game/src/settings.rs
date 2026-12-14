@@ -82,6 +82,8 @@ pub enum Target {
     /// The title's lens flares (`larp_hle::screenfx`): 0 left out, 1 as
     /// the title draws them.
     LensFlares,
+    /// Depth of field (`larp_gpu::pipeline`): 0 skipped at runtime, 1 kept (default).
+    DepthOfField,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -117,7 +119,9 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
             Target::WeatherFix => Some("off"),
-            Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+            Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField => {
+                Some("on")
+            }
         }
     }
 
@@ -147,6 +151,7 @@ impl Target {
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::DepthOfField
             | Target::Language => false,
         }
     }
@@ -593,6 +598,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the hook is placed once, before the title starts"),
         env: Some("LARP_WEATHER_FIX"),
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        about: "Runtime toggle for depth-of-field blur passes (default on for stock console fidelity; off skips DoF passes without recompiling shaders).",
+        target: Target::DepthOfField,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_DEPTH_OF_FIELD"),
     },
     Setting {
         key: "vignette",

@@ -995,6 +995,11 @@ fn focused() -> bool {
     hwnd != 0 && unsafe { wm::GetForegroundWindow() } as usize == hwnd
 }
 
+/// Lets go of the mouse capture (used when the world map opens).
+pub(crate) fn release_capture() {
+    apply_capture(false);
+}
+
 /// The window's mouse button messages (the title's thread). Returns true
 /// for a click the title is not to see: the one that takes the mouse back.
 pub(crate) fn on_button(message: u32, wparam: usize) -> bool {
@@ -1153,7 +1158,10 @@ fn mouse_pad(seat: VehicleSeat, b: &Bindings, held: u32) -> PadState {
 /// One poll's stand-in pad from the keys and the mouse; also takes the mouse
 /// or lets it go for what is on the screen.
 pub(super) fn pad(keys: &[KeyState]) -> PadState {
-    let in_menu = mousehook::is_menu_or_paused() || crate::settings::is_open();
+    let map_capture_release =
+        crate::mapmouse::is_map_active() && !crate::mapmouse::wheel_only();
+    let in_menu =
+        mousehook::is_menu_or_paused() || crate::settings::is_open() || map_capture_release;
     apply_capture(USER_WANTS.load(Ordering::Relaxed) && focused() && !in_menu);
     let seat = mousehook::vehicle_seat();
     let b = &*BINDINGS;
@@ -1161,11 +1169,34 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
     let wheel = wheel_press();
     let k = stand_in_pad_with(keys, b, seat, mouse_bits, wheel);
     let m = mouse_pad(seat, b, mouse_bits);
+    let map = crate::mapmouse::pad();
     let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
+    let mut buttons = k.buttons | m.buttons;
+    for (pressed, bit) in [
+        (map.a, A),
+        (map.b, B),
+        (map.x, X),
+        (map.left_shoulder, LEFT_SHOULDER),
+        (map.right_shoulder, RIGHT_SHOULDER),
+    ] {
+        if pressed {
+            buttons |= bit;
+        }
+    }
+    let left_trigger = if map.left_trigger {
+        1.0
+    } else {
+        further(k.left_trigger, m.left_trigger)
+    };
+    let right_trigger = if map.right_trigger {
+        1.0
+    } else {
+        further(k.right_trigger, m.right_trigger)
+    };
     PadState {
-        buttons: k.buttons | m.buttons,
-        left_trigger: further(k.left_trigger, m.left_trigger),
-        right_trigger: further(k.right_trigger, m.right_trigger),
+        buttons,
+        left_trigger,
+        right_trigger,
         left_x: k.left_x,
         left_y: k.left_y,
         right_x: further(k.right_x, m.right_x),

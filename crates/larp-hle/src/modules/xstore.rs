@@ -6,6 +6,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::sync::OnceLock;
 
 use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL};
 use super::xgameruntime::{
@@ -141,18 +142,82 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// Store durable ID for the Ultimate Edition / Ultimate Pack add-on.
+pub const ULTIMATE_PACK_ID: &str = "9PN4LLBR8RCH";
+/// Store durable ID for the Vice City Pack add-on.
+pub const VICE_CITY_PACK_ID: &str = "9PLVSSH8849X";
+
+fn switch_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+fn parse_owned_durables(
+    owned_env: Option<&str>,
+    ultimate_env: Option<&str>,
+    vice_city_env: Option<&str>,
+) -> Vec<String> {
+    let mut ids: Vec<String> = owned_env
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| id.to_ascii_uppercase())
+        .collect();
+    if switch_on(ultimate_env) && !ids.iter().any(|id| id == ULTIMATE_PACK_ID) {
+        ids.push(ULTIMATE_PACK_ID.to_owned());
+    }
+    if switch_on(vice_city_env) && !ids.iter().any(|id| id == VICE_CITY_PACK_ID) {
+        ids.push(VICE_CITY_PACK_ID.to_owned());
+    }
+    ids
+}
+
+fn is_durable_in_list(list: &[String], store_id: &str) -> bool {
+    let trimmed = store_id.trim();
+    !trimmed.is_empty() && list.iter().any(|id| id.eq_ignore_ascii_case(trimmed))
+}
+
+fn owned_durables() -> &'static [String] {
+    static OWNED: OnceLock<Vec<String>> = OnceLock::new();
+    OWNED.get_or_init(|| {
+        let ids = parse_owned_durables(
+            std::env::var("LARP_OWNED").ok().as_deref(),
+            std::env::var("LARP_ULTIMATE_PACK").ok().as_deref(),
+            std::env::var("LARP_VICE_CITY_PACK").ok().as_deref(),
+        );
+        if !ids.is_empty() {
+            tracing::info!(owned = ?ids, "store: owned add-on durables enabled");
+        }
+        ids
+    })
+}
+
+/// Checks whether `store_id` is declared as an owned durable via
+/// `LARP_OWNED`, `LARP_ULTIMATE_PACK`, or `LARP_VICE_CITY_PACK`.
+pub fn is_durable_owned(store_id: &str) -> bool {
+    is_durable_in_list(owned_durables(), store_id)
+}
+
+/// Returns a valid licence when `store_id` is configured as owned; otherwise invalid.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).unwrap_or_default();
+    let owned = is_durable_owned(&id);
+    if owned {
+        tracing::info!(store_id = %id, "store: durable owned");
+    } else {
+        tracing::debug!(store_id = %id, "store: durable not owned");
+    }
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -410,3 +475,27 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_durables_default_empty() {
+        let ids = parse_owned_durables(None, None, None);
+        assert!(ids.is_empty());
+        assert!(!is_durable_in_list(&ids, ULTIMATE_PACK_ID));
+        assert!(!is_durable_in_list(&ids, VICE_CITY_PACK_ID));
+    }
+
+    #[test]
+    fn owned_durables_supports_larp_owned_and_independent_switches() {
+        let ids = parse_owned_durables(Some(" 9pn4llbr8rch "), None, Some("1"));
+        assert!(is_durable_in_list(&ids, ULTIMATE_PACK_ID));
+        assert!(is_durable_in_list(&ids, VICE_CITY_PACK_ID));
+
+        let only_ultimate = parse_owned_durables(None, Some("on"), Some("0"));
+        assert!(is_durable_in_list(&only_ultimate, ULTIMATE_PACK_ID));
+        assert!(!is_durable_in_list(&only_ultimate, VICE_CITY_PACK_ID));
+    }
+}

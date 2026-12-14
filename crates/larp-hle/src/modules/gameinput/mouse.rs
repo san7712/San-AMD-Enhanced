@@ -61,6 +61,7 @@ const PRESSED_SHIFT: u32 = 16;
 /// The held half of [`MOUSE_BUTTONS`].
 const HELD: u32 = (1 << PRESSED_SHIFT) - 1;
 static CAPTURED: AtomicBool = AtomicBool::new(false);
+static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
@@ -507,6 +508,40 @@ pub(crate) fn handle_f10_overlay_message(
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MapRoute {
+    let_go: bool,
+    to_map: bool,
+}
+
+#[cfg(windows)]
+fn map_route(wheel_only: bool, message: u32) -> MapRoute {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if wheel_only {
+        return MapRoute {
+            let_go: false,
+            to_map: message == wm::WM_MOUSEWHEEL,
+        };
+    }
+    let to_map = matches!(
+        message,
+        wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_LBUTTONUP
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_MBUTTONUP
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_MOUSEWHEEL
+    );
+    MapRoute {
+        let_go: true,
+        to_map,
+    }
+}
+
+#[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
@@ -543,13 +578,34 @@ pub fn handle_window_message(
             return dispatch_f10_mouse(hwnd, message, wparam, lparam);
         }
     }
+    if crate::mapmouse::is_map_active() {
+        let route = map_route(crate::mapmouse::wheel_only(), message);
+        if route.let_go && CAPTURED.load(Ordering::Relaxed) {
+            set_capture(hwnd, false);
+            MAP_RELEASED.store(true, Ordering::Relaxed);
+        }
+        if route.to_map {
+            crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+            return false;
+        }
+    } else if MAP_RELEASED.load(Ordering::Relaxed)
+        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+        && !crate::settings::is_open()
+    {
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        set_capture(hwnd, true);
+    }
     match message {
         wm::WM_KILLFOCUS => {
+            MAP_RELEASED.store(false, Ordering::Relaxed);
+            crate::mapmouse::on_focus_lost();
             set_capture(hwnd, false);
             false
         }
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
+                MAP_RELEASED.store(false, Ordering::Relaxed);
+                crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             }
             false
@@ -824,16 +880,35 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         buttons |= RIGHT;
     }
 
-    let left_trigger = if mb & MB_RIGHT != 0 && !is_bound(0x02) {
+    let mut left_trigger = if mb & MB_RIGHT != 0 && !is_bound(0x02) {
         1.0
     } else {
         on_any(&cfg.left_trigger_vks)
     };
-    let right_trigger = if mb & MB_LEFT != 0 && !is_bound(0x01) {
+    let mut right_trigger = if mb & MB_LEFT != 0 && !is_bound(0x01) {
         1.0
     } else {
         on_any(&cfg.right_trigger_vks)
     };
+
+    let map = crate::mapmouse::pad();
+    for (pressed, bit) in [
+        (map.a, A),
+        (map.b, B),
+        (map.x, X),
+        (map.left_shoulder, LEFT_SHOULDER),
+        (map.right_shoulder, RIGHT_SHOULDER),
+    ] {
+        if pressed {
+            buttons |= bit;
+        }
+    }
+    if map.left_trigger {
+        left_trigger = 1.0;
+    }
+    if map.right_trigger {
+        right_trigger = 1.0;
+    }
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;

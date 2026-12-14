@@ -248,6 +248,9 @@ public class SanLauncherWindow : Window
     private bool silentAdvisor = false;
     private bool skipIntro = false;
     private bool viseModMenu = false;
+    private bool depthOfField = true;
+    private bool ultimatePack = false;
+    private bool viceCityPack = false;
     private bool autoCheckUpdates = true;
     private bool hardwareGuardrailWarned = false;
     private bool weatherFixSaveBackedUp = false;
@@ -720,6 +723,7 @@ public class SanLauncherWindow : Window
         new F10Option("picture", "first_person", "Picture", "First-Person View (F8)", OffOn),
         new F10Option("picture", "darner_mouse", "Picture", "Mouse & Keyboard (Darner)", OffOn),
         new F10Option("picture", "weather_fix", "Picture", "Dynamic Weather Fix (Experimental)", OffOn),
+        new F10Option("picture", "depth_of_field", "Picture", "ScreenFX: Depth of Field", OffOn),
         new F10Option("picture", "vignette", "Picture", "ScreenFX: Vignette", OffOn),
         new F10Option("picture", "film_grain", "Picture", "ScreenFX: Film Grain", OffOn),
         new F10Option("picture", "lens_flares", "Picture", "ScreenFX: Lens Flares", OffOn),
@@ -4873,8 +4877,15 @@ public class SanLauncherWindow : Window
                     dispCard.Children.Add(hdrCallout);
                     dispCount++;
                 }
-                if (MatchesFilter(filter, "ScreenFX Film Grain Lens Flares Vignette", "film_grain lens_flares vignette settings.ini", ""))
+                if (MatchesFilter(filter, "ScreenFX Depth of Field Film Grain Lens Flares Vignette", "LARP_DEPTH_OF_FIELD depth_of_field film_grain lens_flares vignette settings.ini", ""))
                 {
+                    bool dofVal = depthOfField && !string.Equals(GetF10Value("depth_of_field"), "off", StringComparison.OrdinalIgnoreCase);
+                    dispCard.Children.Add(MakeTitledToggleRow(
+                        "ScreenFX: Depth of Field",
+                        "Cinematic depth-of-field blur (default On for stock console fidelity; Off skips DoF passes at runtime with zero shader recompiles).",
+                        "LARP_DEPTH_OF_FIELD / settings.ini: depth_of_field",
+                        dofVal,
+                        delegate(bool b) { depthOfField = b; SetF10Value("depth_of_field", b ? "on" : "off"); }));
                     dispCard.Children.Add(MakeTitledToggleRow(
                         "ScreenFX: Vignette",
                         "Edge darkening overlay (turn off to remove vignette; synced to settings.ini).",
@@ -5006,6 +5017,26 @@ public class SanLauncherWindow : Window
                         delegate(bool b) { skipIntro = b; SaveLauncherConfig(); RefreshAll(); },
                         out sCb));
                     chkSettingsSkipIntro = sCb;
+                    inputCount++;
+                }
+                if (MatchesFilter(filter, "Ultimate Pack Edition DLC Add-On Entitlement", "LARP_ULTIMATE_PACK LARP_OWNED 9PN4LLBR8RCH", ""))
+                {
+                    inputCard.Children.Add(MakeTitledToggleRow(
+                        "Ultimate Pack",
+                        "Grants offline add-on entitlement for the Ultimate Edition Upgrade (9PN4LLBR8RCH).",
+                        "LARP_ULTIMATE_PACK / LARP_OWNED: 9PN4LLBR8RCH",
+                        ultimatePack,
+                        delegate(bool b) { ultimatePack = b; SaveLauncherConfig(); RefreshAll(); }));
+                    inputCount++;
+                }
+                if (MatchesFilter(filter, "Vice City Pack DLC Add-On Entitlement", "LARP_VICE_CITY_PACK LARP_OWNED 9PLVSSH8849X", ""))
+                {
+                    inputCard.Children.Add(MakeTitledToggleRow(
+                        "Vice City Pack",
+                        "Grants offline add-on entitlement for the Vice City Pack (9PLVSSH8849X).",
+                        "LARP_VICE_CITY_PACK / LARP_OWNED: 9PLVSSH8849X",
+                        viceCityPack,
+                        delegate(bool b) { viceCityPack = b; SaveLauncherConfig(); RefreshAll(); }));
                     inputCount++;
                 }
                 if (MatchesFilter(filter, "Input Mode Mouse Keyboard Controller DualSense Xbox PlayStation", "LARP_CONTROLS LARP_PROMPTS LARP_DS_TRIGGERS LARP_DS_LIGHTBAR", inputMode))
@@ -5819,7 +5850,7 @@ public class SanLauncherWindow : Window
         disableWatchdog = false;
         silentAdvisor = false;
 
-        // Preserve user preferences: skipIntro, hdrEnabled, weather_fix, themeMode are NEVER touched.
+        // Preserve user preferences: skipIntro, hdrEnabled, weather_fix, depthOfField, ultimatePack, viceCityPack, themeMode are NEVER touched.
         f10Values["resolution"] = targetRes;
         f10Values["upscaler"] = "fsr";
         f10Values["upscaler_mode"] = targetFsrMode;
@@ -7788,6 +7819,16 @@ public class SanLauncherWindow : Window
 
         // HDR10 & Paper White / Peak Nits (synced with settings.ini)
         psi.EnvironmentVariables["LARP_HDR"] = hdrEnabled ? "1" : "0";
+        psi.EnvironmentVariables["LARP_DEPTH_OF_FIELD"] = depthOfField ? "1" : "0";
+        psi.EnvironmentVariables["LARP_ULTIMATE_PACK"] = ultimatePack ? "1" : "0";
+        psi.EnvironmentVariables["LARP_VICE_CITY_PACK"] = viceCityPack ? "1" : "0";
+        List<string> ownedPacks = new List<string>();
+        if (ultimatePack) ownedPacks.Add("9PN4LLBR8RCH");
+        if (viceCityPack) ownedPacks.Add("9PLVSSH8849X");
+        if (ownedPacks.Count > 0)
+            psi.EnvironmentVariables["LARP_OWNED"] = string.Join(",", ownedPacks.ToArray());
+        else
+            psi.EnvironmentVariables.Remove("LARP_OWNED");
         string hdrPaperWhite = GetF10Value("hdr_paper_white");
         if (!string.Equals(hdrPaperWhite, "default", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_HDR_PAPER_WHITE"] = hdrPaperWhite;
@@ -9181,6 +9222,11 @@ public class SanLauncherWindow : Window
             hdrEnabled = string.Equals(val, "on", StringComparison.OrdinalIgnoreCase);
             SaveLauncherConfig();
         }
+        if (string.Equals(key, "depth_of_field", StringComparison.OrdinalIgnoreCase))
+        {
+            depthOfField = !string.Equals(val, "off", StringComparison.OrdinalIgnoreCase);
+            SaveLauncherConfig();
+        }
         SaveSettingsIni();
         if (string.Equals(key, "frame_generator", StringComparison.OrdinalIgnoreCase) && activeTab == "Settings")
             ShowSettingsCategory(activeSettingsGroup);
@@ -9300,6 +9346,12 @@ public class SanLauncherWindow : Window
             hdrEnabled = string.Equals(iniHdr, "on", StringComparison.OrdinalIgnoreCase);
         else if (hdrEnabled)
             f10Values["hdr"] = "on";
+
+        string iniDof;
+        if (f10Values.TryGetValue("depth_of_field", out iniDof))
+            depthOfField = !string.Equals(iniDof, "off", StringComparison.OrdinalIgnoreCase);
+        else if (!depthOfField)
+            f10Values["depth_of_field"] = "off";
     }
 
     private static string NormalizeIniChoice(F10Option opt, string rawVal)
@@ -9555,6 +9607,9 @@ public class SanLauncherWindow : Window
                 "silent_advisor=" + (silentAdvisor ? "1" : "0"),
                 "skip_intro=" + (skipIntro ? "1" : "0"),
                 "vise_mod_menu=" + (viseModMenu ? "1" : "0"),
+                "depth_of_field=" + (depthOfField ? "1" : "0"),
+                "ultimate_pack=" + (ultimatePack ? "1" : "0"),
+                "vice_city_pack=" + (viceCityPack ? "1" : "0"),
                 "auto_check_updates=" + (autoCheckUpdates ? "1" : "0"),
                 "hw_guardrail_warned=" + (hardwareGuardrailWarned ? "1" : "0"),
                 "weather_fix_save_backed_up=" + (weatherFixSaveBackedUp ? "1" : "0")
@@ -9653,6 +9708,9 @@ public class SanLauncherWindow : Window
                 else if (k == "silent_advisor") silentAdvisor = (v == "1");
                 else if (k == "skip_intro") skipIntro = (v == "1");
                 else if (k == "vise_mod_menu") viseModMenu = (v == "1");
+                else if (k == "depth_of_field") depthOfField = (v != "0");
+                else if (k == "ultimate_pack") ultimatePack = (v == "1");
+                else if (k == "vice_city_pack") viceCityPack = (v == "1");
                 else if (k == "auto_check_updates") autoCheckUpdates = (v != "0");
                 else if (k == "hw_guardrail_warned") hardwareGuardrailWarned = (v == "1");
                 else if (k == "weather_fix_save_backed_up") weatherFixSaveBackedUp = (v == "1");
