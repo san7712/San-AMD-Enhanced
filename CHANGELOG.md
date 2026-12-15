@@ -3,6 +3,22 @@
 Changes of this fork (`san7712/San-AMD-Enhanced`, upstream `llama-spec/larp-amd-enhanced` / `iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.4.3] - 2026-12-16
+
+### Added
+- **Global OptiScaler / ReShade / OpenNR Compatibility (`LARP_PROXY_COMPAT=auto|1|0`):** Auto-detects non-system `dxgi.dll`/`d3d12.dll` and OptiScaler/ReShade/OpenNR modules, cleanly falling back from `PresentQueue` to the main graphics queue and expanding PSO worker stacks to 4 MiB to fix pipeline-prep crashes (zero overhead when unproxied).
+- **SanLauncher v1.4.3 Pre-Flight Boot Guards:** Added RDNA 2 / `<= 8 GB` VRAM `compile_threads` cap guard and Series S / `<= 8 GB` `upscaler_scale = 1.0` pre-flight boot guard.
+
+### Changed
+- **CPU & Heavy-NPC Performance:** `GetAsyncKeyState` polling gate (`efdf47f6`) and GPU hot-path lock/linear-scan trims (`b7a71019`) yielding 3–6 ms frame-time gains in dense 8k–10k draw scenarios with zero visual compromise.
+
+### Fixed
+- **RDNA 2 & 16 GB RAM Boot / Paging Stability:** Ported upstream partial 64 KiB `MEM_COMMIT` placeholders (`#6901`), Windows commit-limit exhaustion survival (`#6784`), 512 MiB `<= 8 GiB` VRAM headroom (`27e8dbd`), and RDNA 2 180 s PSO build deadlock guard (`3b762b7`).
+- **Mission, Audio, Save & GPU Crash Fixes:** Ported upstream audio/voice buffer retention (`#1955`), XGameSave size-change guard (`#6905`), XMA EOF decoder fix (`#6906`), fence wait preservation (`#6859`), cancelled piece-upload wake (`#6855`), copyback source retention (`#6889`), absent BVH index guard (`#6856`), MSAA resolve validation (`#6862`), recording-thread staging reclaim (`#6885`, zero-stutter `MINE_DROPPED` sweep), and host RT TLAS NaN/Inf guard (`fda86e8`).
+- **SanLauncher Crash Diagnostics:** Fixed Crash Diagnostics to parse only the latest `crashes.log` entry with dedicated `0xC0000005` diagnosis.
+
+> **Upgrade Note:** 100% shader-cache compatible with `v1.4.1` and `v1.4.2` (zero shader recompile required).
+
 ## [1.4.2] - 2026-12-15
 
 ### Added
