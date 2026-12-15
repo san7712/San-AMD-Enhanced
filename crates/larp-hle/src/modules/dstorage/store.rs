@@ -246,17 +246,8 @@ struct Files {
     index_end: u64,
 }
 
-fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
-    while !out.is_empty() {
-        match file.seek_read(out, at)? {
-            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-            n => {
-                out = &mut out[n..];
-                at += n as u64;
-            }
-        }
-    }
-    Ok(())
+fn read_all_at(file: &std::fs::File, out: &mut [u8], at: u64) -> std::io::Result<()> {
+    super::io::read_exact_at(file, out, at)
 }
 
 fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {
@@ -606,6 +597,7 @@ impl Reader {
             self.open = OpenOptions::new()
                 .read(true)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(super::io::ASYNC_FILE_FLAGS)
                 .open(path)
                 .ok()
                 .map(|file| (path.to_path_buf(), file));
