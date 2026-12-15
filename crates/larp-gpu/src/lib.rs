@@ -83,6 +83,7 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+pub mod commit;
 mod fillclose;
 mod formatviews;
 mod halves;

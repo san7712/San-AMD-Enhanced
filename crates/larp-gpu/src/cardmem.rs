@@ -102,13 +102,42 @@ pub fn ask(budget: Option<u64>) {
     }
 }
 
+/// Cards with at most this many GiB of dedicated VRAM keep [`SMALL_CARD_HEADROOM`] free.
+const SMALL_CARD_GIB_MAX: u64 = 8;
+/// Headroom reserved out of the DXGI budget on `<= 8 GB` cards to prevent spill/OOM.
+pub(crate) const SMALL_CARD_HEADROOM: u64 = 512 << 20;
+
+/// Returns the 512 MiB safety headroom to keep free on `<= 8 GiB` cards (`0` otherwise).
+pub(crate) const fn kept_free(dedicated_vram: u64) -> u64 {
+    if dedicated_vram > 0 && dedicated_vram.div_ceil(1 << 30) <= SMALL_CARD_GIB_MAX {
+        SMALL_CARD_HEADROOM
+    } else {
+        0
+    }
+}
+
+/// Computes `(effective_budget, headroom)` from the system DXGI budget, optional
+/// `--card-budget` override (`0` if unset), and card dedicated VRAM size.
+pub(crate) fn planned_budget(system: u64, asked: u64, dedicated_vram: u64) -> (u64, u64) {
+    let headroom = kept_free(dedicated_vram);
+    let after_headroom = system.saturating_sub(headroom);
+    let budget = if asked == 0 {
+        after_headroom
+    } else {
+        after_headroom.min(asked)
+    };
+    (budget, headroom)
+}
+
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
-    /// The budget: the system's, or the launch's where that is lower.
+    /// The budget: the system's (minus small-card headroom), or the launch's where lower.
     pub(crate) budget: u64,
     /// The system's own budget.
     pub(crate) system: u64,
+    /// Headroom reserved out of the system budget for `<= 8 GiB` cards.
+    pub(crate) headroom: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
 }
@@ -180,10 +209,15 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    l.figures = crate::host::host().and_then(|h| {
+        let [system, used, ..] = h.video_memory()?;
+        let (budget, headroom) = planned_budget(system, asked, h.dedicated_video_memory());
+        Some(Figures {
+            budget,
+            system,
+            headroom,
+            used,
+        })
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     ROOM.store(l.figures.map_or(u64::MAX, |f| f.target().saturating_sub(f.used)), Relaxed);
@@ -660,6 +694,15 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             auto_texture_drop()
         ),
     };
+    let budget_note = match (
+        ASKED.load(Relaxed) > 0 && f.budget < f.system.saturating_sub(f.headroom),
+        f.headroom > 0,
+    ) {
+        (true, true) => format!(" (--card-budget, {} MB <=8GB headroom kept free)", mb(f.headroom)),
+        (true, false) => " (--card-budget)".to_owned(),
+        (false, true) => format!(" ({} MB <=8GB headroom kept free)", mb(f.headroom)),
+        (false, false) => String::new(),
+    };
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
@@ -667,7 +710,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
          placed {} on 4 KiB, {} MB less than at 64 KiB{dyn_note}",
         mb(f.target()),
         mb(f.budget),
-        if f.budget < f.system { " (--card-budget)" } else { "" },
+        budget_note,
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
         c[LOOKS_OVER],
@@ -707,6 +750,38 @@ mod tests {
         assert!(!packs_on(true, true, gb(6) + (512 << 20)));
         assert!(!packs_on(true, true, gb(10) - 1));
         assert!(!packs_on(false, true, gb(6)));
+    }
+}
+
+#[cfg(test)]
+mod small_card_headroom_tests {
+    use super::{SMALL_CARD_HEADROOM, kept_free, planned_budget};
+
+    #[test]
+    fn small_cards_reserve_512_mib_headroom() {
+        for gib in [4u64, 6, 8] {
+            assert_eq!(kept_free(gib << 30), SMALL_CARD_HEADROOM);
+        }
+        assert_eq!(kept_free((7 << 30) + (512 << 20)), SMALL_CARD_HEADROOM);
+        assert_eq!(kept_free(0), 0);
+        for gib in [9u64, 10, 12, 16, 24] {
+            assert_eq!(kept_free(gib << 30), 0);
+        }
+    }
+
+    #[test]
+    fn planned_budget_applies_headroom_and_asked_cap() {
+        let system = 7_300u64 << 20;
+        let (budget, headroom) = planned_budget(system, 0, 8u64 << 30);
+        assert_eq!(headroom, SMALL_CARD_HEADROOM);
+        assert_eq!(budget, system - SMALL_CARD_HEADROOM);
+
+        let (capped, _) = planned_budget(system, 5_000u64 << 20, 8u64 << 30);
+        assert_eq!(capped, 5_000u64 << 20);
+
+        let (big_card, big_headroom) = planned_budget(15_000u64 << 20, 0, 16u64 << 30);
+        assert_eq!(big_headroom, 0);
+        assert_eq!(big_card, 15_000u64 << 20);
     }
 }
 

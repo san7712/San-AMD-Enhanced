@@ -106,13 +106,29 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     let started = std::time::Instant::now();
     // SAFETY: pages of the heap's reservation; committing a committed page
     // leaves it as it is.
-    let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
+    let mut done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
     COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
     COUNTS[COMMITS].fetch_add(1, Relaxed);
+    if done.is_null() && keep {
+        // Under commit exhaustion, reclaim kept freed pages first and retry once.
+        let (gone, under_live) = kept().trim(0, &live);
+        if under_live != 0 {
+            tracing::warn!(under_live, "write-combined heap: a kept range under a live allocation; left committed");
+        }
+        if !gone.is_empty() {
+            decommit_ranges(&gone);
+            let retry_started = std::time::Instant::now();
+            // SAFETY: still inside the heap's reservation under the live lock.
+            done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
+            COUNTS[COMMIT_NS].fetch_add(retry_started.elapsed().as_nanos() as u64, Relaxed);
+            COUNTS[COMMITS].fetch_add(1, Relaxed);
+        }
+    }
     if done.is_null() {
         let error = std::io::Error::last_os_error();
         COUNTS[3].fetch_add(1, Relaxed);
         tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
+        crate::commit::report("write-combined heap", to - from, &error);
         return;
     }
     if keep {
@@ -334,6 +350,18 @@ fn kept_take(from: usize, to: usize) -> bool {
     k.all(from, to)
 }
 
+/// Decommits whole freed ranges returned by `Kept::trim` under the live lock.
+fn decommit_ranges(gone: &[(usize, usize)]) {
+    for &(s, e) in gone {
+        let started = std::time::Instant::now();
+        // SAFETY: whole pages of the heap's reservation that no live
+        // allocation reaches (checked by `trim`, under the live lock).
+        unsafe { VirtualFree(s as *mut _, e - s, MEM_DECOMMIT) };
+        COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        COUNTS[DECOMMITS].fetch_add(1, Relaxed);
+    }
+}
+
 /// A free's pages `[from, to)` kept; past the budget the oldest kept are
 /// decommitted. `live` is the live allocations (their lock held).
 fn keep_range(live: &BTreeMap<usize, usize>, from: usize, to: usize) {
@@ -343,14 +371,7 @@ fn keep_range(live: &BTreeMap<usize, usize>, from: usize, to: usize) {
     if under_live != 0 {
         tracing::warn!(under_live, "write-combined heap: a kept range under a live allocation; left committed");
     }
-    for (s, e) in gone {
-        let started = std::time::Instant::now();
-        // SAFETY: whole pages of the heap's reservation that no live
-        // allocation reaches (checked by `trim`, under the live lock).
-        unsafe { VirtualFree(s as *mut _, e - s, MEM_DECOMMIT) };
-        COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-        COUNTS[DECOMMITS].fetch_add(1, Relaxed);
-    }
+    decommit_ranges(&gone);
 }
 
 /// Installs the handler for an access of the heap outside a live
@@ -375,6 +396,8 @@ fn install() {
         // free giving the same page back at this moment leaves it to fault
         // once more.
         if unsafe { VirtualAlloc(page as *const _, PAGE, MEM_COMMIT, PROTECT.load(Relaxed) as u32) }.is_null() {
+            let error = std::io::Error::last_os_error();
+            crate::commit::report("write-combined heap (fault handler)", PAGE, &error);
             return EXCEPTION_CONTINUE_SEARCH;
         }
         if COUNTS[2].fetch_add(1, Relaxed) < 8 {

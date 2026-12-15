@@ -11,17 +11,16 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once};
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_RESERVE,
-    UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_FREE, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, MemExtendedParameterAddressRequirements,
+    PAGE_NOACCESS, PAGE_READWRITE, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2,
+    VirtualFree, VirtualQuery, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -353,22 +352,35 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
-    // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
-    let mut at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
-            size,
-            kind,
-            protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
+    let mut at = if !base.is_null()
+        && kind & MEM_COMMIT != 0
+        && kind & MEM_RESERVE == 0
+        && !on_demand
+        && overlaps_placeholder_reservation(base as usize, size)
+    {
+        if commit_placeholder_range(base as usize, size, protect) {
+            base
+        } else {
+            std::ptr::null_mut()
+        }
+    } else {
+        // SAFETY: the title's own arguments, cleaned of console bits; the
+        // parameter points at `requirements`, which outlives the call.
+        unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained {
+                    &mut parameter
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
+            )
+        }
     };
     if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
         // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
@@ -386,6 +398,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
+        report_commit_limit("virtual memory", size, &error);
         tracing::warn!(
             base = format_args!("{base:p}"),
             size,
@@ -964,6 +977,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     };
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
+        report_commit_limit("physical pages section", size, &error);
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
@@ -1511,42 +1525,171 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
         return true;
     }
     let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
-        let mut info = PERFORMANCE_INFORMATION {
-            cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
-        let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
-        larp_loader::log_crash(&commit_limit_message(len, &error, queried.then_some(&info)));
+    if larp_gpu::commit::is_commit_exhausted(&error) {
+        report_commit_limit("physical pages", len, &error);
     } else {
         tracing::warn!(len, %error, "physical pages: committing failed");
     }
     false
 }
 
-fn commit_limit_message(
-    len: usize,
-    error: &std::io::Error,
-    info: Option<&PERFORMANCE_INFORMATION>,
-) -> String {
-    let mut message = format!(
-        "larp: Windows commit limit reached while committing {len} bytes of physical pages: {error}.\n"
-    );
-    if let Some(info) = info {
-        use std::fmt::Write;
-
-        let committed = info.CommitTotal * info.PageSize / MIB;
-        let limit = info.CommitLimit * info.PageSize / MIB;
-        let _ = writeln!(
-            message,
-            "System commit: {committed} MiB of {limit} MiB in use."
-        );
+fn overlaps_placeholder_reservation(base: usize, size: usize) -> bool {
+    let Some(end) = base.checked_add(size).filter(|_| size > 0) else {
+        return false;
+    };
+    let phys = physical();
+    if let Some((&at, &len)) = phys.reservations.range(..=base).next_back()
+        && at.saturating_add(len) > base
+    {
+        return true;
     }
-    message.push_str(
-        "Close other applications or increase the Windows paging file size, then retry.\n",
+    phys.reservations.range(base..end).next().is_some()
+}
+
+/// Converts a 64 KiB-aligned slice of `MEM_RESERVE_PLACEHOLDER` memory into an
+/// uncommitted private `MEM_RESERVE` region so ordinary `MEM_COMMIT` works over it.
+fn replace_placeholder_slice(phys: &mut Physical, start: usize, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    // SAFETY: splits `[start, start + len)` out of any larger placeholder;
+    // returns 0 harmlessly when `[start, start + len)` is already an exact placeholder.
+    let split = larp_gpu::mapping_call_of(
+        larp_gpu::MappingCall::Split,
+        || unsafe {
+            VirtualFree(
+                start as *mut c_void,
+                len,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            ) != 0
+        },
+        |&split| split,
     );
-    message
+    if split {
+        phys.placeholders.split(start, len);
+    }
+    let replace = || unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            start as *mut c_void,
+            len,
+            MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let mut replaced = replace();
+    if replaced.is_null() && len > PAGE && join(phys, start, len) {
+        replaced = replace();
+    }
+    if !replaced.is_null() {
+        phys.placeholders.forget(start, len);
+        return true;
+    }
+    if len > PAGE {
+        return (0..len / PAGE).all(|k| replace_placeholder_slice(phys, start + k * PAGE, PAGE));
+    }
+    tracing::warn!(
+        address = format_args!("{start:#x}"),
+        len,
+        error = %std::io::Error::last_os_error(),
+        "placeholder range: replacing placeholder with private reservation failed"
+    );
+    false
+}
+
+/// Commits `[base, base + size)` inside a 64 KiB placeholder reservation,
+/// replacing placeholder subranges as needed while leaving already-committed
+/// or ordinary private `MEM_RESERVE` subranges intact.
+fn commit_placeholder_range(base: usize, size: usize, protect: u32) -> bool {
+    let Some(end) = base.checked_add(size).filter(|_| size > 0) else {
+        return false;
+    };
+    let mut cur = base;
+    let mut newly_committed: Vec<(usize, usize)> = Vec::new();
+    let rollback = |ranges: Vec<(usize, usize)>| {
+        for (at, len) in ranges {
+            // SAFETY: pages committed earlier within this failing call.
+            unsafe { VirtualFree(at as *mut c_void, len, MEM_DECOMMIT) };
+        }
+    };
+    while cur < end {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: querying our own process address space.
+        if unsafe { VirtualQuery(cur as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
+            || info.RegionSize == 0
+        {
+            rollback(newly_committed);
+            return false;
+        }
+        let region_end = (info.BaseAddress as usize)
+            .saturating_add(info.RegionSize)
+            .min(end);
+        let sub_len = region_end.saturating_sub(cur);
+        if sub_len == 0 {
+            rollback(newly_committed);
+            return false;
+        }
+        if info.State == MEM_COMMIT {
+            cur = region_end;
+            continue;
+        }
+        if info.State != MEM_RESERVE {
+            rollback(newly_committed);
+            return false;
+        }
+        // Fast path when an earlier partial commit already converted this 64 KiB page.
+        // SAFETY: `[cur, cur + sub_len)` is reserved in this process.
+        if !unsafe { VirtualAlloc(cur as *const c_void, sub_len, MEM_COMMIT, protect) }.is_null() {
+            newly_committed.push((cur, sub_len));
+            cur = region_end;
+            continue;
+        }
+        let ph_start = cur & !(PAGE - 1);
+        let ph_end = region_end.next_multiple_of(PAGE);
+        let ph_len = ph_end - ph_start;
+        let replaced = {
+            let mut phys = physical();
+            replace_placeholder_slice(&mut phys, ph_start, ph_len)
+        };
+        if !replaced {
+            rollback(newly_committed);
+            return false;
+        }
+        // SAFETY: `[ph_start, ph_end)` was just converted to private `MEM_RESERVE`.
+        if unsafe { VirtualAlloc(cur as *const c_void, sub_len, MEM_COMMIT, protect) }.is_null() {
+            let error = std::io::Error::last_os_error();
+            report_commit_limit("virtual memory", sub_len, &error);
+            rollback(newly_committed);
+            return false;
+        }
+        newly_committed.push((cur, sub_len));
+        cur = region_end;
+    }
+    true
+}
+
+fn report_commit_limit(what: &str, bytes: usize, error: &std::io::Error) {
+    if !larp_gpu::commit::is_commit_exhausted(error) {
+        return;
+    }
+    static LOGGED_ONCE: Once = Once::new();
+    LOGGED_ONCE.call_once(|| {
+        let mut info = PERFORMANCE_INFORMATION {
+            cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
+        let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
+        let msg = larp_gpu::commit::format_message(
+            what,
+            bytes,
+            error,
+            queried.then_some(&info),
+        );
+        larp_loader::log_crash(&msg);
+    });
 }
 
 /// Start and end of the bytes whose mapping `unmap(physical, base, len)`
@@ -1760,5 +1903,85 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+#[cfg(test)]
+mod placeholder_commit_tests {
+    use super::*;
+
+    #[test]
+    fn late_partial_commit_succeeds_on_64k_placeholder_reservation() {
+        let total = 512 * 1024;
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            total,
+            MEM_RESERVE | PAGES_64K,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert!(!base.is_null());
+        let addr = base as usize;
+        assert!(overlaps_placeholder_reservation(addr + 0x1000, 0x2000));
+
+        // Partial 4 KiB-aligned commit inside the 64 KiB placeholder reservation.
+        let first = XMemVirtualAlloc(
+            (addr + 0x1000) as *mut c_void,
+            0x2000,
+            MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert_eq!(first as usize, addr + 0x1000);
+        // Second partial commit inside the same converted 64 KiB page.
+        let second = XMemVirtualAlloc(
+            (addr + 0x3000) as *mut c_void,
+            0x4000,
+            MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert_eq!(second as usize, addr + 0x3000);
+        // Multi-region commit spanning an already-converted 64 KiB page + fresh placeholder.
+        let span = XMemVirtualAlloc(
+            (addr + 0x2000) as *mut c_void,
+            0x20000,
+            MEM_COMMIT | PAGES_64K,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert_eq!(span as usize, addr + 0x2000);
+
+        // SAFETY: `span` covers `[addr + 0x2000, addr + 0x22000)`, all committed R/W.
+        unsafe {
+            let p = (addr + 0x1000) as *mut u32;
+            p.write_volatile(0x1234_5678);
+            assert_eq!(p.read_volatile(), 0x1234_5678);
+            let q = (addr + 0x18000) as *mut u32;
+            q.write_volatile(0xCAFE_BABE);
+            assert_eq!(q.read_volatile(), 0xCAFE_BABE);
+        }
+
+        // Clean up tracked reservations and host VA regions for this test allocation.
+        physical().reservations.remove(&addr);
+        reservations().remove(&addr);
+        let mut cur = addr;
+        let end = addr + total;
+        while cur < end {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: querying our own test VA slice.
+            if unsafe { VirtualQuery(cur as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
+                || info.RegionSize == 0
+            {
+                break;
+            }
+            let alloc_base = info.AllocationBase as usize;
+            let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+            if info.State != MEM_FREE && alloc_base >= addr && alloc_base < end {
+                // SAFETY: releases the individual split/replaced region.
+                unsafe { VirtualFree(alloc_base as *mut c_void, 0, MEM_RELEASE) };
+            }
+            cur = region_end;
+        }
     }
 }
