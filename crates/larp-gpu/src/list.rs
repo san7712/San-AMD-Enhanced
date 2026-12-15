@@ -334,6 +334,22 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let mut ran_bits = [0u64; 4];
+    let mut ran_large = false;
+    for &idx in ran {
+        if idx < 256 {
+            ran_bits[idx >> 6] |= 1u64 << (idx & 63);
+        } else {
+            ran_large = true;
+        }
+    }
+    let was_ran = |i: usize| -> bool {
+        if i < 256 {
+            (ran_bits[i >> 6] & (1u64 << (i & 63))) != 0
+        } else {
+            ran_large && ran.contains(&i)
+        }
+    };
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
@@ -345,7 +361,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 states.push(state);
             }
             drop(_uploads);
-            if !ran.contains(&i) {
+            if !was_ran(i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
@@ -395,7 +411,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        if !was_ran(i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
