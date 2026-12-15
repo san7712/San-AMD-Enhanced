@@ -38,18 +38,20 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
-    AtomicU64, AtomicUsize,
+    AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed},
 };
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+
+#[path = "blobs/pack.rs"]
+mod pack;
 
 /// The cache's folder for pipelines: the entries in `blobs/` under it, the
 /// lists of the title's creations (`super::created`) beside them.
@@ -64,25 +66,6 @@ pub fn use_pipeline_cache(dir: PathBuf) {
 /// The folder they are kept in, if any.
 pub(crate) fn dir() -> Option<&'static PathBuf> {
     DIR.get()
-}
-
-/// The entries' folder: one of its own with the GPU capture library in
-/// the process, which the host takes no other run's pipelines with
-/// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
-/// made for ([`vkd3d_host`]).
-/// Ensures the Windows pipeline blob and replay list cache belong to the
-/// current runtime build, shader config, Agility SDK, GPU, and driver so
-/// stale `D3D12_CACHED_PIPELINE_STATE` blobs never crash driver compilation.
-static DISK_INDEX: OnceLock<DiskIndex> = OnceLock::new();
-
-fn disk_index(dir: &Path) -> &'static DiskIndex {
-    DISK_INDEX.get_or_init(|| DiskIndex::scan(dir))
-}
-
-fn invalidate_indexed(name: &str) {
-    if let (Some(index), Some(key)) = (DISK_INDEX.get(), parse_hex(name)) {
-        index.remove(&key);
-    }
 }
 
 static FLUSH: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -392,10 +375,19 @@ fn path_of(dir: &Path, name: &str) -> PathBuf {
     dir.join(&name[..split]).join(&name[split..])
 }
 
-/// An entry's header: [`TAG`], the blob's length (u64, little-endian) and
-/// the first 16 bytes of its blake3 hash; the blob follows.
+/// Uncompressed entry header (`VICBLOB1`): [`TAG`], the raw blob's length
+/// (u64, little-endian) and the first 16 bytes of `blake3(blob)`; the raw blob
+/// follows.
 const TAG: &[u8; 8] = b"VICBLOB1";
+/// LZ4-block-compressed entry header (`VICBLOB2`): [`TAG_V2`], the uncompressed
+/// blob's length (u64, little-endian), and the first 16 bytes of
+/// `blake3(uncompressed_len_le || compressed)`; the LZ4 block payload follows.
+const TAG_V2: &[u8; 8] = b"VICBLOB2";
 const HEADER: usize = 8 + 8 + 16;
+/// Blobs smaller than this are stored raw (`VICBLOB1`) without compression.
+const COMPRESS_MIN_BYTES: usize = 128;
+/// Upper bound on decoded `VICBLOB2` size to guard against corrupt headers.
+const MAX_DECOMPRESSED_BYTES: usize = 512 << 20;
 
 fn header(blob: &[u8]) -> [u8; HEADER] {
     let mut header = [0u8; HEADER];
@@ -405,113 +397,74 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
-fn validated_payload(bytes: &[u8]) -> Option<&[u8]> {
-    if bytes.len() <= HEADER || &bytes[..8] != TAG {
-        return None;
+fn header_v2(uncompressed_len: usize, compressed: &[u8]) -> [u8; HEADER] {
+    let mut header = [0u8; HEADER];
+    header[..8].copy_from_slice(TAG_V2);
+    header[8..16].copy_from_slice(&(uncompressed_len as u64).to_le_bytes());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&header[8..16]);
+    hasher.update(compressed);
+    header[16..].copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    header
+}
+
+/// Encodes `blob` as `VICBLOB2` (LZ4 block) when it shrinks the payload, or
+/// falls back to raw `VICBLOB1` for tiny or incompressible blobs.
+fn encode(blob: &[u8]) -> ([u8; HEADER], std::borrow::Cow<'_, [u8]>) {
+    if blob.len() >= COMPRESS_MIN_BYTES {
+        let compressed = lz4_flex::block::compress(blob);
+        if compressed.len() < blob.len() {
+            let hdr = header_v2(blob.len(), &compressed);
+            return (hdr, std::borrow::Cow::Owned(compressed));
+        }
+    }
+    (header(blob), std::borrow::Cow::Borrowed(blob))
+}
+
+/// Decodes either a legacy raw `VICBLOB1` entry or an LZ4 `VICBLOB2` entry.
+fn decode(bytes: &[u8]) -> Found {
+    if bytes.len() <= HEADER {
+        return Found::Damaged;
     }
     let payload = &bytes[HEADER..];
-    let expected = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
-    (expected == payload.len() as u64
-        && bytes[16..HEADER] == blake3::hash(payload).as_bytes()[..16])
-        .then_some(payload)
-}
-
-fn hex_pair(pair: &[u8; 2]) -> Option<u8> {
-    let digit = |b: u8| char::from(b).to_digit(16).map(|n| n as u8);
-    Some((digit(pair[0])? << 4) | digit(pair[1])?)
-}
-
-fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
-    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
-    if pairs.len() != N || !remainder.is_empty() {
-        return None;
-    }
-    let mut bytes = [0; N];
-    for (byte, pair) in bytes.iter_mut().zip(pairs) {
-        *byte = hex_pair(pair)?;
-    }
-    Some(bytes)
-}
-
-/// The 256 pipeline key prefixes. The scan records candidate files from
-/// directory metadata; a normal load verifies the header and payload hash.
-struct DiskIndex([RwLock<HashSet<[u8; 16]>>; 256]);
-
-impl DiskIndex {
-    fn scan(dir: &Path) -> Self {
-        let index = Self(std::array::from_fn(|_| RwLock::new(HashSet::new())));
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return index;
-        };
-        let buckets: Vec<_> = entries
-            .flatten()
-            .filter_map(|entry| {
-                if !entry.file_type().ok()?.is_dir() {
-                    return None;
-                }
-                let [prefix] = parse_hex(entry.file_name().to_str()?)?;
-                Some((prefix, entry.path()))
-            })
-            .collect();
-
-        let next = AtomicUsize::new(0);
-        let scan_buckets = || {
-            while let Some((prefix, path)) = buckets.get(next.fetch_add(1, Relaxed)) {
-                let Ok(entries) = std::fs::read_dir(path) else {
-                    continue;
-                };
-                let keys: Vec<_> = entries
-                    .flatten()
-                    .filter_map(|entry| {
-                        let name = entry.file_name();
-                        let suffix: [u8; 15] = parse_hex(name.to_str()?)?;
-                        if !entry
-                            .metadata()
-                            .is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-                        {
-                            return None;
-                        }
-                        let mut key = [0; 16];
-                        key[0] = *prefix;
-                        key[1..].copy_from_slice(&suffix);
-                        Some(key)
-                    })
-                    .collect();
-                index.0[usize::from(*prefix)]
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend(keys);
+    match &bytes[..8] {
+        tag if tag == TAG => {
+            let raw_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default());
+            if raw_len == payload.len() as u64
+                && bytes[16..HEADER] == blake3::hash(payload).as_bytes()[..16]
+            {
+                Found::Blob(Arc::from(payload))
+            } else {
+                Found::Damaged
             }
-        };
-        std::thread::scope(|scope| {
-            for _ in 1..buckets.len().min(8) {
-                let _ = std::thread::Builder::new().spawn_scoped(scope, &scan_buckets);
+        }
+        tag if tag == TAG_V2 => {
+            let raw_len = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default());
+            let Ok(raw_len) = usize::try_from(raw_len) else {
+                return Found::Damaged;
+            };
+            if raw_len == 0 || raw_len > MAX_DECOMPRESSED_BYTES {
+                return Found::Damaged;
             }
-            scan_buckets();
-        });
-        index
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&bytes[8..16]);
+            hasher.update(payload);
+            if bytes[16..HEADER] != hasher.finalize().as_bytes()[..16] {
+                return Found::Damaged;
+            }
+            match lz4_flex::block::decompress(payload, raw_len) {
+                Ok(raw) if raw.len() == raw_len => Found::Blob(Arc::from(raw)),
+                _ => Found::Damaged,
+            }
+        }
+        _ => Found::Damaged,
     }
+}
 
-    fn contains(&self, key: &[u8; 16]) -> bool {
-        self.0[usize::from(key[0])]
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(key)
-    }
-
-    fn insert(&self, key: [u8; 16]) {
-        self.0[usize::from(key[0])]
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key);
-    }
-
-    fn remove(&self, key: &[u8; 16]) {
-        self.0[usize::from(key[0])]
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
-    }
+fn pack() -> Option<&'static Arc<pack::Pack>> {
+    static PACK: OnceLock<Arc<pack::Pack>> = OnceLock::new();
+    let dir = entries()?;
+    Some(PACK.get_or_init(|| Arc::new(pack::Pack::open(dir))))
 }
 
 thread_local! {
@@ -540,17 +493,13 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Whether the entry named `name` is queued for the writer or on disk at
-/// its full header's length (a damaged one is found when it is read).
+/// Whether the entry named `name` is queued for the writer or on disk
+/// (a damaged one is found when it is read).
 fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
-    let Some(dir) = entries() else { return false };
-    if let Some(key) = parse_hex(name) {
-        return disk_index(&dir).contains(&key);
-    }
-    std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+    pack().is_some_and(|pack| pack.on_disk(name))
 }
 
 /// What [`read`] found for a pipeline.
@@ -568,28 +517,10 @@ fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
         return Found::Blob(blob.clone());
     }
-    let Some(dir) = entries() else { return Found::Absent };
+    let Some(pack) = pack() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(&dir, name));
-    let found = match bytes {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
-        Err(_) => Found::Damaged,
-        Ok(bytes) => {
-            let whole = bytes.len() >= HEADER
-                && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
-                && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole {
-                Found::Blob(Arc::from(&bytes[HEADER..]))
-            } else {
-                if let (Some(index), Some(key)) = (DISK_INDEX.get(), parse_hex(name)) {
-                    index.remove(&key);
-                }
-                Found::Damaged
-            }
-        }
-    };
+    let found = pack.read(name);
     COUNTS.read.add(began.elapsed());
     found
 }
@@ -713,7 +644,6 @@ pub(crate) fn pipeline(
                     return Ok(pso);
                 }
                 Err(e) => {
-                    invalidate_indexed(name);
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();
@@ -733,12 +663,10 @@ pub(crate) fn pipeline(
             }
         }
         Found::Absent => {
-            invalidate_indexed(name);
             COUNTS.absent.fetch_add(1, Relaxed);
             ("no blob".to_owned(), false)
         }
         Found::Damaged => {
-            invalidate_indexed(name);
             COUNTS.damaged.fetch_add(1, Relaxed);
             ("its blob damaged".to_owned(), true)
         }
@@ -787,31 +715,63 @@ pub(crate) fn pipeline(
 /// What the writer is given.
 enum Job {
     /// An entry: written unless one is there already, or over it
-    /// (`replace`: the one there was refused or damaged).
-    Entry { name: String, blob: Arc<[u8]>, replace: bool },
+    /// (`replace`: the one there was refused or damaged). `encoded` holds the
+    /// complete `[VICBLOB1|VICBLOB2 header | payload]` encoded on the calling
+    /// compiler worker thread.
+    Entry {
+        pack: Arc<pack::Pack>,
+        name: String,
+        blob: Arc<[u8]>,
+        encoded: Arc<[u8]>,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
 
+fn encode_full(blob: &[u8]) -> Arc<[u8]> {
+    let (hdr, payload) = encode(blob);
+    let mut out = Vec::with_capacity(HEADER + payload.len());
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(&payload);
+    Arc::from(out)
+}
+
 /// Hands `blob` to the writer.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
+    let Some(pack) = pack() else { return };
+    // Offload LZ4 compression + BLAKE3 hashing onto the calling compiler worker
+    // thread outside `QUEUED` lock so the single writer thread stays I/O bound.
+    let encoded = encode_full(&blob);
     QUEUED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
         .insert(name.to_owned(), blob.clone());
-    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry { name: name.to_owned(), blob, replace }) {
-        forget(name);
+    COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, AcqRel) + 1, Relaxed);
+    if !send(Job::Entry {
+        pack: pack.clone(),
+        name: name.to_owned(),
+        blob,
+        encoded,
+        replace,
+    }) {
+        forget_batch(&[(name.to_owned(), Arc::from([]), Arc::from([]), replace)]);
     }
 }
 
-/// The entry named `name` is no longer in the queue.
-fn forget(name: &str) {
+/// Removes a batch of completed jobs' blobs from `QUEUED` and notifies `FLUSH`
+/// when the queue drains.
+fn forget_batch(batch: &[(String, Arc<[u8]>, Arc<[u8]>, bool)]) {
     if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        queued.remove(name);
+        for (name, blob, _, _) in batch {
+            if queued.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob) || blob.is_empty()) {
+                queued.remove(name);
+            }
+        }
     }
-    if COUNTS.queue.fetch_sub(1, AcqRel) == 1 {
+    let count = batch.len() as u64;
+    if COUNTS.queue.fetch_sub(count, AcqRel) == count {
         let (lock, done) = &FLUSH;
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
@@ -820,6 +780,9 @@ fn forget(name: &str) {
 
 /// Sends `job` to the writer, starting it on first use.
 fn send(job: Job) -> bool {
+    const MAX_BATCH_ENTRIES: usize = 64;
+    const MAX_BATCH_BYTES: usize = 4 << 20;
+
     static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
@@ -830,16 +793,38 @@ fn send(job: Job) -> bool {
                 use windows::Win32::System::Threading::*;
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
-            for job in jobs {
+            let mut bufs = pack::WriteBuffers::new();
+            let mut next_job = jobs.recv().ok();
+            while let Some(job) = next_job.take() {
                 match job {
-                    Job::Entry { name, blob, replace } => {
-                        write(&name, &blob, replace);
-                        forget(&name);
+                    Job::Entry { pack, name, blob, encoded, replace } => {
+                        let mut batch = vec![(name, blob, encoded, replace)];
+                        let mut batch_bytes = batch[0].2.len();
+                        while batch.len() < MAX_BATCH_ENTRIES && batch_bytes < MAX_BATCH_BYTES {
+                            match jobs.try_recv() {
+                                Ok(Job::Entry { pack: p2, name, blob, encoded, replace })
+                                    if Arc::ptr_eq(&pack, &p2) =>
+                                {
+                                    batch_bytes += encoded.len();
+                                    batch.push((name, blob, encoded, replace));
+                                }
+                                Ok(other) => {
+                                    next_job = Some(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        write_batch(&pack, &batch, &mut bufs);
+                        forget_batch(&batch);
                     }
                     Job::Created => {
                         save_created();
                         say("a save of the list");
                     }
+                }
+                if next_job.is_none() {
+                    next_job = jobs.recv().ok();
                 }
             }
         });
@@ -856,45 +841,34 @@ fn send(job: Job) -> bool {
         .is_some_and(|w| w.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
-/// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
-fn write(name: &str, blob: &[u8], replace: bool) {
-    let Some(dir) = entries() else { return };
+/// Appends a batch of queued entries to `pack` on the writer thread.
+fn write_batch(
+    pack: &pack::Pack,
+    batch: &[(String, Arc<[u8]>, Arc<[u8]>, bool)],
+    bufs: &mut pack::WriteBuffers,
+) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
-    let path = path_of(&dir, name);
-    let index = DISK_INDEX.get();
-    let key = parse_hex(name);
-    if !replace && path.is_file() {
-        if let (Some(index), Some(key)) = (index, key) {
-            index.insert(key);
-        }
-        return;
-    }
     let began = Instant::now();
-    let tmp = path.with_extension("tmp");
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(&header(blob))?;
-            file.write_all(blob)
+    let entries: Vec<pack::PendingWrite<'_>> = batch
+        .iter()
+        .map(|(name, blob, encoded, replace)| pack::PendingWrite {
+            name: name.as_str(),
+            blob: blob.as_ref(),
+            pre_encoded: Some(encoded.as_ref()),
+            replace: *replace,
         })
-        .and_then(|()| std::fs::rename(&tmp, &path));
-    COUNTS.write.add(began.elapsed());
-    match written {
-        Ok(()) => {
-            if let (Some(index), Some(key)) = (index, key) {
-                index.insert(key);
-            }
-            COUNTS.written.fetch_add(1, Relaxed);
-            COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+        .collect();
+    match pack.append_batch(&entries, bufs) {
+        Ok((written, bytes)) if written > 0 => {
+            COUNTS.write.add(began.elapsed());
+            COUNTS.written.fetch_add(written, Relaxed);
+            COUNTS.written_bytes.fetch_add(bytes, Relaxed);
         }
+        Ok(_) => {}
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
+            COUNTS.write.add(began.elapsed());
+            if COUNTS.write_failed.fetch_add(batch.len() as u64, Relaxed) == 0 {
+                tracing::warn!(error = %e, dir = %pack.dir().display(), "pipeline blobs: an entry was not written");
             }
         }
     }
@@ -1020,5 +994,293 @@ mod vkd3d_config_tests {
         assert!(parse_no_heap_robustness(Some("1")));
         assert!(!parse_no_heap_robustness(Some("0")));
         assert!(!parse_no_heap_robustness(Some("off")));
+    }
+}
+
+#[cfg(test)]
+mod vicblob_tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static MADE: AtomicU64 = AtomicU64::new(0);
+            let seq = MADE.fetch_add(1, Relaxed);
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target")
+                .join(format!("larp-pso-test-{}-{nonce}-{seq}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn synthetic_pipeline_blob(len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        for i in 0..len {
+            let b = match i & 0x3f {
+                0..=15 => 0,
+                16..=31 => ((i >> 6) & 0xff) as u8,
+                32..=47 => [0x44, 0x58, 0x42, 0x43, 0x01, 0x00, 0x00, 0x00][i & 7],
+                _ => {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                }
+            };
+            out.push(b);
+        }
+        out
+    }
+
+    #[test]
+    fn vicblob2_roundtrip_encode_decode_compresses_and_reduces_size() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("blobs");
+        let large = synthetic_pipeline_blob(64 * 1024);
+        let key = "0123456789abcdef0123456789abcdef";
+
+        let encoded = encode_full(&large);
+        assert_eq!(&encoded[..8], TAG_V2);
+        assert!(encoded.len() < large.len() / 2);
+        match decode(&encoded) {
+            Found::Blob(decoded) => assert_eq!(decoded.as_ref(), large.as_slice()),
+            _ => panic!("expected VICBLOB2 decode to succeed"),
+        }
+
+        let pack = pack::Pack::open(dir.clone());
+        let mut bufs = pack::WriteBuffers::new();
+        pack.append_batch(
+            &[pack::PendingWrite {
+                name: key,
+                blob: &large,
+                pre_encoded: Some(&encoded),
+                replace: false,
+            }],
+            &mut bufs,
+        )
+        .unwrap();
+        drop(pack);
+
+        let data_bytes = std::fs::read(dir.join(pack::DATA_FILE)).unwrap();
+        assert_eq!(&data_bytes[16..16 + 8], TAG_V2);
+        assert!(!path_of(&dir, key).exists());
+
+        let reopened = pack::Pack::open(dir);
+        assert!(reopened.on_disk(key));
+        match reopened.read(key) {
+            Found::Blob(actual) => assert_eq!(actual.as_ref(), large.as_slice()),
+            _ => panic!("expected packed VICBLOB2 read to succeed"),
+        }
+    }
+
+    #[test]
+    fn vicblob1_legacy_blobs_remain_decodable_and_readable_via_pack() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("blobs");
+        let large = synthetic_pipeline_blob(64 * 1024);
+        let key = "0123456789abcdef0123456789abcdef";
+
+        let legacy = [header(&large).as_slice(), large.as_slice()].concat();
+        assert_eq!(&legacy[..8], TAG);
+        match decode(&legacy) {
+            Found::Blob(decoded) => assert_eq!(decoded.as_ref(), large.as_slice()),
+            _ => panic!("expected legacy VICBLOB1 decode to succeed"),
+        }
+
+        let loose_path = path_of(&dir, key);
+        std::fs::create_dir_all(loose_path.parent().unwrap()).unwrap();
+        std::fs::write(&loose_path, &legacy).unwrap();
+
+        let pack = pack::Pack::open(dir.clone());
+        assert!(pack.on_disk(key));
+        match pack.read(key) {
+            Found::Blob(actual) => assert_eq!(actual.as_ref(), large.as_slice()),
+            _ => panic!("expected legacy loose VICBLOB1 read via Pack to succeed"),
+        }
+
+        // Replacing a legacy loose entry writes into the packed container and shadows it.
+        let replacement = synthetic_pipeline_blob(32 * 1024);
+        let mut bufs = pack::WriteBuffers::new();
+        pack.append_batch(
+            &[pack::PendingWrite {
+                name: key,
+                blob: &replacement,
+                pre_encoded: None,
+                replace: true,
+            }],
+            &mut bufs,
+        )
+        .unwrap();
+        drop(pack);
+
+        let reopened = pack::Pack::open(dir);
+        match reopened.read(key) {
+            Found::Blob(actual) => assert_eq!(actual.as_ref(), replacement.as_slice()),
+            _ => panic!("expected packed VICBLOB2 replacement to shadow legacy VICBLOB1"),
+        }
+    }
+
+    #[test]
+    fn vicblob2_corrupt_length_checksum_or_payload_is_damaged() {
+        let large = synthetic_pipeline_blob(16 * 1024);
+        let (hdr, payload) = encode(&large);
+        assert_eq!(&hdr[..8], TAG_V2);
+        let intact = [hdr.as_slice(), payload.as_ref()].concat();
+
+        let mut bad_len = intact.clone();
+        bad_len[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(decode(&bad_len), Found::Damaged));
+
+        let mut bad_len_small = intact.clone();
+        bad_len_small[8] ^= 1;
+        assert!(matches!(decode(&bad_len_small), Found::Damaged));
+
+        let mut bad_hash = intact.clone();
+        bad_hash[16] ^= 0x80;
+        assert!(matches!(decode(&bad_hash), Found::Damaged));
+
+        let mut bad_payload = intact.clone();
+        bad_payload[HEADER] ^= 1;
+        assert!(matches!(decode(&bad_payload), Found::Damaged));
+
+        assert!(matches!(decode(&intact[..HEADER]), Found::Damaged));
+    }
+
+    #[test]
+    fn incompressible_blob_falls_back_to_vicblob1() {
+        let mut x = 0x1234_5678_9abc_def0_u64;
+        let random: Vec<u8> = (0..4096)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect();
+        let (hdr, payload) = encode(&random);
+        assert_eq!(&hdr[..8], TAG);
+        assert_eq!(payload.as_ref(), random.as_slice());
+
+        let encoded = [hdr.as_slice(), payload.as_ref()].concat();
+        match decode(&encoded) {
+            Found::Blob(decoded) => assert_eq!(decoded.as_ref(), random.as_slice()),
+            _ => panic!("expected intact VICBLOB1 decode"),
+        }
+    }
+
+    #[test]
+    fn packed_container_recovers_from_torn_index_and_unindexed_data_tails() {
+        use std::io::Write;
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("pack-torn");
+        let pack = pack::Pack::open(dir.clone());
+        let mut bufs = pack::WriteBuffers::new();
+        let b1 = synthetic_pipeline_blob(4096);
+        let b2 = synthetic_pipeline_blob(8192);
+        let k1 = "11111111111111111111111111111111";
+        let k2 = "22222222222222222222222222222222";
+        let k3 = "33333333333333333333333333333333";
+
+        pack.append_batch(
+            &[
+                pack::PendingWrite { name: k1, blob: &b1, pre_encoded: None, replace: false },
+                pack::PendingWrite { name: k2, blob: &b2, pre_encoded: None, replace: false },
+            ],
+            &mut bufs,
+        )
+        .unwrap();
+        drop(pack);
+
+        let data_path = dir.join(pack::DATA_FILE);
+        let index_path = dir.join(pack::INDEX_FILE);
+        let valid_data_len = std::fs::metadata(&data_path).unwrap().len();
+        let valid_index_len = std::fs::metadata(&index_path).unwrap().len();
+        std::fs::OpenOptions::new().append(true).open(&data_path).unwrap().write_all(&[0xDE; 137]).unwrap();
+        std::fs::OpenOptions::new().append(true).open(&index_path).unwrap().write_all(&[0xAD; 19]).unwrap();
+
+        let reopened = pack::Pack::open(dir.clone());
+        assert!(matches!(reopened.read(k1), Found::Blob(ref v) if v.as_ref() == b1.as_slice()));
+        assert!(matches!(reopened.read(k2), Found::Blob(ref v) if v.as_ref() == b2.as_slice()));
+
+        let b3 = synthetic_pipeline_blob(2048);
+        reopened
+            .append_batch(&[pack::PendingWrite { name: k3, blob: &b3, pre_encoded: None, replace: false }], &mut bufs)
+            .unwrap();
+        drop(reopened);
+
+        assert!(std::fs::metadata(&data_path).unwrap().len() > valid_data_len);
+        assert_eq!(std::fs::metadata(&index_path).unwrap().len(), valid_index_len + 32);
+
+        let final_pack = pack::Pack::open(dir);
+        assert!(matches!(final_pack.read(k1), Found::Blob(ref v) if v.as_ref() == b1.as_slice()));
+        assert!(matches!(final_pack.read(k2), Found::Blob(ref v) if v.as_ref() == b2.as_slice()));
+        assert!(matches!(final_pack.read(k3), Found::Blob(ref v) if v.as_ref() == b3.as_slice()));
+    }
+
+    #[test]
+    fn packed_container_concurrent_readers_and_writer() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("pack-mt");
+        let pack = Arc::new(pack::Pack::open(dir));
+        let count = 128usize;
+        let keys: Vec<String> = (0..count).map(|i| format!("{i:032x}")).collect();
+        let blobs: Vec<Vec<u8>> = (0..count).map(|i| synthetic_pipeline_blob(2048 + (i * 67) % 8192)).collect();
+
+        let mut bufs = pack::WriteBuffers::new();
+        let first_half: Vec<_> = (0..count / 2)
+            .map(|i| pack::PendingWrite { name: &keys[i], blob: &blobs[i], pre_encoded: None, replace: false })
+            .collect();
+        pack.append_batch(&first_half, &mut bufs).unwrap();
+
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let p = pack.clone();
+                let keys = &keys;
+                let blobs = &blobs;
+                s.spawn(move || {
+                    for _ in 0..4 {
+                        for i in 0..count / 2 {
+                            match p.read(&keys[i]) {
+                                Found::Blob(got) => assert_eq!(got.as_ref(), blobs[i].as_slice()),
+                                _ => panic!("expected seeded key {i} to be readable concurrently"),
+                            }
+                        }
+                    }
+                });
+            }
+            let p = pack.clone();
+            let keys = &keys;
+            let blobs = &blobs;
+            s.spawn(move || {
+                let mut bufs = pack::WriteBuffers::new();
+                for chunk in (count / 2..count).collect::<Vec<_>>().chunks(8) {
+                    let batch: Vec<_> = chunk
+                        .iter()
+                        .map(|&i| pack::PendingWrite { name: &keys[i], blob: &blobs[i], pre_encoded: None, replace: false })
+                        .collect();
+                    p.append_batch(&batch, &mut bufs).unwrap();
+                }
+            });
+        });
+
+        for i in 0..count {
+            match pack.read(&keys[i]) {
+                Found::Blob(got) => assert_eq!(got.as_ref(), blobs[i].as_slice()),
+                _ => panic!("expected key {i} after concurrent write"),
+            }
+        }
     }
 }
