@@ -428,10 +428,24 @@ fn fill_rounded_rect(
     let rw = x1 - x0;
     let rh = y1 - y0;
     let r = radius.min(rw / 2).min(rh / 2);
-    let inset_for = |y: u32| -> u32 {
-        if r == 0 {
-            return 0;
+    if r == 0 {
+        for y in y0..y1 {
+            let row = (y * width) as usize;
+            if let Some(bc) = border_col {
+                if y == y0 || y == y1 - 1 || x1 - x0 <= 2 {
+                    pixels[row + x0 as usize..row + x1 as usize].fill(bc);
+                } else {
+                    pixels[row + x0 as usize] = bc;
+                    pixels[row + x0 as usize + 1..row + x1 as usize - 1].fill(fill_col);
+                    pixels[row + x1 as usize - 1] = bc;
+                }
+            } else {
+                pixels[row + x0 as usize..row + x1 as usize].fill(fill_col);
+            }
         }
+        return;
+    }
+    let inset_for = |y: u32| -> u32 {
         let dy = if y - y0 < r {
             r - (y - y0)
         } else if y1 - 1 - y < r {
@@ -442,12 +456,14 @@ fn fill_rounded_rect(
         let root = ((r * r).saturating_sub(dy * dy) as f32).sqrt().round() as u32;
         r.saturating_sub(root)
     };
-    for y in y0..y1 {
+    let mid_y0 = (y0 + r).min(y1);
+    let mid_y1 = y1.saturating_sub(r).max(mid_y0);
+    let paint_edge_row = |pixels: &mut [[u8; 3]], y: u32| {
         let inset = inset_for(y);
         let lx0 = (x0 + inset).min(x1);
         let lx1 = x1.saturating_sub(inset).max(lx0);
         if lx0 >= lx1 {
-            continue;
+            return;
         }
         let row = (y * width) as usize;
         if let Some(bc) = border_col {
@@ -468,7 +484,101 @@ fn fill_rounded_rect(
         } else {
             pixels[row + lx0 as usize..row + lx1 as usize].fill(fill_col);
         }
+    };
+    for y in y0..mid_y0 {
+        paint_edge_row(pixels, y);
     }
+    for y in mid_y0..mid_y1 {
+        let row = (y * width) as usize;
+        if let Some(bc) = border_col {
+            if x1 - x0 <= 2 {
+                pixels[row + x0 as usize..row + x1 as usize].fill(bc);
+            } else {
+                pixels[row + x0 as usize] = bc;
+                pixels[row + x0 as usize + 1..row + x1 as usize - 1].fill(fill_col);
+                pixels[row + x1 as usize - 1] = bc;
+            }
+        } else {
+            pixels[row + x0 as usize..row + x1 as usize].fill(fill_col);
+        }
+    }
+    for y in mid_y1..y1 {
+        paint_edge_row(pixels, y);
+    }
+}
+
+struct AsciiGlyphMask {
+    w: usize,
+    h: usize,
+    /// Coverage in `0..=256` per pixel `(dy * w + dx)`.
+    alpha: Vec<u16>,
+}
+
+struct AsciiMaskSet {
+    k_bits: u32,
+    glyphs: Box<[Option<AsciiGlyphMask>; 95]>,
+}
+
+fn build_ascii_mask(c: char, k: f32) -> AsciiGlyphMask {
+    let glyph = font::glyph(c);
+    let gw = glyph[0].len();
+    let gh = glyph.len();
+    let w = (gw as f32 * k).ceil() as usize + 1;
+    let h = (gh as f32 * k).ceil() as usize + 1;
+    let inv_k = 1.0 / k;
+    let mut alpha = vec![0u16; w * h];
+    for dy in 0..h {
+        let (v0, v1) = (dy as f32 * inv_k, (dy + 1) as f32 * inv_k);
+        let gy0 = v0 as usize;
+        let gy1 = gh.min(v1.ceil() as usize);
+        if gy0 >= gy1 {
+            continue;
+        }
+        let inv_area = 1.0 / (inv_k * (v1 - v0));
+        for dx in 0..w {
+            let (u0, u1) = (dx as f32 * inv_k, (dx + 1) as f32 * inv_k);
+            let gx0 = u0 as usize;
+            let gx1 = gw.min(u1.ceil() as usize);
+            if gx0 >= gx1 {
+                continue;
+            }
+            let mut cover = 0.0f32;
+            for gy in gy0..gy1 {
+                let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                let grow = &glyph[gy];
+                for gx in gx0..gx1 {
+                    if grow[gx] {
+                        cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                    }
+                }
+            }
+            let cover = (cover * inv_area).clamp(0.0, 1.0);
+            if cover > 0.0 {
+                alpha[dy * w + dx] = ((cover * 256.0 + 0.5) as u16).min(256);
+            }
+        }
+    }
+    AsciiGlyphMask { w, h, alpha }
+}
+
+fn ascii_mask_set(k: f32) -> std::sync::Arc<AsciiMaskSet> {
+    use std::sync::Arc;
+    static CACHE: Mutex<Vec<Arc<AsciiMaskSet>>> = Mutex::new(Vec::new());
+    let k_bits = k.to_bits();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = cache.iter().find(|s| s.k_bits == k_bits) {
+        return Arc::clone(found);
+    }
+    let glyphs = Box::new(std::array::from_fn(|i| {
+        let b = (i + 0x20) as u8;
+        (b > b' ').then(|| build_ascii_mask(char::from(b), k))
+    }));
+    let set = Arc::new(AsciiMaskSet { k_bits, glyphs });
+    if cache.len() >= 8 {
+        cache.remove(0);
+    }
+    cache.push(Arc::clone(&set));
+    set
 }
 
 /// Draws `panel` as `look` has it. An edge is its place before scaling
@@ -477,11 +587,29 @@ fn fill_rounded_rect(
 /// text keeps its shape at a scale that is not whole; at a whole scale
 /// every pixel is covered wholly or not at all.
 fn raster(panel: &Panel, look: Look) -> Picture {
+    let mut pixels = Vec::new();
+    let (w, h) = size(panel, &look);
+    let width = look.px(w).max(1);
+    let height = look.px(h).max(1);
+    let _ = raster_into(panel, look, None, &mut pixels);
+    Picture { width, height, pixels }
+}
+
+/// Rasterizes `panel` into `pixels` (which must hold `width * height` pixels when
+/// `prev` is `Some`), repainting ONLY dirty rows when layout and dimensions match
+/// `prev`. Returns the bounding dirty pixel Y range `Some((y0, y1))`, or `None`
+/// if no rows changed.
+fn raster_into(
+    panel: &Panel,
+    look: Look,
+    prev: Option<&Panel>,
+    pixels: &mut Vec<[u8; 3]>,
+) -> Option<(u32, u32)> {
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
-    let mut pixels = vec![BACKGROUND; (width * height) as usize];
+    let total_px = (width * height) as usize;
     let fill = |pixels: &mut [[u8; 3]], x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
         let (x0, x1) = (x0.min(width), x1.min(width));
         for y in y0..y1.min(height) {
@@ -491,18 +619,32 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             }
         }
     };
-    if look.border {
-        fill(&mut pixels, 0, 0, width, one, BORDER);
-        fill(&mut pixels, 0, height - one, width, height, BORDER);
-        fill(&mut pixels, 0, 0, one, height, BORDER);
-        fill(&mut pixels, width - one, 0, width, height, BORDER);
-        // Subtle 1px inner corner bevel matching SanLauncher's rounded outer border.
-        let bevel = px(2).min(width / 4).min(height / 4);
-        if bevel > one {
-            fill(&mut pixels, one, one, one + bevel, one + bevel, BORDER_SUB);
-            fill(&mut pixels, width - one - bevel, one, width - one, one + bevel, BORDER_SUB);
-            fill(&mut pixels, one, height - one - bevel, one + bevel, height - one, BORDER_SUB);
-            fill(&mut pixels, width - one - bevel, height - one - bevel, width - one, height - one, BORDER_SUB);
+    let incremental = prev.is_some_and(|p| {
+        pixels.len() == total_px
+            && p.columns == panel.columns
+            && p.rows.len() == panel.rows.len()
+            && top(p, &look) == top(panel, &look)
+            && p.rows
+                .iter()
+                .zip(&panel.rows)
+                .all(|(a, b)| row_height(&a.band, &look) == row_height(&b.band, &look))
+    });
+    if !incremental {
+        pixels.resize(total_px, BACKGROUND);
+        pixels.fill(BACKGROUND);
+        if look.border {
+            fill(pixels, 0, 0, width, one, BORDER);
+            fill(pixels, 0, height - one, width, height, BORDER);
+            fill(pixels, 0, 0, one, height, BORDER);
+            fill(pixels, width - one, 0, width, height, BORDER);
+            // Subtle 1px inner corner bevel matching SanLauncher's rounded outer border.
+            let bevel = px(2).min(width / 4).min(height / 4);
+            if bevel > one {
+                fill(pixels, one, one, one + bevel, one + bevel, BORDER_SUB);
+                fill(pixels, width - one - bevel, one, width - one, one + bevel, BORDER_SUB);
+                fill(pixels, one, height - one - bevel, one + bevel, height - one, BORDER_SUB);
+                fill(pixels, width - one - bevel, height - one - bevel, width - one, height - one, BORDER_SUB);
+            }
         }
     }
     let mut y = top(panel, &look);
@@ -511,17 +653,40 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
     let rad_sm = px(4).max(1);
     let rad_md = px(6).max(1);
+    let mut dirty_y0 = u32::MAX;
+    let mut dirty_y1 = 0u32;
     for (row_idx, row) in panel.rows.iter().enumerate() {
         let rh = row_height(&row.band, &look);
-        let (y0, y1) = (px(y), px(y + rh));
+        let (y0, y1) = (px(y), px(y + rh).min(height));
         let prev_is_card = row_idx > 0 && panel.rows[row_idx - 1].band == Band::Card;
         let next_is_card = panel.rows.get(row_idx + 1).is_some_and(|r| r.band == Band::Card);
+        if incremental && let Some(prev_panel) = prev {
+            let old_prev_card = row_idx > 0 && prev_panel.rows[row_idx - 1].band == Band::Card;
+            let old_next_card = prev_panel.rows.get(row_idx + 1).is_some_and(|r| r.band == Band::Card);
+            let card_edge_changed =
+                row.band == Band::Card && (prev_is_card != old_prev_card || next_is_card != old_next_card);
+            if *row == prev_panel.rows[row_idx] && !card_edge_changed {
+                y += rh;
+                continue;
+            }
+            if y0 < y1 {
+                fill(pixels, 0, y0, width, y1, BACKGROUND);
+                if look.border {
+                    fill(pixels, 0, y0, one, y1, BORDER);
+                    fill(pixels, width - one, y0, width, y1, BORDER);
+                }
+            }
+        }
+        if y0 < y1 {
+            dirty_y0 = dirty_y0.min(y0);
+            dirty_y1 = dirty_y1.max(y1);
+        }
         match &row.band {
             Band::Title => {
-                fill(&mut pixels, one, y0, width - one, y1, TITLE_BAND);
+                fill(pixels, one, y0, width - one, y1, TITLE_BAND);
                 let accent_h = px(2).max(1);
-                fill(&mut pixels, one, y0, width - one, (y0 + accent_h).min(y1), ACCENT);
-                fill(&mut pixels, one, y1.saturating_sub(one), width - one, y1, RULE);
+                fill(pixels, one, y0, width - one, (y0 + accent_h).min(y1), ACCENT);
+                fill(pixels, one, y1.saturating_sub(one), width - one, y1, RULE);
                 // Render tab pills in the title bar when present (F10 menu tabs).
                 let pad_y = px(5).max(2);
                 let pill_y0 = (y0 + pad_y).min(y1);
@@ -536,10 +701,10 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                             let chars = larp_core::i18n::display_width(&span.text) as u32;
                             let sx1 = (px(look.margin + (u32::from(span.column) + chars) * CELL_W) + px(2)).min(width - one);
                             if is_active {
-                                fill_rounded_rect(&mut pixels, width, height, sx0, pill_y0, sx1, pill_y1, rad_sm, ACCENT, None);
+                                fill_rounded_rect(pixels, width, height, sx0, pill_y0, sx1, pill_y1, rad_sm, ACCENT, None);
                                 tab_overrides.push((n, ACCENT_FG));
                             } else {
-                                fill_rounded_rect(&mut pixels, width, height, sx0, pill_y0, sx1, pill_y1, rad_sm, BG_PILL, Some(BORDER_SUB));
+                                fill_rounded_rect(pixels, width, height, sx0, pill_y0, sx1, pill_y1, rad_sm, BG_PILL, Some(BORDER_SUB));
                                 tab_overrides.push((n, FG_SECONDARY));
                             }
                         }
@@ -559,22 +724,22 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             Band::Card => {
                 let left = px(look.margin / 2);
                 let right = width - left;
-                fill(&mut pixels, left, y0, right, y1, BG_CARD);
-                fill(&mut pixels, left, y0, (left + one).min(right), y1, BORDER_SUB);
-                fill(&mut pixels, right.saturating_sub(one), y0, right, y1, BORDER_SUB);
+                fill(pixels, left, y0, right, y1, BG_CARD);
+                fill(pixels, left, y0, (left + one).min(right), y1, BORDER_SUB);
+                fill(pixels, right.saturating_sub(one), y0, right, y1, BORDER_SUB);
                 if !prev_is_card {
-                    fill(&mut pixels, left, y0, right, (y0 + one).min(y1), BORDER_SUB);
+                    fill(pixels, left, y0, right, (y0 + one).min(y1), BORDER_SUB);
                 }
                 if !next_is_card {
-                    fill(&mut pixels, left, y1.saturating_sub(one), right, y1, BORDER_SUB);
+                    fill(pixels, left, y1.saturating_sub(one), right, y1, BORDER_SUB);
                 }
             }
             Band::Selected => {
                 let left = px(look.margin / 2);
                 let right = width - left;
-                fill_rounded_rect(&mut pixels, width, height, left, y0, right, y1, rad_sm, SELECTED_BAND, Some(BORDER_SUB));
+                fill_rounded_rect(pixels, width, height, left, y0, right, y1, rad_sm, SELECTED_BAND, Some(BORDER_SUB));
                 let bar_w = px(3).max(2);
-                fill(&mut pixels, left + one, y0 + one, (left + one + bar_w).min(right), y1.saturating_sub(one), ACCENT);
+                fill(pixels, left + one, y0 + one, (left + one + bar_w).min(right), y1.saturating_sub(one), ACCENT);
             }
             Band::Option {
                 selected,
@@ -588,9 +753,9 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let scroll_space = if *scroll_track { px(8) } else { 0 };
                 let right = width - left - scroll_space;
                 if *selected {
-                    fill_rounded_rect(&mut pixels, width, height, left, y0, right, y1, rad_sm, SELECTED_BAND, Some(BORDER_SUB));
+                    fill_rounded_rect(pixels, width, height, left, y0, right, y1, rad_sm, SELECTED_BAND, Some(BORDER_SUB));
                     let bar_w = px(3).max(2);
-                    fill(&mut pixels, left + one, y0 + one, (left + one + bar_w).min(right), y1.saturating_sub(one), ACCENT);
+                    fill(pixels, left + one, y0 + one, (left + one + bar_w).min(right), y1.saturating_sub(one), ACCENT);
                 }
                 let vx0 = px(look.margin + u32::from(*val_col) * CELL_W).saturating_sub(px(4));
                 let vx1 = px(look.margin + u32::from(*val_end) * CELL_W).min(right.saturating_sub(px(4)));
@@ -598,24 +763,24 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let vy1 = y1.saturating_sub(px(2).max(1)).max(vy0);
                 if vx1 > vx0 + px(4) && vy1 > vy0 + px(4) {
                     if *editing {
-                        fill_rounded_rect(&mut pixels, width, height, vx0, vy0, vx1, vy1, rad_sm, ACCENT_SOFT, Some(ACCENT));
+                        fill_rounded_rect(pixels, width, height, vx0, vy0, vx1, vy1, rad_sm, ACCENT_SOFT, Some(ACCENT));
                     } else {
-                        fill_rounded_rect(&mut pixels, width, height, vx0, vy0, vx1, vy1, rad_sm, BG_INPUT, Some(BORDER_SUB));
+                        fill_rounded_rect(pixels, width, height, vx0, vy0, vx1, vy1, rad_sm, BG_INPUT, Some(BORDER_SUB));
                     }
                 }
                 if *scroll_track {
                     let sx0 = (right + px(3)).min(width - one);
                     let sx1 = (sx0 + px(4).max(2)).min(width - one);
-                    fill(&mut pixels, sx0, y0, sx1, y1, SCROLL_TRACK);
+                    fill(pixels, sx0, y0, sx1, y1, SCROLL_TRACK);
                     if *scroll_thumb {
                         let thumb_col = if *selected { SCROLL_THUMB_HOVER } else { SCROLL_THUMB };
-                        fill_rounded_rect(&mut pixels, width, height, sx0, y0, sx1, y1, px(2), thumb_col, None);
+                        fill_rounded_rect(pixels, width, height, sx0, y0, sx1, y1, px(2), thumb_col, None);
                     }
                 }
             }
             Band::Rule => {
                 let line = px(y + rh / 2);
-                fill(&mut pixels, px(look.margin), line, width - px(look.margin), line + one, RULE);
+                fill(pixels, px(look.margin), line, width - px(look.margin), line + one, RULE);
             }
             Band::Bars(bars) => {
                 // Rounded input frame, baseline, and the frame-time bars in slots of three
@@ -623,7 +788,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (left, right) = (look.margin, w - look.margin);
                 let frame_pad = px(4).max(1);
                 fill_rounded_rect(
-                    &mut pixels,
+                    pixels,
                     width,
                     height,
                     px(left).saturating_sub(frame_pad),
@@ -635,12 +800,12 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                     Some(BORDER_SUB),
                 );
                 let base = y + rh - 2;
-                fill(&mut pixels, px(left), px(base), px(right), (px(base) + one).min(y1), RULE);
+                fill(pixels, px(left), px(base), px(right), (px(base) + one).min(y1), RULE);
                 let shown = bars.len().min(((right - left) / 3) as usize);
                 let mut x = right - shown as u32 * 3;
                 for &(tall, tone_of) in &bars[bars.len() - shown..] {
                     let bar = (u32::from(tall) * (rh - 4) / 255).max(u32::from(tall > 0));
-                    fill(&mut pixels, px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
+                    fill(pixels, px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
                     x += 3;
                 }
                 y += rh;
@@ -650,17 +815,17 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (left, right) = (px(look.margin), px(w - look.margin));
                 let (top, bottom) = (px(y + 1), px(y + 1 + u32::from(*thick)));
                 let bottom = bottom.max(top + 1);
-                fill_rounded_rect(&mut pixels, width, height, left, top, right, bottom, px(2), SWITCH_TRACK_OFF, None);
+                fill_rounded_rect(pixels, width, height, left, top, right, bottom, px(2), SWITCH_TRACK_OFF, None);
                 let along = |at: u64| left + (at * u64::from(right - left) / u64::from(u16::MAX)) as u32;
                 let mut at = 0u64;
                 for &(len, colour) in parts {
                     let next = (at + u64::from(len)).min(u64::from(u16::MAX));
-                    fill(&mut pixels, along(at), top, along(next), bottom, colour);
+                    fill(pixels, along(at), top, along(next), bottom, colour);
                     at = next;
                 }
                 if let Some(mark) = mark {
                     let x = along(u64::from(*mark)).min(right - one);
-                    fill(&mut pixels, x, y0, x + one, y1, MARK);
+                    fill(pixels, x, y0, x + one, y1, MARK);
                 }
                 y += rh;
                 continue;
@@ -683,6 +848,8 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         y += rh;
     }
     let is_zh_tw = larp_core::i18n::language() == "zh-TW";
+    let mut masks_1x: Option<std::sync::Arc<AsciiMaskSet>> = None;
+    let mut masks_2x: Option<std::sync::Arc<AsciiMaskSet>> = None;
     for (column, top, big, text, colour) in texts {
         let mut col = column;
         for c in text.chars() {
@@ -728,38 +895,34 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                         }
                     }
                 } else {
-                    let inv_k = 1.0 / k;
-                    for y in y0..y1 {
-                        let (v0, v1) = ((y - y0) as f32 * inv_k, (y + 1 - y0) as f32 * inv_k);
-                        let gy0 = v0 as usize;
-                        let gy1 = glyph.len().min(v1.ceil() as usize);
-                        let inv_area = 1.0 / ((inv_k) * (v1 - v0));
-                        let row = (y * width) as usize;
-                        for x in x0..x1 {
-                            let (u0, u1) = ((x - x0) as f32 * inv_k, (x + 1 - x0) as f32 * inv_k);
-                            let gx0 = u0 as usize;
-                            let gx1 = glyph[0].len().min(u1.ceil() as usize);
-                            let mut cover = 0.0f32;
-                            for gy in gy0..gy1 {
-                                let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                                let grow = &glyph[gy];
-                                for gx in gx0..gx1 {
-                                    if grow[gx] {
-                                        cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
-                                    }
+                    let set = if big == 1 {
+                        masks_1x.get_or_insert_with(|| ascii_mask_set(k))
+                    } else {
+                        masks_2x.get_or_insert_with(|| ascii_mask_set(k))
+                    };
+                    if let Some(mask) = &set.glyphs[(c as usize).saturating_sub(0x20)] {
+                        let ch = (y1.saturating_sub(y0) as usize).min(mask.h);
+                        let cw_px = (x1.saturating_sub(x0) as usize).min(mask.w);
+                        let w_usize = width as usize;
+                        for dy in 0..ch {
+                            let mrow = &mask.alpha[dy * mask.w..dy * mask.w + cw_px];
+                            let prow = &mut pixels[(y0 as usize + dy) * w_usize + x0 as usize..];
+                            for (dx, &a_u16) in mrow.iter().enumerate() {
+                                let a = u32::from(a_u16);
+                                if a == 0 {
+                                    continue;
                                 }
-                            }
-                            let cover = (cover * inv_area).clamp(0.0, 1.0);
-                            if cover > 0.0 {
-                                let at = row + x as usize;
-                                let under = pixels[at];
-                                let a = (cover * 256.0 + 0.5) as u32;
-                                let inv = 256 - a;
-                                pixels[at] = [
-                                    ((u32::from(under[0]) * inv + u32::from(colour[0]) * a + 128) >> 8) as u8,
-                                    ((u32::from(under[1]) * inv + u32::from(colour[1]) * a + 128) >> 8) as u8,
-                                    ((u32::from(under[2]) * inv + u32::from(colour[2]) * a + 128) >> 8) as u8,
-                                ];
+                                if a >= 256 {
+                                    prow[dx] = colour;
+                                } else {
+                                    let under = prow[dx];
+                                    let inv = 256 - a;
+                                    prow[dx] = [
+                                        ((u32::from(under[0]) * inv + u32::from(colour[0]) * a + 128) >> 8) as u8,
+                                        ((u32::from(under[1]) * inv + u32::from(colour[1]) * a + 128) >> 8) as u8,
+                                        ((u32::from(under[2]) * inv + u32::from(colour[2]) * a + 128) >> 8) as u8,
+                                    ];
+                                }
                             }
                         }
                     }
@@ -793,10 +956,12 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             col += cw;
         }
     }
-    Picture {
-        width,
-        height,
-        pixels,
+    if !incremental {
+        Some((0, height))
+    } else if dirty_y0 < dirty_y1 {
+        Some((dirty_y0, dirty_y1))
+    } else {
+        None
     }
 }
 
@@ -938,13 +1103,31 @@ pub(crate) fn encode_to_vec(picture: &Picture, texel: Texel, dst: &mut Vec<u8>, 
     assert!(pitch >= row_bytes, "overlay pitch {pitch} smaller than row bytes {row_bytes}");
     let total = pitch * picture.height as usize;
     dst.resize(total, 0);
+    encode_rows(&picture.pixels, picture.width, picture.height, 0, picture.height, texel, dst, pitch);
+}
 
-    let width = picture.width as usize;
-    let height = picture.height as usize;
+/// Encodes rows `[y_start..y_end)` of `pixels` (`width x height`) into `dst`.
+fn encode_rows(
+    pixels: &[[u8; 3]],
+    width: u32,
+    height: u32,
+    y_start: u32,
+    y_end: u32,
+    texel: Texel,
+    dst: &mut [u8],
+    pitch: usize,
+) {
+    let w = width as usize;
+    let row_bytes = w * texel.bytes();
+    let ys = y_start.min(height) as usize;
+    let ye = y_end.min(height) as usize;
+    if ys >= ye {
+        return;
+    }
     match texel {
         Texel::Rgba8 => {
-            for y in 0..height {
-                let row = &picture.pixels[y * width..(y + 1) * width];
+            for y in ys..ye {
+                let row = &pixels[y * w..(y + 1) * w];
                 let out = &mut dst[y * pitch..y * pitch + row_bytes];
                 for (&[r, g, b], px) in row.iter().zip(out.chunks_exact_mut(4)) {
                     px.copy_from_slice(&[r, g, b, 255]);
@@ -952,8 +1135,8 @@ pub(crate) fn encode_to_vec(picture: &Picture, texel: Texel, dst: &mut Vec<u8>, 
             }
         }
         Texel::Bgra8 => {
-            for y in 0..height {
-                let row = &picture.pixels[y * width..(y + 1) * width];
+            for y in ys..ye {
+                let row = &pixels[y * w..(y + 1) * w];
                 let out = &mut dst[y * pitch..y * pitch + row_bytes];
                 for (&[r, g, b], px) in row.iter().zip(out.chunks_exact_mut(4)) {
                     px.copy_from_slice(&[b, g, r, 255]);
@@ -973,13 +1156,19 @@ pub(crate) fn encode_to_vec(picture: &Picture, texel: Texel, dst: &mut Vec<u8>, 
                         u32::from(pq_lut[idx.min(4096)])
                     }
                 };
-                // 256-entry direct-mapped cache for solid/band/anti-aliased text colors.
+                // 1-entry run-length cache + 256-entry direct-mapped cache for solid/anti-aliased text.
                 let mut cache = [(u32::MAX, 0u32); 256];
-                for y in 0..height {
-                    let row = &picture.pixels[y * width..(y + 1) * width];
+                let mut last_key = u32::MAX;
+                let mut last_bytes = [0u8; 4];
+                for y in ys..ye {
+                    let row = &pixels[y * w..(y + 1) * w];
                     let out = &mut dst[y * pitch..y * pitch + row_bytes];
                     for (&[r, g, b], px) in row.iter().zip(out.chunks_exact_mut(4)) {
                         let key = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                        if key == last_key {
+                            px.copy_from_slice(&last_bytes);
+                            continue;
+                        }
                         let slot = (usize::from(r).wrapping_mul(37)
                             ^ usize::from(g).wrapping_mul(17)
                             ^ usize::from(b))
@@ -997,47 +1186,62 @@ pub(crate) fn encode_to_vec(picture: &Picture, texel: Texel, dst: &mut Vec<u8>, 
                             cache[slot] = (key, packed);
                             packed
                         };
-                        px.copy_from_slice(&v.to_ne_bytes());
+                        last_key = key;
+                        last_bytes = v.to_ne_bytes();
+                        px.copy_from_slice(&last_bytes);
                     }
                 }
             } else {
-                for y in 0..height {
-                    let row = &picture.pixels[y * width..(y + 1) * width];
+                let mut last_key = u32::MAX;
+                let mut last_bytes = [0u8; 4];
+                for y in ys..ye {
+                    let row = &pixels[y * w..(y + 1) * w];
                     let out = &mut dst[y * pitch..y * pitch + row_bytes];
                     for (&[r, g, b], px) in row.iter().zip(out.chunks_exact_mut(4)) {
-                        let ten = |v: u8| u32::from(v) * 1023 / 255;
-                        let v = ten(r) | (ten(g) << 10) | (ten(b) << 20) | (3 << 30);
-                        px.copy_from_slice(&v.to_ne_bytes());
+                        let key = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                        if key != last_key {
+                            let ten = |v: u8| u32::from(v) * 1023 / 255;
+                            let v = ten(r) | (ten(g) << 10) | (ten(b) << 20) | (3 << 30);
+                            last_key = key;
+                            last_bytes = v.to_ne_bytes();
+                        }
+                        px.copy_from_slice(&last_bytes);
                     }
                 }
             }
         }
         Texel::Rgba16f => {
             let lut = rgba16f_lut();
-            let alpha = half(1.0).to_ne_bytes();
-            for y in 0..height {
-                let row = &picture.pixels[y * width..(y + 1) * width];
+            let alpha = half(1.0);
+            let mut last_key = u32::MAX;
+            let mut last_bytes = [0u8; 8];
+            for y in ys..ye {
+                let row = &pixels[y * w..(y + 1) * w];
                 let out = &mut dst[y * pitch..y * pitch + row_bytes];
                 for (&[r, g, b], px) in row.iter().zip(out.chunks_exact_mut(8)) {
-                    px[0..2].copy_from_slice(&lut[usize::from(r)].to_ne_bytes());
-                    px[2..4].copy_from_slice(&lut[usize::from(g)].to_ne_bytes());
-                    px[4..6].copy_from_slice(&lut[usize::from(b)].to_ne_bytes());
-                    px[6..8].copy_from_slice(&alpha);
+                    let key = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                    if key != last_key {
+                        let packed = u64::from(lut[usize::from(r)])
+                            | (u64::from(lut[usize::from(g)]) << 16)
+                            | (u64::from(lut[usize::from(b)]) << 32)
+                            | (u64::from(alpha) << 48);
+                        last_key = key;
+                        last_bytes = packed.to_ne_bytes();
+                    }
+                    px.copy_from_slice(&last_bytes);
                 }
             }
         }
     }
 }
 
-/// The panel to draw at `place`: its number, its picture and the look it
-/// was drawn with (`look_of` gives it, or none if the panel does not fit),
-/// unless it is the one numbered `drawn`. Drawn outside the place's lock,
-/// which [`show`] takes.
-fn picture_timed(
+/// Fetches the latest panel if newer than `drawn` and computes its `Look` and
+/// middle grid without rasterizing yet.
+fn panel_timed(
     place: Place,
     drawn: u64,
     look_of: impl FnOnce(&Panel) -> Option<Look>,
-) -> Option<(u64, Picture, Look, Option<PanelGrid>, u64, u64)> {
+) -> Option<(u64, Panel, Look, Option<PanelGrid>, u64)> {
     let gather_start = Instant::now();
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
@@ -1058,6 +1262,20 @@ fn picture_timed(
     let look = look_of(&panel)?;
     let grid = (place == Place::Middle).then(|| compute_panel_grid(&panel, &Look::menu(1)));
     let gather_ns = gather_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    Some((number, panel, look, grid, gather_ns))
+}
+
+/// The panel to draw at `place`: its number, its picture and the look it
+/// was drawn with (`look_of` gives it, or none if the panel does not fit),
+/// unless it is the one numbered `drawn`. Drawn outside the place's lock,
+/// which [`show`] takes.
+#[cfg_attr(not(test), allow(dead_code))]
+fn picture_timed(
+    place: Place,
+    drawn: u64,
+    look_of: impl FnOnce(&Panel) -> Option<Look>,
+) -> Option<(u64, Picture, Look, Option<PanelGrid>, u64, u64)> {
+    let (number, panel, look, grid, gather_ns) = panel_timed(place, drawn, look_of)?;
     let paint_start = Instant::now();
     let pic = raster(&panel, look);
     let paint_ns = paint_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
@@ -1066,57 +1284,103 @@ fn picture_timed(
 
 pub(crate) use copy::{record, record_timed};
 
-/// `picture` made `fx` as wide and `fy` as high, each pixel the mean of what it covers:
-/// on ultrawide / non-16:9 monitors where the window stretches a mismatched swapchain or
-/// overlays are drawn onto native aspect buffers, rescaling preserves unstretched text & graphs.
-fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
-    let (w, h) = (picture.width as usize, picture.height as usize);
+fn squeeze_weights(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
+    let step = from as f32 / to as f32;
+    (0..to)
+        .map(|i| {
+            let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
+            (a.floor() as usize..(b.ceil() as usize).min(from))
+                .map(|j| (j, ((j + 1) as f32).min(b) - (j as f32).max(a)))
+                .filter(|&(_, wt)| wt > 0.0)
+                .map(|(j, wt)| (j, wt / step))
+                .collect()
+        })
+        .collect()
+}
+
+/// Rescales `src` (`src_w` x `src_h`) by `(fx, fy)` into `dst`, updating only the
+/// output rows affected by `dirty_src_y` when `dst` already holds the matching size.
+/// Returns `(out_w, out_h, dirty_out_y0, dirty_out_y1)`.
+fn squeeze_into(
+    src: &[[u8; 3]],
+    src_w: u32,
+    src_h: u32,
+    fx: f32,
+    fy: f32,
+    dirty_src_y: (u32, u32),
+    dst: &mut Vec<[u8; 3]>,
+) -> (u32, u32, u32, u32) {
+    let (w, h) = (src_w as usize, src_h as usize);
     let nw = ((w as f32 * fx).round() as usize).clamp(1, w.max(1));
     let nh = ((h as f32 * fy).round() as usize).clamp(1, h.max(1));
     if nw == w && nh == h {
-        return picture;
+        return (src_w, src_h, dirty_src_y.0, dirty_src_y.1);
     }
-    fn weights(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
-        let step = from as f32 / to as f32;
-        (0..to)
-            .map(|i| {
-                let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
-                (a.floor() as usize..(b.ceil() as usize).min(from))
-                    .map(|j| (j, ((j + 1) as f32).min(b) - (j as f32).max(a)))
-                    .filter(|&(_, wt)| wt > 0.0)
-                    .map(|(j, wt)| (j, wt / step))
-                    .collect()
-            })
-            .collect()
+    let full = dst.len() != nw * nh || (dirty_src_y.0 == 0 && dirty_src_y.1 >= src_h);
+    let (wx, wy) = (squeeze_weights(w, nw), squeeze_weights(h, nh));
+    let (oy0, oy1) = if full {
+        dst.resize(nw * nh, [0u8; 3]);
+        (0, nh)
+    } else {
+        let sy0 = dirty_src_y.0 as usize;
+        let sy1 = dirty_src_y.1 as usize;
+        let mut first = nh;
+        let mut last = 0;
+        for (oy, taps) in wy.iter().enumerate() {
+            if taps.iter().any(|&(j, _)| j >= sy0 && j < sy1) {
+                first = first.min(oy);
+                last = last.max(oy + 1);
+            }
+        }
+        if first >= last {
+            return (nw as u32, nh as u32, 0, 0);
+        }
+        (first, last)
+    };
+    let (ay0, ay1) = if full {
+        (0, h)
+    } else {
+        let mut first = h;
+        let mut last = 0;
+        for taps in &wy[oy0..oy1] {
+            for &(j, _) in taps {
+                first = first.min(j);
+                last = last.max(j + 1);
+            }
+        }
+        (first, last.min(h))
+    };
+    if ay0 >= ay1 {
+        return (nw as u32, nh as u32, 0, 0);
     }
-    let (wx, wy) = (weights(w, nw), weights(h, nh));
-    let mut across = vec![[0f32; 3]; nw * h];
-    for y in 0..h {
+    let mut across = vec![[0f32; 3]; nw * (ay1 - ay0)];
+    for y in ay0..ay1 {
+        let ay = y - ay0;
         for (x, taps) in wx.iter().enumerate() {
             let mut sum = [0f32; 3];
             for &(j, wt) in taps {
-                let p = picture.pixels[y * w + j];
+                let p = src[y * w + j];
                 for n in 0..3 {
                     sum[n] += f32::from(p[n]) * wt;
                 }
             }
-            across[y * nw + x] = sum;
+            across[ay * nw + x] = sum;
         }
     }
-    let mut pixels = vec![[0u8; 3]; nw * nh];
-    for (y, taps) in wy.iter().enumerate() {
+    for (rel_y, taps) in wy[oy0..oy1].iter().enumerate() {
+        let oy = oy0 + rel_y;
         for x in 0..nw {
             let mut sum = [0f32; 3];
             for &(j, wt) in taps {
-                let p = across[j * nw + x];
+                let p = across[(j - ay0) * nw + x];
                 for n in 0..3 {
                     sum[n] += p[n] * wt;
                 }
             }
-            pixels[y * nw + x] = sum.map(|v| v.round().clamp(0.0, 255.0) as u8);
+            dst[oy * nw + x] = sum.map(|v| v.round().clamp(0.0, 255.0) as u8);
         }
     }
-    Picture { width: nw as u32, height: nh as u32, pixels }
+    (nw as u32, nh as u32, oy0 as u32, oy1 as u32)
 }
 
 /// How much narrower (or shorter) an overlay panel is drawn on an output `width` x `height`,
@@ -1141,8 +1405,8 @@ mod copy {
     use windows::Win32::Graphics::Dxgi::Common::*;
 
     use super::{
-        Look, PLACES, Panel, Place, SLOTS, Texel, encode_to_vec, picture_timed, report_slow_overlay, scale, size,
-        squeeze, squeeze_of,
+        Look, PLACES, Panel, Place, SLOTS, Texel, encode_rows, panel_timed, raster_into, report_slow_overlay, scale,
+        size, squeeze_into, squeeze_of,
     };
 
     const UPLOAD_RING: usize = 4;
@@ -1162,14 +1426,37 @@ mod copy {
         in_flight: Arc<AtomicU64>,
     }
 
-    /// A place's drawn panel: an N-buffered ring of upload buffers laid out as
-    /// textures of the back buffer's format, a cached CPU staging buffer, and
-    /// the number of the panel currently encoded.
+    struct CachedPanel {
+        panel: Panel,
+        look: Look,
+        src_w: u32,
+        src_h: u32,
+        unsqueezed: Vec<[u8; 3]>,
+        out_w: u32,
+        out_h: u32,
+        squeezed: Vec<[u8; 3]>,
+        pitch: usize,
+    }
+
+    struct GpuTexture {
+        resource: ID3D12Resource,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        state: D3D12_RESOURCE_STATES,
+    }
+
+    /// A place's drawn panel: a persistent GPU `DEFAULT`-heap texture, an
+    /// N-buffered ring of upload buffers for dirty sub-region uploads, a cached
+    /// CPU staging/pixel buffer, and the number of the panel currently encoded.
     struct Drawn {
         output: (u32, u32, i32, (u32, u32)),
         ring: Vec<UploadSlot>,
-        active: Option<(usize, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        tex: Option<GpuTexture>,
+        tex_dirty_y: Option<(u32, u32)>,
         fallback: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        fallback_number: u64,
+        cached: Option<CachedPanel>,
         staging: Vec<u8>,
         number: u64,
         /// How far the picture stands in from the output's edges (the
@@ -1311,7 +1598,7 @@ mod copy {
                 continue;
             }
             let sq = *sq.get_or_insert_with(|| squeeze_of(width, height));
-            if let Some((buf, token)) = record_one(
+            if let Some((buf, extra_buf, token)) = record_one(
                 host,
                 list,
                 back,
@@ -1328,6 +1615,9 @@ mod copy {
                 &mut record_ns,
             ) {
                 buffers.push(buf);
+                if let Some(extra) = extra_buf {
+                    buffers.push(extra);
+                }
                 if let Some(t) = token {
                     tokens.push(t);
                 }
@@ -1344,6 +1634,120 @@ mod copy {
             upload_copy_ns,
             record_ns,
         })
+    }
+
+    fn create_gpu_texture(
+        list: &ID3D12GraphicsCommandList,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Option<GpuTexture> {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: `list` is an open command list whose owning device stays alive for the host lifetime.
+        unsafe { list.GetDevice(&mut device) }.ok()?;
+        let device = device?;
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
+            CreationNodeMask: 0,
+            VisibleNodeMask: 0,
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: valid heap properties and texture descriptor.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut resource,
+            )
+        }
+        .ok()?;
+        Some(GpuTexture {
+            resource: resource?,
+            width,
+            height,
+            format,
+            state: D3D12_RESOURCE_STATE_COPY_DEST,
+        })
+    }
+
+    fn transition_tex(
+        list: &ID3D12GraphicsCommandList,
+        tex: &mut GpuTexture,
+        after: D3D12_RESOURCE_STATES,
+    ) {
+        if tex.state == after {
+            return;
+        }
+        let barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: borrowed pointer never released by ManuallyDrop.
+                    pResource: unsafe { std::mem::transmute_copy(&tex.resource) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: tex.state,
+                    StateAfter: after,
+                }),
+            },
+        };
+        // SAFETY: `list` is an open graphics command list and `tex.state` matches current GPU state.
+        unsafe { list.ResourceBarrier(&[barrier]) };
+        tex.state = after;
+    }
+
+    fn acquire_upload_slot<'a>(
+        host: &crate::host::Host,
+        ring: &'a mut Vec<UploadSlot>,
+        needed: u64,
+        alloc_hint: u64,
+    ) -> Option<(usize, &'a mut UploadSlot)> {
+        let (_, finished) = crate::host::submissions();
+        let alloc_bytes = (alloc_hint + alloc_hint / 4).max(needed).next_multiple_of(65_536);
+        let mut chosen = ring
+            .iter()
+            .position(|s| s.in_flight.load(Ordering::Acquire) <= finished && s.capacity >= needed);
+        if chosen.is_none()
+            && let Some(idx) = ring.iter().position(|s| s.in_flight.load(Ordering::Acquire) <= finished)
+        {
+            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, alloc_bytes)?;
+            ring[idx] = UploadSlot {
+                resource,
+                data: MappedPtr(data),
+                capacity: alloc_bytes,
+                in_flight: Arc::new(AtomicU64::new(0)),
+            };
+            chosen = Some(idx);
+        }
+        if chosen.is_none() && ring.len() < UPLOAD_RING {
+            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, alloc_bytes)?;
+            ring.push(UploadSlot {
+                resource,
+                data: MappedPtr(data),
+                capacity: alloc_bytes,
+                in_flight: Arc::new(AtomicU64::new(0)),
+            });
+            chosen = Some(ring.len() - 1);
+        }
+        let idx = chosen?;
+        Some((idx, &mut ring[idx]))
     }
 
     /// [`record`] for the panel at `place`.
@@ -1363,15 +1767,18 @@ mod copy {
         paint_encode_ns: &mut u64,
         upload_copy_ns: &mut u64,
         record_ns: &mut u64,
-    ) -> Option<(ID3D12Resource, Option<(Arc<AtomicU64>, u64)>)> {
+    ) -> Option<(ID3D12Resource, Option<ID3D12Resource>, Option<(Arc<AtomicU64>, u64)>)> {
         let lock_start = Instant::now();
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let output = (width, height, format.0, sq);
         let d = drawn.get_or_insert_with(|| Drawn {
             output,
             ring: Vec::new(),
-            active: None,
+            tex: None,
+            tex_dirty_y: None,
             fallback: None,
+            fallback_number: 0,
+            cached: None,
             staging: Vec::new(),
             number: 0,
             inset: 0,
@@ -1381,15 +1788,17 @@ mod copy {
                 super::clear_middle_layout();
             }
             d.output = output;
-            d.ring.clear();
-            d.active = None;
+            d.tex = None;
+            d.tex_dirty_y = None;
             d.fallback = None;
+            d.fallback_number = 0;
+            d.cached = None;
             d.number = 0;
             d.inset = 0;
         }
         let slot_num = SLOTS[place as usize].number.load(Ordering::Acquire);
-        let unchanged = slot_num != 0 && slot_num == d.number && (d.active.is_some() || d.fallback.is_some());
-        let pic = if unchanged {
+        let unchanged = slot_num != 0 && slot_num == d.number && d.cached.is_some();
+        let next = if unchanged {
             None
         } else {
             let look_of = |panel: &Panel| match place {
@@ -1403,140 +1812,252 @@ mod copy {
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
                 }
             };
-            let p = picture_timed(place, d.number, look_of);
+            let p = panel_timed(place, d.number, look_of);
             *gather_ns = gather_ns.saturating_add(lock_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
             p
         };
-        if let Some((number, picture, look, grid, pic_gather_ns, pic_paint_ns)) = pic {
-            // `lock_start.elapsed()` already covers `picture_timed`; add only its
-            // internal gather split? No, subtract `pic_paint_ns` from `gather_ns` so
-            // gather and paint don't double-count!
-            *gather_ns = gather_ns.saturating_sub(pic_paint_ns);
-            let _ = pic_gather_ns;
+
+        if let Some((number, panel, look, grid, _pic_gather_ns)) = next {
+            let paint_start = Instant::now();
+            let (raw_w, raw_h) = size(&panel, &look);
+            let src_w = look.px(raw_w).max(1);
+            let src_h = look.px(raw_h).max(1);
+            let mut prev_cached = d.cached.take();
+            let mut unsqueezed = prev_cached.as_mut().map_or_else(Vec::new, |c| std::mem::take(&mut c.unsqueezed));
+            let mut squeezed = prev_cached.as_mut().map_or_else(Vec::new, |c| std::mem::take(&mut c.squeezed));
+            let prev_panel = prev_cached.as_ref().filter(|c| c.look == look).map(|c| &c.panel);
+            let dirty_src = raster_into(&panel, look, prev_panel, &mut unsqueezed);
 
             let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
-            let picture = squeeze(picture, fx, fy);
-
-            let encode_start = Instant::now();
-            let pitch = (picture.width as u64 * texel.bytes() as u64)
-                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let needed = pitch * u64::from(picture.height);
-            encode_to_vec(&picture, texel, &mut d.staging, pitch as usize);
-            *paint_encode_ns = paint_encode_ns
-                .saturating_add(pic_paint_ns)
-                .saturating_add(encode_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
-
-            let upload_start = Instant::now();
-            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: 0,
-                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: format,
-                    Width: picture.width,
-                    Height: picture.height,
-                    Depth: 1,
-                    RowPitch: pitch as u32,
-                },
+            let (out_w, out_h, dirty_y0, dirty_y1) = if let Some((sy0, sy1)) = dirty_src {
+                let is_full = prev_panel.is_none() || (sy0 == 0 && sy1 >= src_h);
+                let src_range = if is_full { (0, src_h) } else { (sy0, sy1) };
+                if sq == (4096, 4096) {
+                    squeezed.clear();
+                    (src_w, src_h, src_range.0, src_range.1)
+                } else {
+                    if is_full {
+                        squeezed.clear();
+                    }
+                    squeeze_into(&unsqueezed, src_w, src_h, fx, fy, src_range, &mut squeezed)
+                }
+            } else if let Some(prev) = prev_cached.as_ref() {
+                (prev.out_w, prev.out_h, 0, 0)
+            } else {
+                (src_w, src_h, 0, 0)
             };
 
-            if track_ring {
-                let (_, finished) = crate::host::submissions();
-                let mut chosen = d
-                    .ring
-                    .iter()
-                    .position(|s| s.in_flight.load(Ordering::Acquire) <= finished && s.capacity >= needed);
-                if chosen.is_none()
-                    && let Some(idx) = d.ring.iter().position(|s| s.in_flight.load(Ordering::Acquire) <= finished)
-                {
-                    let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, needed)?;
-                    d.ring[idx] = UploadSlot {
-                        resource,
-                        data: MappedPtr(data),
-                        capacity: needed,
-                        in_flight: Arc::new(AtomicU64::new(0)),
-                    };
-                    chosen = Some(idx);
-                }
-                if chosen.is_none() && d.ring.len() < UPLOAD_RING {
-                    let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, needed)?;
-                    d.ring.push(UploadSlot {
-                        resource,
-                        data: MappedPtr(data),
-                        capacity: needed,
-                        in_flight: Arc::new(AtomicU64::new(0)),
-                    });
-                    chosen = Some(d.ring.len() - 1);
-                }
-                if let Some(idx) = chosen {
-                    // SAFETY: slot `in_flight <= finished`, so the GPU is done with it,
-                    // and `d.staging.len() == needed <= slot.capacity`.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(d.staging.as_ptr(), d.ring[idx].data.0, d.staging.len());
-                    }
-                    d.active = Some((idx, footprint));
-                    d.fallback = None;
-                } else {
-                    let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, needed)?;
-                    // SAFETY: newly allocated upload buffer of `needed` bytes.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(d.staging.as_ptr(), data, d.staging.len());
-                    }
-                    d.active = None;
-                    d.fallback = Some((resource, footprint));
-                }
-            } else {
-                let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, needed)?;
-                // SAFETY: newly allocated upload buffer of `needed` bytes.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(d.staging.as_ptr(), data, d.staging.len());
-                }
-                d.active = None;
-                d.fallback = Some((resource, footprint));
+            let pitch = (out_w as usize * texel.bytes())
+                .next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize);
+            let needed = pitch * out_h as usize;
+            let resized_staging = d.staging.len() != needed;
+            if resized_staging {
+                d.staging.resize(needed, 0);
             }
+            let (enc_y0, enc_y1) = if resized_staging { (0, out_h) } else { (dirty_y0, dirty_y1) };
+            if enc_y0 < enc_y1 {
+                let enc_pixels = if squeezed.is_empty() { &unsqueezed } else { &squeezed };
+                encode_rows(enc_pixels, out_w, out_h, enc_y0, enc_y1, texel, &mut d.staging, pitch);
+                d.tex_dirty_y = Some(match d.tex_dirty_y {
+                    Some((a, b)) if !resized_staging => (a.min(enc_y0), b.max(enc_y1)),
+                    _ => (0, out_h),
+                });
+                d.fallback_number = 0;
+            }
+            *paint_encode_ns = paint_encode_ns
+                .saturating_add(paint_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+
+            d.cached = Some(CachedPanel {
+                panel,
+                look,
+                src_w,
+                src_h,
+                unsqueezed,
+                out_w,
+                out_h,
+                squeezed,
+                pitch,
+            });
             if place == Place::Middle {
-                super::record_middle_layout((width, height), (picture.width, picture.height), grid);
+                super::record_middle_layout((width, height), (out_w, out_h), grid);
             }
             d.number = number;
             d.inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
-            *upload_copy_ns = upload_copy_ns.saturating_add(upload_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
         }
 
-        let rec_start = Instant::now();
-        let (buffer, footprint, token) = if let Some((idx, footprint)) = d.active {
-            let slot = &d.ring[idx];
-            let tok = if track_ring {
-                let prev = slot.in_flight.swap(u64::MAX, Ordering::AcqRel);
-                Some((slot.in_flight.clone(), prev))
-            } else {
-                None
-            };
-            (&slot.resource, footprint, tok)
-        } else if let Some((buffer, footprint)) = d.fallback.as_ref() {
-            (buffer, *footprint, None)
-        } else {
-            return None;
-        };
-
-        let f = footprint.Footprint;
+        let cached = d.cached.as_ref()?;
+        let (pic_w, pic_h, pitch) = (cached.out_w, cached.out_h, cached.pitch);
         let inset = d.inset;
-        if f.Width + inset > width || f.Height + inset > height {
-            if let Some((tok, prev)) = token {
-                tok.store(prev, Ordering::Release);
-            }
+        if pic_w + inset > width || pic_h + inset > height {
             if place == Place::Middle {
                 super::clear_middle_layout();
             }
             return None;
         }
         let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Middle => ((width - pic_w) / 2, (height - pic_h) / 2),
             Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+            Place::Top => ((width - pic_w) / 2, inset),
         };
+
+        if track_ring {
+            let need_new_tex = d
+                .tex
+                .as_ref()
+                .is_none_or(|t| t.width != pic_w || t.height < pic_h || t.format != format);
+            if need_new_tex {
+                let tex_h = pic_h.next_multiple_of(64).max(pic_h);
+                if let Some(new_tex) = create_gpu_texture(list, pic_w, tex_h, format) {
+                    d.tex = Some(new_tex);
+                    d.tex_dirty_y = Some((0, pic_h));
+                } else {
+                    d.tex = None;
+                }
+            }
+
+            if d.tex.is_some() {
+                let mut token = None;
+                let mut used_upload: Option<ID3D12Resource> = None;
+                if let Some((dy0, dy1)) = d.tex_dirty_y.take() {
+                    let dy0 = dy0.min(pic_h);
+                    let dy1 = dy1.min(pic_h);
+                    if dy0 < dy1 {
+                        let dirty_h = dy1 - dy0;
+                        let dirty_bytes = (pitch as u64) * u64::from(dirty_h);
+                        let full_bytes = (pitch as u64) * u64::from(pic_h);
+                        let upload_start = Instant::now();
+                        let copied_slot =
+                            acquire_upload_slot(host, &mut d.ring, dirty_bytes, full_bytes).map(|(_idx, slot)| {
+                                let src_off = dy0 as usize * pitch;
+                                let copy_len = dirty_h as usize * pitch;
+                                // SAFETY: slot is idle (`in_flight <= finished`) and `copy_len <= slot.capacity`.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        d.staging[src_off..src_off + copy_len].as_ptr(),
+                                        slot.data.0,
+                                        copy_len,
+                                    );
+                                }
+                                let prev = slot.in_flight.swap(u64::MAX, Ordering::AcqRel);
+                                (slot.resource.clone(), (slot.in_flight.clone(), prev))
+                            });
+                        let (upload_res, tok) = if let Some((res, tok)) = copied_slot {
+                            (res, Some(tok))
+                        } else if let Some((res, data)) = host.upload_buffer(crate::hostmem::Pool::Upload, dirty_bytes)
+                        {
+                            let src_off = dy0 as usize * pitch;
+                            let copy_len = dirty_h as usize * pitch;
+                            // SAFETY: newly allocated upload buffer of `dirty_bytes`.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    d.staging[src_off..src_off + copy_len].as_ptr(),
+                                    data,
+                                    copy_len,
+                                );
+                            }
+                            (res, None)
+                        } else {
+                            d.tex_dirty_y = Some((dy0, dy1));
+                            return None;
+                        };
+                        token = tok;
+                        *upload_copy_ns =
+                            upload_copy_ns.saturating_add(upload_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+
+                        let rec_start = Instant::now();
+                        let tex = d.tex.as_mut().expect("checked is_some");
+                        transition_tex(list, tex, D3D12_RESOURCE_STATE_COPY_DEST);
+                        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: format,
+                                Width: pic_w,
+                                Height: dirty_h,
+                                Depth: 1,
+                                RowPitch: pitch as u32,
+                            },
+                        };
+                        let from_upload = D3D12_TEXTURE_COPY_LOCATION {
+                            // SAFETY: borrowed pointer never released; `upload_res` returned in `Recorded.buffers`.
+                            pResource: unsafe { std::mem::transmute_copy(&upload_res) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                        };
+                        let to_tex = D3D12_TEXTURE_COPY_LOCATION {
+                            // SAFETY: borrowed pointer never released.
+                            pResource: unsafe { std::mem::transmute_copy(&tex.resource) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        };
+                        // SAFETY: `to_tex` is in `COPY_DEST` and fits `(0..pic_w, dy0..dy1)`.
+                        unsafe { list.CopyTextureRegion(&to_tex, 0, dy0, 0, &from_upload, None) };
+                        used_upload = Some(upload_res);
+                        *record_ns =
+                            record_ns.saturating_add(rec_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+                    }
+                }
+
+                let rec_start = Instant::now();
+                let tex = d.tex.as_mut().expect("checked is_some");
+                transition_tex(list, tex, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                let src_box = D3D12_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: pic_w,
+                    bottom: pic_h,
+                    back: 1,
+                };
+                let from_tex = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: borrowed pointer never released.
+                    pResource: unsafe { std::mem::transmute_copy(&tex.resource) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let to_back = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: borrowed pointer never released.
+                    pResource: unsafe { std::mem::transmute_copy(back) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                // SAFETY: `tex` is in `COPY_SOURCE`, `back` is in `COPY_DEST`, and `(x, y, pic_w, pic_h)` fits.
+                unsafe { list.CopyTextureRegion(&to_back, x, y, 0, &from_tex, Some(&src_box)) };
+                *record_ns = record_ns.saturating_add(rec_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+                return Some((tex.resource.clone(), used_upload, token));
+            }
+        }
+
+        // Fallback path (`!track_ring` FG presents, or if `DEFAULT` texture creation failed).
+        if d.fallback.is_none() || d.fallback_number != d.number {
+            let upload_start = Instant::now();
+            let needed = d.staging.len() as u64;
+            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, needed)?;
+            // SAFETY: newly allocated upload buffer of `needed` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(d.staging.as_ptr(), data, d.staging.len());
+            }
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: format,
+                    Width: pic_w,
+                    Height: pic_h,
+                    Depth: 1,
+                    RowPitch: pitch as u32,
+                },
+            };
+            d.fallback = Some((resource, footprint));
+            d.fallback_number = d.number;
+            *upload_copy_ns =
+                upload_copy_ns.saturating_add(upload_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+        }
+        let rec_start = Instant::now();
+        let (buffer, footprint) = d.fallback.as_ref()?;
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
@@ -1544,12 +2065,10 @@ mod copy {
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
-        // SAFETY: an open list; the back buffer is a copy destination and
-        // holds the footprint at (x, y); the caller keeps the buffer until
-        // the list has run.
+        // SAFETY: an open list; the back buffer is a copy destination and holds the footprint at (x, y).
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
         *record_ns = record_ns.saturating_add(rec_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
-        Some((buffer.clone(), token))
+        Some((buffer.clone(), None, None))
     }
 }
 
@@ -1674,5 +2193,61 @@ mod tests {
             "failed middle redraw must clear stale MIDDLE_LAYOUT"
         );
         super::hide();
+    }
+
+    #[test]
+    fn incremental_raster_and_squeeze_match_full_render() {
+        let p1 = Panel {
+            columns: 36,
+            rows: vec![
+                Row {
+                    band: Band::Title,
+                    spans: vec![Span { column: 0, text: "Performance".into(), tone: Tone::Heading }],
+                },
+                Row {
+                    band: Band::Head,
+                    spans: vec![
+                        Span { column: 0, text: "60".into(), tone: Tone::Heading },
+                        Span { column: 5, text: "fps".into(), tone: Tone::Dim },
+                    ],
+                },
+                Row { band: Band::Card, spans: vec![Span { column: 0, text: "CPU".into(), tone: Tone::Text }] },
+                Row { band: Band::Card, spans: vec![Span { column: 0, text: "GPU".into(), tone: Tone::Text }] },
+                Row {
+                    band: Band::Meter { parts: vec![(32768, [229, 72, 77])], mark: Some(50000), thick: 4 },
+                    spans: Vec::new(),
+                },
+                Row {
+                    band: Band::Bars(vec![(100, Tone::Dim), (200, Tone::Rgb([229, 72, 77]))]),
+                    spans: Vec::new(),
+                },
+            ],
+        };
+        let mut p2 = p1.clone();
+        p2.rows[1].spans[0].text = "59".into();
+        p2.rows[4].band = Band::Meter { parts: vec![(40000, [229, 72, 77])], mark: Some(50000), thick: 4 };
+
+        for look in [Look::corner(1.125), Look::menu(2)] {
+            let mut inc_pixels = Vec::new();
+            let first = super::raster_into(&p1, look, None, &mut inc_pixels);
+            assert!(first.is_some());
+            let dirty = super::raster_into(&p2, look, Some(&p1), &mut inc_pixels);
+            assert!(dirty.is_some());
+            let full = super::raster(&p2, look);
+            assert_eq!(inc_pixels, full.pixels, "incremental raster mismatch for {look:?}");
+
+            // Verify incremental squeeze matches full squeeze.
+            let (raw_w, raw_h) = super::size(&p2, &look);
+            let (sw, sh) = (look.px(raw_w).max(1), look.px(raw_h).max(1));
+            let mut inc_sq = Vec::new();
+            let full1 = super::raster(&p1, look);
+            super::squeeze_into(&full1.pixels, sw, sh, 0.75, 1.0, (0, sh), &mut inc_sq);
+            let sy = dirty.unwrap();
+            let (_, _, oy0, oy1) = super::squeeze_into(&inc_pixels, sw, sh, 0.75, 1.0, sy, &mut inc_sq);
+            assert!(oy0 < oy1);
+            let mut full_sq = Vec::new();
+            super::squeeze_into(&full.pixels, sw, sh, 0.75, 1.0, (0, sh), &mut full_sq);
+            assert_eq!(inc_sq, full_sq, "incremental squeeze mismatch for {look:?}");
+        }
     }
 }
