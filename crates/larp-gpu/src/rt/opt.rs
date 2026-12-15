@@ -146,16 +146,22 @@ impl Memo {
     }
 
     fn put(&mut self, key: &[u64], answer: [u64; 3]) -> bool {
-        if self.answers.len() >= MEMO_MOST {
+        if let Some(existing) = self.answers.get_mut(key) {
+            *existing = answer;
             return false;
         }
+        let evicted = if self.answers.len() >= MEMO_MOST {
+            self.answers.clear();
+            true
+        } else {
+            false
+        };
         self.answers.insert(key.to_vec(), answer);
-        true
+        evicted
     }
 }
 
 static MEMO: Mutex<Option<Memo>> = Mutex::new(None);
-static MEMO_FULL: AtomicBool = AtomicBool::new(false);
 static MEMO_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[derive(Clone, Copy)]
@@ -190,7 +196,7 @@ pub(super) fn prebuild_known(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     info: &mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
 ) -> bool {
-    if !switches().memo || MEMO_FULL.load(Ordering::Relaxed) {
+    if !switches().memo {
         return false;
     }
     let (known, pending) = KEY.with(|k| {
@@ -220,26 +226,17 @@ pub(super) fn prebuild_asked(info: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREB
         return;
     }
     let misses = MEMO_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-    let kept = KEY.with(|k| {
+    let evicted = KEY.with(|k| {
         let mut m = MEMO.lock().unwrap_or_else(|e| e.into_inner());
-        if MEMO_FULL.load(Ordering::Relaxed) {
-            return true;
-        }
-        let kept = m
-            .get_or_insert_with(|| Memo { answers: HashMap::default() })
-            .put(&k.borrow(), info_words(info));
-        if !kept {
-            MEMO_FULL.store(true, Ordering::Relaxed);
-            *m = None;
-        }
-        kept
+        m.get_or_insert_with(|| Memo { answers: HashMap::default() })
+            .put(&k.borrow(), info_words(info))
     });
-    if !kept {
-        tracing::warn!(
+    if evicted {
+        tracing::debug!(
             shapes = MEMO_MOST,
             answered = MEMO_COUNTS[0].load(Ordering::Relaxed),
             asked = misses,
-            "RT prebuild memo full; releasing memo and querying driver directly"
+            "RT prebuild memo reached capacity; cleared for fresh entries"
         );
     }
 }
@@ -480,5 +477,21 @@ mod tests {
         assert_eq!(from_window::<u64>(&w, 0x10_0010), Some(0xdead_beef_cafe_babe));
         assert_eq!(from_window::<u32>(&w, 0x10_0016), None);
         assert_eq!(from_window::<u32>(&w, 0x0f_fffc), None);
+    }
+
+    #[test]
+    fn prebuild_memo_clears_at_capacity_and_updates_without_cloning_key() {
+        let mut memo = Memo { answers: HashMap::default() };
+        for i in 0..MEMO_MOST {
+            assert!(!memo.put(&[i as u64], [i as u64, 1, 2]));
+        }
+        assert_eq!(memo.answers.len(), MEMO_MOST);
+        // Existing key updates in place without triggering eviction.
+        assert!(!memo.put(&[0], [99, 1, 2]));
+        assert_eq!(memo.get(&[0]), Some([99, 1, 2]));
+        // Exceeding capacity clears old entries and keeps accepting fresh shapes.
+        assert!(memo.put(&[MEMO_MOST as u64], [7, 8, 9]));
+        assert_eq!(memo.answers.len(), 1);
+        assert_eq!(memo.get(&[MEMO_MOST as u64]), Some([7, 8, 9]));
     }
 }

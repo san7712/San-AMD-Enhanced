@@ -12,12 +12,22 @@
 
 use crate::host::FastMap;
 
-/// The pipelines (with root signature and name) one host list was told of
+/// The pipelines (with root signature and name hash) one host list was told of
 /// since its reset.
 #[derive(Default)]
 pub(crate) struct Noted {
     list: u64,
-    told: FastMap<(usize, usize), Box<str>>,
+    told: FastMap<(usize, usize), u64>,
+}
+
+#[inline]
+fn name_hash(name: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (name.len() as u64);
+    for &b in name.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 impl Noted {
@@ -29,10 +39,11 @@ impl Noted {
             self.told.clear();
             self.list = list;
         }
+        let hash = name_hash(name);
         match self.told.get(&(pso, root)) {
-            Some(told) if **told == *name => false,
+            Some(&told) if told == hash => false,
             _ => {
-                self.told.insert((pso, root), name.into());
+                self.told.insert((pso, root), hash);
                 true
             }
         }

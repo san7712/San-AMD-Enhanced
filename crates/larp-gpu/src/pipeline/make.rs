@@ -1911,8 +1911,8 @@ fn worker_count() -> usize {
         Some("medium" | "med") => (logical / 2).max(2),
         Some("high") => (logical * 3 / 4).clamp(2, 24),
         Some("max" | "full") => logical.clamp(2, 32),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
-        None => (logical * 3 / 4).clamp(2, 24),
+        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 6)),
+        None => (logical * 3 / 4).clamp(2, 6),
     };
     // On non-RDNA 4 AMD GPUs the default is at most 8: the driver's compiler (amdxc64) crashes
     // under heavy parallel load on older RDNA generations (larp #208); RDNA 4 (RX 9000) keeps
