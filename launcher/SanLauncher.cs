@@ -223,7 +223,7 @@ public class SanLauncherWindow : Window
     private string consoleMode = "series-x";
     private string fpsCap = "60";
     private string displayMode = "borderless";
-    private string psoWait = "1";
+    private string psoWait = "0";
     private string preloadThreads = "Auto";
     private string streamBudget = "Auto";
     private string promptStyle = "auto";
@@ -239,7 +239,7 @@ public class SanLauncherWindow : Window
     private bool hdrEnabled = false;
     private bool evenPacing = true;
     private bool asyncCompile = true;
-    private bool holdAll = true;
+    private bool holdAll = false;
     private bool skipEmpty = true;
     private string dynamicVram = "Auto"; // "Auto", "On", "Off"
     private bool perfOverlay = false;
@@ -4750,7 +4750,8 @@ public class SanLauncherWindow : Window
             if (MessageBox.Show("Reset in-game F10 settings back to launcher defaults?", "Reset F10 Settings",
                 MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
             f10Values.Clear();
-            f10Values["taa"] = "0";
+            f10Values["taa"] = "default";
+            f10Values["volumetrics_raymarch_resolution_unclamped"] = "off";
             f10Values["vrs_enabled"] = "on";
             SaveSettingsIni();
             ShowSettingsCategory(activeSettingsGroup);
@@ -5201,7 +5202,7 @@ public class SanLauncherWindow : Window
                         "PSO Wait Limit",
                         "Maximum milliseconds to wait for a missing pipeline state before deferring.",
                         "Caps how long a frame waits for a new shader pipeline before deferring.",
-                        new object[] { new ComboChoice("1", "1 ms (Recommended)"), new ComboChoice("8", "8 ms"), new ComboChoice("0", "0 ms (Unset)") },
+                        new object[] { new ComboChoice("0", "0 ms (Recommended)"), new ComboChoice("1", "1 ms"), new ComboChoice("8", "8 ms") },
                         psoWait,
                         delegate(string v) { psoWait = v; SaveLauncherConfig(); RefreshAll(); }));
                     advCount++;
@@ -5907,10 +5908,10 @@ public class SanLauncherWindow : Window
 
         // Clean, safe runtime defaults (never enable DRED, Anti-Lag 2 FG, or debug/diagnostic overrides)
         fpsCap = "60";
-        psoWait = "1";
+        psoWait = "0";
         evenPacing = true;
         asyncCompile = true;
-        holdAll = true;
+        holdAll = false;
         skipEmpty = true;
         bvhFences = "Auto";
         preloadThreads = lowCores ? "low" : "Auto";
@@ -5924,7 +5925,8 @@ public class SanLauncherWindow : Window
         f10Values["resolution"] = targetRes;
         f10Values["upscaler"] = "fsr";
         f10Values["upscaler_mode"] = targetFsrMode;
-        f10Values["taa"] = "0";
+        f10Values["taa"] = "default";
+        f10Values["volumetrics_raymarch_resolution_unclamped"] = "off";
         f10Values["vrs_enabled"] = "on";
         f10Values["lod_scale"] = "1";
         f10Values["frame_generation"] = "off";
@@ -5956,8 +5958,8 @@ public class SanLauncherWindow : Window
         dynamicVram = vram8Gb ? "On" : "Auto";
         streamBudget = vram8Gb ? "2000" : (vram10To12Gb ? "2500" : "Auto");
         preloadThreads = lowCores ? "low" : "Auto";
-        psoWait = "1";
-        holdAll = true;
+        psoWait = "0";
+        holdAll = false;
         asyncCompile = true;
         skipEmpty = true;
         bvhFences = "Auto";
@@ -7981,10 +7983,10 @@ public class SanLauncherWindow : Window
         psi.EnvironmentVariables["LARP_EVEN_PACING"] = evenPacing ? "1" : "0";
         psi.EnvironmentVariables["LARP_COMPILE_ASYNC"] = asyncCompile ? "1" : "0";
         psi.EnvironmentVariables["LARP_SKIP_EMPTY_LISTS"] = skipEmpty ? "1" : "0";
-        psi.EnvironmentVariables["LARP_DSTORAGE_WORKERS"] = "4";
-        psi.EnvironmentVariables["LARP_JOIN_WAKE"] = "1";
-        psi.EnvironmentVariables["LARP_SEND_AS_PREPARED_MIN_WEIGHT"] = "256";
-        psi.EnvironmentVariables["LARP_SEND_AS_PREPARED_PARTS"] = "2";
+        if (!psi.EnvironmentVariables.ContainsKey("LARP_SWAP_BUFFERS"))
+            psi.EnvironmentVariables["LARP_SWAP_BUFFERS"] = "3";
+        if (!psi.EnvironmentVariables.ContainsKey("LARP_SUBRENDER_WORKERS"))
+            psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = "6";
         if (string.Equals(dynamicVram, "On", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_DYNAMIC_VRAM"] = "1";
         else if (string.Equals(dynamicVram, "Off", StringComparison.OrdinalIgnoreCase))
@@ -7998,8 +8000,7 @@ public class SanLauncherWindow : Window
         if (preloadThreads == "Auto") psi.EnvironmentVariables.Remove("LARP_PRELOAD_THREADS");
         else psi.EnvironmentVariables["LARP_PRELOAD_THREADS"] = preloadThreads;
 
-        if (asyncCompile || psoWait == "0") psi.EnvironmentVariables.Remove("LARP_PIPELINE_WAIT_MS");
-        else psi.EnvironmentVariables["LARP_PIPELINE_WAIT_MS"] = psoWait;
+        psi.EnvironmentVariables["LARP_PIPELINE_WAIT_MS"] = (asyncCompile || psoWait == "0") ? "0" : psoWait;
 
         if (bvhFences == "Auto") psi.EnvironmentVariables.Remove("LARP_BVH_FENCES");
         else psi.EnvironmentVariables["LARP_BVH_FENCES"] = bvhFences;
@@ -9325,7 +9326,8 @@ public class SanLauncherWindow : Window
     {
         if (!File.Exists(settingsIniPath))
         {
-            f10Values["taa"] = "0";
+            f10Values["taa"] = "default";
+            f10Values["volumetrics_raymarch_resolution_unclamped"] = "off";
             f10Values["vrs_enabled"] = "on";
             SaveSettingsIni();
         }
