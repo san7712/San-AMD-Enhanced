@@ -705,11 +705,18 @@ impl Layout {
             body.iter()
                 .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
         });
+        const MAX_BATCH: usize = 64 * 1024;
+        let slice_len = m.height as usize * bytes;
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
+            let linear_z = z as usize * depth_pitch;
+            if linear && m.pitch == m.width && row_pitch == bytes && slice_len <= MAX_BATCH {
+                copy_run::<DETILE>(src, dst, base as usize, linear_z, slice_len);
+                continue;
+            }
             for y in 0..m.height {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                let linear_row = linear_z + y as usize * row_pitch;
                 if linear {
                     let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
                     copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
