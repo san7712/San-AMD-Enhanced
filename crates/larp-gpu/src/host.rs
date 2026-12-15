@@ -1031,6 +1031,11 @@ fn sweep() {
                         32
                     });
                     crate::shadow::let_go_idle();
+                    let trim_now = now_ms();
+                    let trim_finished = finished();
+                    crate::shadow::trim_uploads(trim_finished, trim_now);
+                    crate::heapfeed::trim_uploads(trim_finished, trim_now);
+                    crate::detile_gpu::trim_idle();
                     crate::rt::prune_live();
                     crate::card_pool::trim(2);
                     crate::copyslab::warm();
