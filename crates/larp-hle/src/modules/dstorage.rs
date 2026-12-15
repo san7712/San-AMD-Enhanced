@@ -1602,6 +1602,7 @@ mod queue_tests {
             clock: [0; 4],
             now: 0,
             lane_now: [0; 4],
+            finished_waiters: 0,
         };
         let mut lane = Lane {
             class: 0,
