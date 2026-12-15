@@ -1407,6 +1407,15 @@ pub fn holding_input() -> bool {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
+/// With pipelines waiting and none made for this long, the title is held for them no more
+/// ([`progress`], [`wait_until_all_made`]). Both waits had no limit, so anything that keeps a
+/// pipeline from being made kept the title at its menu for good, the count a few short of its
+/// end, with nothing in the log (larp-amd issues 1142 and 1140).
+const HOLD_STUCK: Duration = Duration::from_secs(180);
+
+/// None was made for [`HOLD_STUCK`] with some waiting, and none has been since.
+static STUCK: AtomicBool = AtomicBool::new(false);
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -1482,10 +1491,18 @@ pub fn wait_until_all_made() {
     let waiting = counted.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while counted.load(Ordering::Relaxed) > 0 {
+    while counted.load(Ordering::Relaxed) > 0 && !STUCK.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    if counted.load(Ordering::Relaxed) > 0 {
+        tracing::warn!(
+            still_waiting = counted.load(Ordering::Relaxed),
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: the title's render phases are built with pipelines still waiting that are not being made \
+             (said by the progress thread); the title goes on without them"
+        );
+    }
     if drawn {
         tracing::info!(
             queued_at_its_start = waiting,
@@ -1553,8 +1570,48 @@ fn progress() {
         let mut shown: Option<(u64, u64)> = None;
         // After a `drawn` hold: when it ended, and all that was finished then.
         let mut background: Option<(Instant, u64)> = None;
+        // All that was finished when one was last made, and when that was ([`HOLD_STUCK`]).
+        let mut still = (FINISHED.load(Ordering::Relaxed), Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            let finished = FINISHED.load(Ordering::Relaxed);
+            let all_waiting = WAITING.load(Ordering::Relaxed);
+            if finished != still.0 || all_waiting == 0 {
+                still = (finished, Instant::now());
+                STUCK.store(false, Ordering::Relaxed);
+            } else if !STUCK.load(Ordering::Relaxed) && still.1.elapsed() >= HOLD_STUCK {
+                let (lanes, first_compiles) = {
+                    let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        [q.requested.len(), q.first.len(), q.queued.len()],
+                        q.compiling.len(),
+                    )
+                };
+                tracing::warn!(
+                    waiting = all_waiting,
+                    s = HOLD_STUCK.as_secs(),
+                    workers_busy = BUSY.load(Ordering::Relaxed),
+                    title_threads_making = HERE_NOW.load(Ordering::Relaxed),
+                    queued_requested_first_rest = ?lanes,
+                    first_compiles_in_flight = first_compiles,
+                    held = HOLD.load(Ordering::Relaxed),
+                    "pipelines: none was made for this long with these still waiting; the title is held for them no \
+                     more (a draw with one of them is left out until it is made)"
+                );
+                STUCK.store(true, Ordering::Relaxed);
+                if HOLD.swap(false, Ordering::Relaxed) && drawn {
+                    // As at the end of a `drawn` hold, below.
+                    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    DRAWN_RELEASED.store(true, Ordering::Relaxed);
+                    AVAILABLE.notify_all();
+                }
+                if shown.take().is_some() {
+                    crate::overlay::hide_top();
+                }
+            }
+            if STUCK.load(Ordering::Relaxed) {
+                continue;
+            }
             if let Some((since, from)) = background
                 && WAITING.load(Ordering::Relaxed) == 0
             {
@@ -1938,8 +1995,11 @@ static WORKER_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 fn spawn_worker(i: usize, workers: usize) -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new()
-        .name(format!("larp-pipelines-{i}"))
+    let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
+    if crate::perf_flags::proxy_compat() {
+        builder = builder.stack_size(4 * 1024 * 1024);
+    }
+    let spawned = builder
         .spawn(move || {
             use windows::Win32::System::Threading::{
                 GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,

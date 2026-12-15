@@ -26,8 +26,8 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("San AMD-Enhanced Launcher")]
 [assembly: System.Reflection.AssemblyProduct("San AMD-Enhanced")]
-[assembly: System.Reflection.AssemblyVersion("1.4.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.3.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.3.0")]
 
 public sealed class F10Option
 {
@@ -190,7 +190,7 @@ public class SanLauncherWindow : Window
                (physGb <= LowRamPagefileTriggerGb && pagefileGb < MinRecommendedPagefileGb);
     }
 
-    private const string DefaultAppVersion = "1.4.2";
+    private const string DefaultAppVersion = "1.4.3";
 
     private readonly string baseDir;
     private readonly string cfgPath;
@@ -5914,7 +5914,7 @@ public class SanLauncherWindow : Window
         holdAll = true;
         skipEmpty = true;
         bvhFences = "Auto";
-        preloadThreads = lowCores ? "low" : "Auto";
+        preloadThreads = lowCores ? "low" : ((IsRdna2Gpu() || vram8Gb) ? "medium" : "Auto");
         fsrVersion = "auto";
         dredEnabled = false;
         antiLag2Fg = false;
@@ -5955,9 +5955,10 @@ public class SanLauncherWindow : Window
         bool vram10To12Gb = (detectedVramMb > 9216 && detectedVramMb <= 13312);
         bool lowCores = (Environment.ProcessorCount <= 6);
 
+        bool isRdna2 = IsRdna2Gpu();
         dynamicVram = vram8Gb ? "On" : "Auto";
         streamBudget = vram8Gb ? "2000" : (vram10To12Gb ? "2500" : "Auto");
-        preloadThreads = lowCores ? "low" : "Auto";
+        preloadThreads = lowCores ? "low" : ((isRdna2 || vram8Gb) ? "medium" : "Auto");
         psoWait = "0";
         holdAll = true;
         asyncCompile = true;
@@ -7796,6 +7797,8 @@ public class SanLauncherWindow : Window
         EnsureCacheBuildStamp(true);
         if (!CheckHardwareGuardrail())
             return;
+        if (!CheckRdna2And8GbBootGuards())
+            return;
         if (!CheckPagefilePreflight())
             return;
 
@@ -8309,6 +8312,151 @@ public class SanLauncherWindow : Window
         }
         hardwareGuardrailWarned = true;
         SaveLauncherConfig();
+        return true;
+    }
+
+    private static bool TryParseInvariantDouble(string raw, out double value)
+    {
+        value = 0.0;
+        if (string.IsNullOrEmpty(raw)) return false;
+        return double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+    }
+
+    private bool HasUncappedCompileThreadsSetting()
+    {
+        if (string.Equals(preloadThreads, "max", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(preloadThreads, "high", StringComparison.OrdinalIgnoreCase) ||
+            (string.Equals(preloadThreads, "Auto", StringComparison.OrdinalIgnoreCase) && Environment.ProcessorCount > 6))
+            return true;
+
+        string iniThreads;
+        if (unknownIniEntries.TryGetValue("compile_threads", out iniThreads) && !string.IsNullOrEmpty(iniThreads))
+        {
+            string t = iniThreads.Trim();
+            if (string.Equals(t, "max", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(t, "high", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(t, "auto", StringComparison.OrdinalIgnoreCase))
+                return true;
+            int n;
+            if (int.TryParse(t, NumberStyles.Integer, CultureInfo.InvariantCulture, out n) && (n <= 0 || n > 6))
+                return true;
+        }
+        return false;
+    }
+
+    private bool IsNativeUpscalerScaleActive()
+    {
+        if (string.Equals(GetF10Value("upscaler_mode"), "native", StringComparison.OrdinalIgnoreCase))
+            return true;
+        string rawScale;
+        double scaleVal;
+        if (unknownIniEntries.TryGetValue("upscaler_scale", out rawScale) &&
+            TryParseInvariantDouble(rawScale, out scaleVal) &&
+            scaleVal >= 0.99)
+            return true;
+        return false;
+    }
+
+    private bool CheckRdna2And8GbBootGuards()
+    {
+        bool isRdna2 = IsRdna2Gpu();
+        bool isLowVram8Gb = (detectedVramMb > 0 && detectedVramMb <= 8192);
+        bool isSeriesS = string.Equals(consoleMode, "series-s", StringComparison.OrdinalIgnoreCase);
+
+        if (isRdna2 || isLowVram8Gb)
+        {
+            bool uncappedThreads = HasUncappedCompileThreadsSetting();
+            bool needSeriesS = isLowVram8Gb && !isSeriesS;
+            if (uncappedThreads || needSeriesS)
+            {
+                List<string> notes = new List<string>();
+                if (uncappedThreads)
+                {
+                    notes.Add(
+                        "• Shader compile threads (" + preloadThreads + ") are uncapped/high on " +
+                        (isRdna2 ? "RDNA 2 (RX 6000)" : "<= 8 GB VRAM") +
+                        ". Capping compile threads to 4–6 (medium) avoids PSO OOM and driver timeouts.");
+                }
+                if (needSeriesS)
+                {
+                    notes.Add(
+                        "• Detected VRAM is <= 8 GB (" + detectedVramMb.ToString(CultureInfo.InvariantCulture) +
+                        " MB) while console profile is Series X. The Series S preset is recommended to prevent startup crashes.");
+                }
+
+                string msg = "Pre-flight RDNA 2 / 8 GB Boot Guard\n\n" +
+                    string.Join("\n", notes.ToArray()) + "\n\n" +
+                    "• Yes — Apply safe defaults (" +
+                    (uncappedThreads ? "cap compile threads to medium [4–6 threads]" : "") +
+                    (uncappedThreads && needSeriesS ? " + " : "") +
+                    (needSeriesS ? "switch to Series S preset" : "") +
+                    ") and Launch\n" +
+                    "• No — Launch Anyway as configured\n" +
+                    "• Cancel — Go back and adjust settings manually";
+
+                MessageBoxResult res = MessageBox.Show(
+                    msg,
+                    "RDNA 2 / 8 GB VRAM Boot Guard",
+                    MessageBoxButton.YesNoCancel,
+                    MessageBoxImage.Warning);
+
+                if (res == MessageBoxResult.Cancel)
+                    return false;
+                if (res == MessageBoxResult.Yes)
+                {
+                    if (uncappedThreads)
+                    {
+                        preloadThreads = "medium";
+                        unknownIniEntries.Remove("compile_threads");
+                    }
+                    if (needSeriesS)
+                    {
+                        consoleMode = "series-s";
+                        hwRt = false;
+                        streamBudget = "2000";
+                        dynamicVram = "On";
+                        isSeriesS = true;
+                    }
+                    SaveLauncherConfig();
+                    SaveSettingsIni();
+                    RefreshAll();
+                    if (activeTab == "Settings")
+                        ShowSettingsCategory(activeSettingsGroup);
+                }
+            }
+        }
+
+        if ((isSeriesS || isLowVram8Gb) && IsNativeUpscalerScaleActive())
+        {
+            MessageBoxResult res = MessageBox.Show(
+                "Pre-flight Upscaler Scale Guard\n\n" +
+                "Native 100% scale (upscaler_scale = 1.0 / Native AA) is active while running the " +
+                (isSeriesS ? "Series S profile" : "<= 8 GB VRAM GPU") +
+                ". Native 100% scale in Series S / <= 8 GB mode triggers known startup crashes.\n\n" +
+                "• Yes — Clamp upscaler to FSR Quality/Balanced (safe scale) and Launch\n" +
+                "• No — Launch Anyway at 100% native scale\n" +
+                "• Cancel — Go back and adjust settings manually",
+                "Series S / 8 GB Upscaler Scale Guard",
+                MessageBoxButton.YesNoCancel,
+                MessageBoxImage.Warning);
+
+            if (res == MessageBoxResult.Cancel)
+                return false;
+            if (res == MessageBoxResult.Yes)
+            {
+                unknownIniEntries.Remove("upscaler_scale");
+                if (string.Equals(GetF10Value("upscaler"), "off", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(GetF10Value("upscaler"), "default", StringComparison.OrdinalIgnoreCase))
+                    f10Values["upscaler"] = "fsr";
+                f10Values["upscaler_mode"] = isLowVram8Gb ? "balanced" : "quality";
+                SaveSettingsIni();
+                RefreshAll();
+                if (activeTab == "Settings")
+                    ShowSettingsCategory(activeSettingsGroup);
+                SetStatusText(lblPlayFeedback, "Clamped native 100% scale to safe FSR preset for Series S / <= 8 GB VRAM.", "OkGreen");
+            }
+        }
+
         return true;
     }
 
@@ -8852,6 +9000,28 @@ public class SanLauncherWindow : Window
         catch { return ""; }
     }
 
+    private static string ReadLatestCrashEntry(string path)
+    {
+        if (!File.Exists(path)) return "";
+        try
+        {
+            List<string> currentEntry = new List<string>();
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+            {
+                string line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    if (line.StartsWith("unix time ", StringComparison.OrdinalIgnoreCase))
+                        currentEntry.Clear();
+                    currentEntry.Add(line);
+                }
+            }
+            return string.Join(Environment.NewLine, currentEntry);
+        }
+        catch { return ""; }
+    }
+
     private void AnalyzeCrashLogs(int exitCode, out string summary, out string fixLabel, out Action fixAction, out string logExcerpt, out string rawLogPath)
     {
         string dataSaveDir = System.IO.Path.Combine(baseDir, "data", "7952987A");
@@ -8862,7 +9032,7 @@ public class SanLauncherWindow : Window
         string binPlayLog = System.IO.Path.Combine(baseDir, "bin", "play.log");
         string activePlayLog = File.Exists(logsPlayLog) ? logsPlayLog : (File.Exists(rootPlayLog) ? rootPlayLog : binPlayLog);
 
-        string crashTail = ReadTailText(crashesLog, 140);
+        string crashTail = ReadLatestCrashEntry(crashesLog);
         string stallTail = ReadTailText(stallsLog, 60);
         string playTail = ReadTailText(activePlayLog, 120);
 
@@ -8871,7 +9041,7 @@ public class SanLauncherWindow : Window
         StringBuilder excerpt = new StringBuilder();
         if (!string.IsNullOrEmpty(crashTail))
         {
-            excerpt.AppendLine("=== crashes.log (tail) ===");
+            excerpt.AppendLine("=== crashes.log (latest entry) ===");
             excerpt.AppendLine(crashTail);
         }
         if (!string.IsNullOrEmpty(stallTail))
@@ -8888,7 +9058,8 @@ public class SanLauncherWindow : Window
         }
         logExcerpt = excerpt.Length > 0 ? excerpt.ToString() : "No crashes.log, stalls.log, or play.log entries found in data\\7952987A\\ yet.";
 
-        string combined = (crashTail + "\n" + stallTail + "\n" + playTail + "\n" +
+        string diagSource = !string.IsNullOrEmpty(crashTail) ? crashTail : (stallTail + "\n" + playTail);
+        string combined = (diagSource + "\n" +
             exitCode.ToString(CultureInfo.InvariantCulture) + "\n" +
             unchecked((uint)exitCode).ToString("X8", CultureInfo.InvariantCulture)).ToLowerInvariant();
         fixLabel = null;
@@ -8937,6 +9108,25 @@ public class SanLauncherWindow : Window
                 ClearShaderAndPipelineCachesOnly();
                 File.WriteAllText(System.IO.Path.Combine(baseDir, "cache", "build_version.txt"), ComputeLarpCacheStamp(), new UTF8Encoding(false));
                 MessageBox.Show("Cleared compiled shader and pipeline caches safely. Also disable third-party overlays before relaunching.", "Cache Cleared", MessageBoxButton.OK, MessageBoxImage.Information);
+            };
+        }
+        else if ((combined.Contains("c0000005") || combined.Contains("-1073741819") || combined.Contains("access_violation")) &&
+                 (combined.Contains("larp-image-") || (!combined.Contains("amdxc64") && !combined.Contains("blob refused") && !combined.Contains("damaged blob"))))
+        {
+            Match frame0Match = Regex.Match(crashTail, @"^\s*#0\s+([^\r\n]+)", RegexOptions.Multiline);
+            Match atMatch = Regex.Match(crashTail, @"(larp-image-[^\s]+\.dll\+0x[0-9a-fA-F]+)", RegexOptions.IgnoreCase);
+            Match opMatch = Regex.Match(crashTail, @"\((read|write|execute)\s+0x[0-9a-fA-F]+[^)]*\)", RegexOptions.IgnoreCase);
+            string frame0 = frame0Match.Success ? frame0Match.Groups[1].Value.Trim() : (atMatch.Success ? atMatch.Groups[1].Value : "unknown offset");
+            string opDetail = opMatch.Success ? " (" + opMatch.Value.Trim('(', ')') + ")" : "";
+            summary = "Access Violation (0xC0000005) at #0 " + frame0 + opDetail + ".\n" +
+                      "A read/write access violation occurred in title code. Verify Windows Virtual Memory / Pagefile (24–32 GB recommended), and if this occurred right after updating, clear compiled shaders and re-run Warm Up Shaders & Pipelines in Setup.";
+            fixLabel = "Clear Shader Cache & Open Setup";
+            fixAction = delegate
+            {
+                ClearShaderAndPipelineCachesOnly();
+                File.WriteAllText(System.IO.Path.Combine(baseDir, "cache", "build_version.txt"), ComputeLarpCacheStamp(), new UTF8Encoding(false));
+                SwitchTab("Setup");
+                MessageBox.Show("Cleared compiled shader and pipeline caches safely (saves & DirectStorage cache kept). Re-run Warm Up Shaders & Pipelines in Setup, and check Windows Virtual Memory if the issue persists.", "Ready for Warmup", MessageBoxButton.OK, MessageBoxImage.Information);
             };
         }
         else if (combined.Contains("amdxc64") || combined.Contains("c0000005") || combined.Contains("-1073741819") || combined.Contains("access_violation") || combined.Contains("blob refused") || combined.Contains("damaged blob"))

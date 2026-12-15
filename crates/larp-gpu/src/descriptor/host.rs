@@ -1658,10 +1658,16 @@ impl HostHeap {
     /// retired for each is a count all recording threads write, and with a
     /// submission running a lock they share and an allocation.
     fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
+        use std::sync::atomic::Ordering::Acquire;
         use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
         let raw = resource.as_raw() as usize;
+        if let Some(cell) = self.kept_shadow.raw.get(index as usize)
+            && cell.load(Acquire) == raw
+        {
+            return;
+        }
         if let Some(slot) = self.kept.get(index as usize) {
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
             if kept.as_ref().is_some_and(|k| k.as_raw() as usize == raw) {

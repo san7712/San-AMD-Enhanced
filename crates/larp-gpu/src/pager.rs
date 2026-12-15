@@ -91,12 +91,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-static ON_COMMIT_ERROR: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
-
 /// Registers a crash-log sink invoked once if streamed memory page commit
 /// hits the OS commit limit / OOM (e.g. Windows error 1455).
 pub fn on_commit_error(f: fn(&str)) {
-    let _ = ON_COMMIT_ERROR.set(f);
+    crate::commit::on_commit_error(f);
 }
 
 /// The pager's page and a small page's slot.
@@ -636,9 +634,7 @@ impl State {
     /// Commits `pages` pages from `page`, which a hand-out takes from the
     /// free ones (none of them committed); false if the host refused.
     fn commit(&self, page: u32, pages: u32) -> bool {
-        use windows_sys::Win32::Foundation::ERROR_COMMITMENT_LIMIT;
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
-        use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
@@ -647,37 +643,13 @@ impl State {
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if done.is_null() {
             let err = std::io::Error::last_os_error();
-            let raw = err.raw_os_error();
             tracing::error!(
                 at = format_args!("{at:#x}"),
                 len = format_args!("{len:#x}"),
                 error = %err,
                 "streamed memory: the host refused to commit pages of the arena; the hand-out is refused"
             );
-            if raw == Some(ERROR_COMMITMENT_LIMIT as i32) || raw == Some(8) {
-                static LOGGED_ONCE: std::sync::Once = std::sync::Once::new();
-                LOGGED_ONCE.call_once(|| {
-                    let mut info = PERFORMANCE_INFORMATION {
-                        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
-                        ..Default::default()
-                    };
-                    // SAFETY: valid struct pointer and byte size.
-                    let ok = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
-                    let mut msg = format!(
-                        "larp: Windows commit limit reached while committing {len} bytes of streamed arena memory: {err}.\n"
-                    );
-                    if ok {
-                        let mib = 1024 * 1024;
-                        let committed = info.CommitTotal.saturating_mul(info.PageSize) / mib;
-                        let limit = info.CommitLimit.saturating_mul(info.PageSize) / mib;
-                        msg.push_str(&format!("System commit: {committed} MiB of {limit} MiB in use.\n"));
-                    }
-                    msg.push_str("Close other applications or increase the Windows paging file size, then retry.\n");
-                    if let Some(report) = ON_COMMIT_ERROR.get() {
-                        report(&msg);
-                    }
-                });
-            }
+            crate::commit::report("streamed arena memory", len, &err);
             return false;
         }
         add(COMMITS, 1);

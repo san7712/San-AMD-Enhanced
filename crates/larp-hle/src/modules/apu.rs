@@ -169,7 +169,10 @@ struct Shared {
     event: usize,
     /// One stream state per stream; a stream's commands run on one thread in
     /// order (`stream % threads`), so its lock is uncontended.
-    streams: Vec<Mutex<Option<Stream>>>,
+    streams: Vec<Mutex<Option<Box<Stream>>>>,
+    /// Inactive boxed streams kept by channel count (mono/stereo) so
+    /// reactivating a stream reuses its decoder and converter allocations.
+    spare: [Mutex<Vec<Box<Stream>>>; 2],
     /// FIFO queue of `(slot, signal)` pairs mirroring `state.results` when
     /// `event != 0`, so `SetEvent` fires only once the contiguous completed
     /// FIFO prefix covers a `SIGNAL` command. Never held across decoding or send.
@@ -388,10 +391,26 @@ fn run_job(job: Job) {
                 );
                 result.error = if guard.is_some() {
                     ALREADY_ACTIVE
+                } else if !(1..=2).contains(&channels) {
+                    tracing::warn!(
+                        stream,
+                        channels,
+                        process = process_kind,
+                        "audio decoder: a stream of these channels is not taken"
+                    );
+                    E_INVALIDARG
+                } else if let Some(mut kept) = shared.spare[channels as usize - 1]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop()
+                {
+                    kept.restart(start_pitch);
+                    *guard = Some(kept);
+                    S_OK
                 } else {
                     match Stream::new(process_kind, channels, start_pitch) {
                         Some(s) => {
-                            *guard = Some(s);
+                            *guard = Some(Box::new(s));
                             S_OK
                         }
                         None => {
@@ -407,7 +426,14 @@ fn run_job(job: Job) {
                 };
             }
             Command::Deactivate => {
-                *guard = None;
+                if let Some(kept) = guard.take() {
+                    let mut bucket = shared.spare[kept.channels() - 1]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    // Every stream originates in one of the connection's slots.
+                    debug_assert!(bucket.len() < bucket.capacity());
+                    bucket.push(kept);
+                }
                 #[cfg(feature = "diagnostics")]
                 opus_log(shared.connection_addr as *const Connection, stream, None);
             }
@@ -418,7 +444,7 @@ fn run_job(job: Job) {
             }
             Command::Notify => {}
             Command::Process(command) => {
-                match guard.as_mut() {
+                match guard.as_deref_mut() {
                     Some(Stream {
                         decoder: Some(d),
                         converter: None,
@@ -529,6 +555,7 @@ pub extern "system" fn XApuConnect(
         connection_addr: 0,
         event: event as usize,
         streams: (0..streams).map(|_| Mutex::new(None)).collect(),
+        spare: std::array::from_fn(|_| Mutex::new(Vec::with_capacity(streams))),
         pending_signals: Mutex::new(VecDeque::new()),
         in_flight: AtomicU32::new(0),
     });
@@ -543,7 +570,7 @@ pub extern "system" fn XApuConnect(
         shared,
         state: Mutex::new(State {
             queued: vec![0; streams],
-            results: VecDeque::new(),
+            results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
             commands: 0,
             dequeued: 0,
         }),
@@ -746,6 +773,22 @@ impl Stream {
         Some(Stream { decoder, converter })
     }
 
+    fn channels(&self) -> usize {
+        match (&self.decoder, &self.converter) {
+            (Some(decoder), _) => decoder.channels(),
+            (_, Some(converter)) => converter.channels,
+            _ => unreachable!("a stream has a decoder or converter"),
+        }
+    }
+
+    /// A new activation, with no decoded history or queued converted samples.
+    fn restart(&mut self, start_pitch: f32) {
+        if let Some(converter) = &mut self.converter {
+            converter.start_pitch = Converter::initial_pitch(start_pitch);
+        }
+        self.reset(false);
+    }
+
     /// Back to as activated: the decoder and the converter, or with
     /// `XApuCommandOptions::Decoder` the decoder only.
     fn reset(&mut self, decoder_only: bool) {
@@ -885,8 +928,12 @@ struct Converter {
 }
 
 impl Converter {
+    fn initial_pitch(pitch: f32) -> f32 {
+        if pitch.is_finite() { pitch.clamp(*PITCHES.start(), *PITCHES.end()) } else { 1.0 }
+    }
+
     fn new(channels: usize, start_pitch: f32) -> Converter {
-        let start_pitch = if start_pitch.is_finite() { start_pitch.clamp(*PITCHES.start(), *PITCHES.end()) } else { 1.0 };
+        let start_pitch = Self::initial_pitch(start_pitch);
         Converter {
             channels,
             start_pitch,
@@ -1677,6 +1724,7 @@ mod tests {
             connection_addr: 0,
             event: 0,
             streams: (0..4).map(|_| Mutex::new(None)).collect(),
+            spare: std::array::from_fn(|_| Mutex::new(Vec::new())),
             pending_signals: Mutex::new(VecDeque::new()),
             in_flight: AtomicU32::new(0),
         });
@@ -1904,6 +1952,103 @@ mod tests {
         }
 
         assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn reactivation_resets_converter_and_keeps_its_allocations() {
+        let (handle, _) = connect(CONVERT_PCM, 256, 0);
+        let start = activate(0, 2, 0.5);
+        assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
+        // SAFETY: the connection remains alive until the final disconnect.
+        let connection = unsafe { &*handle };
+        assert!(lock(connection).results.capacity() >= 8);
+        let (stream_at, input_at, output_at, input_room, output_room) = {
+            let mut guard = connection.shared.streams[0].lock().unwrap();
+            let stream = guard.as_deref_mut().unwrap();
+            let stream_at = stream as *mut Stream;
+            let c = stream.converter.as_mut().unwrap();
+            c.input.extend([0.25; 32]);
+            c.input_head = 8;
+            c.output.extend([0.5; 32]);
+            c.pos = 0.25;
+            c.pitch = 0.25;
+            (stream_at, c.input.as_ptr(), c.output.as_slices().0.as_ptr(), c.input.capacity(), c.output.capacity())
+        };
+        let stop = id(DEACTIVATE, 0);
+        assert_eq!({ run(handle, &stop).error }, S_OK);
+        assert_eq!(connection.shared.spare[1].lock().unwrap().len(), 1);
+        let start = activate(0, 2, 0.75);
+        assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
+        {
+            let guard = connection.shared.streams[0].lock().unwrap();
+            let stream = guard.as_deref().unwrap();
+            assert_eq!(stream as *const Stream, stream_at.cast_const());
+            let c = stream.converter.as_ref().unwrap();
+            assert!(c.input.is_empty() && c.output.is_empty());
+            assert_eq!(c.input_head, 0, "the #1585 compaction cursor resets too");
+            assert_eq!((c.start_pitch, c.pitch, c.pos), (0.75, 0.75, 0.0));
+            assert_eq!((c.input.as_ptr(), c.output.as_slices().0.as_ptr()), (input_at, output_at));
+            assert_eq!((c.input.capacity(), c.output.capacity()), (input_room, output_room));
+        }
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn inactive_streams_are_bounded_and_kept_by_channels() {
+        for process in [DECODE_OPUS, DECODE_CONVERT_OPUS, CONVERT_PCM] {
+            let (handle, _) = connect(process, if process == DECODE_OPUS { 0 } else { 256 }, 0);
+            // SAFETY: a live connection from connect.
+            let connection = unsafe { &*handle };
+            let rooms = connection.shared.spare.each_ref().map(|m| m.lock().unwrap().capacity());
+            let mut first = [[std::ptr::null(); 2]; 2];
+            for cycle in 0..8 {
+                for channels in 1..=2 {
+                    for index in 0..2 {
+                        let start = activate(index, channels, 1.0);
+                        assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
+                        let guard = connection.shared.streams[index as usize].lock().unwrap();
+                        let stream = guard.as_deref().unwrap();
+                        assert_eq!(stream.channels(), channels as usize);
+                        if cycle == 0 {
+                            first[channels as usize - 1][index as usize] = stream as *const Stream;
+                        } else {
+                            assert!(first[channels as usize - 1].contains(&(stream as *const Stream)));
+                        }
+                    }
+                    for index in 0..2 {
+                        let stop = id(DEACTIVATE, index);
+                        assert_eq!({ run(handle, &stop).error }, S_OK);
+                        assert_eq!({ run(handle, &stop).error }, S_OK, "a repeated stop adds no duplicate");
+                    }
+                    assert_eq!(connection.shared.spare[channels as usize - 1].lock().unwrap().len(), 2);
+                    assert_eq!(connection.shared.spare.each_ref().map(|m| m.lock().unwrap().capacity()), rooms);
+                }
+            }
+            let invalid = activate(0, 3, 1.0);
+            assert_eq!({ run(handle, (&raw const invalid).cast()).error }, E_INVALIDARG);
+            assert_eq!(connection.shared.spare.each_ref().map(|m| m.lock().unwrap().len()), [2, 2]);
+            assert_eq!(XApuDisconnect(handle), S_OK);
+        }
+    }
+
+    #[test]
+    fn a_restarted_opus_decoder_matches_a_fresh_stream() {
+        let tone: Vec<f32> = (0..960 * 2)
+            .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+        let mut used = Stream::new(DECODE_CONVERT_OPUS, 2, 0.5).unwrap();
+        let mut actual = vec![0.0; MAX_FRAMES * 2];
+        used.decoder.as_mut().unwrap().decode(&packet[..n], MAX_FRAMES, &mut actual).unwrap();
+        used.restart(2.0);
+        let mut fresh = Stream::new(DECODE_CONVERT_OPUS, 2, 2.0).unwrap();
+        let mut expected = vec![0.0; MAX_FRAMES * 2];
+        let a = used.decoder.as_mut().unwrap().decode(&packet[..n], MAX_FRAMES, &mut actual).unwrap();
+        let b = fresh.decoder.as_mut().unwrap().decode(&packet[..n], MAX_FRAMES, &mut expected).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(&actual[..a * 2], &expected[..b * 2]);
     }
 }
 

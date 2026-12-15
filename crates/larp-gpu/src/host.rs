@@ -16080,6 +16080,14 @@ impl Host {
             .map(|d| (d.VendorId, d.DeviceId))
     }
 
+    /// Dedicated video memory reported by the host adapter descriptor, in bytes.
+    pub(crate) fn dedicated_video_memory(&self) -> u64 {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    }
+
     fn nvidia_driver_version_from_umd(umd: u64) -> u32 {
         let build = ((umd >> 16) & 0xffff) as u32;
         let revision = (umd & 0xffff) as u32;

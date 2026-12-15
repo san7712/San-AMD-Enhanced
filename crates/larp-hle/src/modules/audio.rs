@@ -507,6 +507,9 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
         std::ptr::addr_of_mut!((*contexts).apu).write_unaligned(addresses);
     }
     *allocated = Some(arrays.map(|p| p as usize));
+    let pool = BufferPool::new(counts[4] as usize);
+    let previous = std::mem::replace(&mut *lock(&BUFFERS), pool);
+    drop(previous);
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.slots = (0..counts[4]).map(|_| Slot::default()).collect();
@@ -517,6 +520,8 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
     match lock(&CONTEXTS).take() {
         Some(arrays) => {
             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
+            let previous = std::mem::take(&mut *lock(&BUFFERS));
+            drop(previous);
             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
@@ -621,9 +626,68 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
     decoder.resume(&carry).then_some(decoder)
 }
 
+/// Reusable sample storage; cleared before activation.
+struct VoiceBuffers {
+    pcm: VecDeque<i16>,
+    scratch: Vec<i16>,
+}
+
+impl VoiceBuffers {
+    fn new() -> Self {
+        Self {
+            // A complete stereo frame plus a partial output block.
+            pcm: VecDeque::with_capacity(2 * xma::FRAME_SAMPLES + SAMPLES_PER_BLOCK),
+            scratch: Vec::with_capacity(2 * xma::FRAME_SAMPLES),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pcm.clear();
+        self.scratch.clear();
+    }
+}
+
+/// Sized once with the context array; no growth while returning voices.
+#[derive(Default)]
+struct BufferPool {
+    free: Vec<VoiceBuffers>,
+    limit: usize,
+}
+
+impl BufferPool {
+    fn new(limit: usize) -> Self {
+        Self { free: Vec::with_capacity(limit), limit }
+    }
+
+    fn put(&mut self, buffers: VoiceBuffers) -> Option<VoiceBuffers> {
+        if self.free.len() == self.limit {
+            Some(buffers)
+        } else {
+            self.free.push(buffers);
+            None
+        }
+    }
+}
+
+static BUFFERS: Mutex<BufferPool> = Mutex::new(BufferPool { free: Vec::new(), limit: 0 });
+
+fn take_buffers() -> VoiceBuffers {
+    let buffers = lock(&BUFFERS).free.pop();
+    // First use allocates outside the pool lock; later activations reuse storage.
+    buffers.unwrap_or_else(VoiceBuffers::new)
+}
+
+fn give_buffers(mut buffers: VoiceBuffers) {
+    buffers.clear();
+    let excess = lock(&BUFFERS).put(buffers);
+    // Teardown or excess buffers are freed outside the pool lock.
+    drop(excess);
+}
+
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    scratch: Vec<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -820,9 +884,16 @@ impl Xma {
         if decoder.is_some() {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
+        let mut buffers = match voice.take() {
+            Some(old) => VoiceBuffers { pcm: old.pcm, scratch: old.scratch },
+            None => take_buffers(),
+        };
+        buffers.clear();
+        let VoiceBuffers { pcm, scratch } = buffers;
         *voice = Some(Voice {
             decoder,
-            pcm: VecDeque::new(),
+            pcm,
+            scratch,
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -867,6 +938,7 @@ impl Xma {
             input_bits = words.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
+        give_buffers(VoiceBuffers { pcm: voice.pcm, scratch: voice.scratch });
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -995,9 +1067,9 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             if let Some(decoder) = &mut voice.decoder
                 && !save_carry(context.words, decoder)
             {
-                let mut tail = Vec::new();
-                decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+                voice.scratch.clear();
+                decoder.flush(&mut voice.scratch);
+                voice.pcm.extend(voice.scratch.drain(..));
             }
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -1027,9 +1099,9 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         return true;
     };
     let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    voice.scratch.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut voice.scratch) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
@@ -1050,7 +1122,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     let looping = loops > 0 && ends_loop;
     if looping {
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
-        pcm.truncate(keep);
+        voice.scratch.truncate(keep);
         next = context.field(3, 0, 26) as usize;
         if loops != 255 {
             context.set_field(0, 12, 8, loops - 1);
@@ -1058,9 +1130,9 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     }
     // What is still to skip is this frame's (the stream's first, or a
     // loop's first when it is its last too).
-    let skip = (voice.skip * channels).min(pcm.len());
+    let skip = (voice.skip * channels).min(voice.scratch.len());
     voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
+    voice.pcm.extend(&voice.scratch[skip..]);
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
@@ -1758,6 +1830,7 @@ mod tests {
         Voice {
             decoder: None,
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
+            scratch: Vec::new(),
             skip: 0,
             ended: true,
             trace: Trace {
@@ -2103,6 +2176,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            scratch: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2173,6 +2247,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            scratch: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2290,6 +2365,82 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn unused_xma_contexts_do_not_preallocate_sample_buffers() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 8, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        {
+            let pool = lock(&BUFFERS);
+            assert!(pool.free.is_empty(), "unused contexts reserve no sample buffers");
+            assert_eq!(pool.limit, 8);
+            assert!(pool.free.capacity() >= pool.limit);
+        }
+        assert!(xma().slots.iter().all(|slot| lock(&slot.voice).is_none()));
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn xma_buffers_survive_reenable_and_disable_and_release_with_contexts() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 1, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        assert!(lock(&BUFFERS).free.is_empty());
+        set_context_field(0, 1, 24, 3, 3);
+        xma().enable(0);
+        let pointers = {
+            let state = xma();
+            let mut voice = lock(&state.slots[0].voice);
+            let v = voice.as_mut().unwrap();
+            v.pcm.extend([1; 300]);
+            v.scratch.extend([2; 300]);
+            v.ended = true;
+            (v.pcm.as_slices().0.as_ptr(), v.scratch.as_ptr())
+        };
+        let check = || {
+            let state = xma();
+            let voice = lock(&state.slots[0].voice);
+            let v = voice.as_ref().unwrap();
+            assert!(v.pcm.is_empty() && v.scratch.is_empty());
+            assert_eq!((v.pcm.as_slices().0.as_ptr(), v.scratch.as_ptr()), pointers);
+            assert_eq!(v.skip, 3 * xma::SUBFRAME_SAMPLES);
+            assert!(!v.ended);
+        };
+        xma().enable(0);
+        check();
+        xma().disable(0);
+        assert_eq!(lock(&BUFFERS).free.len(), 1);
+        xma().enable(0);
+        check();
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+        let pool = lock(&BUFFERS);
+        assert!(pool.free.is_empty());
+        assert_eq!(pool.limit, 0);
+    }
+
+    #[test]
+    fn xma_pool_never_retains_more_than_the_context_limit() {
+        let mut pool = BufferPool::new(1);
+        let room = pool.free.capacity();
+        assert!(pool.free.is_empty());
+        assert!(pool.put(VoiceBuffers::new()).is_none());
+        assert!(pool.put(VoiceBuffers::new()).is_some());
+        assert_eq!(pool.free.len(), 1);
+        assert_eq!(pool.free.capacity(), room);
+        let mut disabled = BufferPool::new(0);
+        assert!(disabled.put(VoiceBuffers::new()).is_some());
+        assert!(disabled.free.is_empty());
+        assert_eq!(disabled.free.capacity(), 0);
     }
 }
 

@@ -6,16 +6,19 @@ A beginner-friendly **Xbox Series X|S → Windows 10/11 x64 Direct3D 12 translat
 
 ---
 
-## v1.4.2 Release Highlights
+## v1.4.3 Release Highlights
 
-`v1.4.2` builds on `v1.4.0`'s VISE Mod Menu, unified overlay theme, and XeSS FG fixes with major **GPU pacing, DirectStorage streaming, startup cache, and stability** upgrades — **100% shader-cache compatible with `v1.4.1`** (zero shader recompile required on upgrade):
+`v1.4.3` builds on `v1.4.2`'s GPU pacing, `IoRing` DirectStorage, and `VICBLOB2` pipeline cache with major **CPU/heavy-NPC frame-time gains, global OptiScaler/ReShade/OpenNR proxy compatibility, RDNA 2 & 16 GB RAM boot stability, mission/audio/save/GPU crash fixes, and pre-flight launcher guards** — **100% shader-cache compatible with `v1.4.1` and `v1.4.2`** (zero shader recompile required on upgrade):
 
-- **GPU & Frame Pacing:** Unordered copy-queue uploads (`LARP_PIECES_COPY_UNORDERED=1`), dedicated high-priority `PresentQueue` (`LARP_PRESENT_QUEUE=1`, with automatic fallback for XeSS/DLSS FG), cached `GetResourceAllocationInfo` (`AllocCache` in `texheap.rs`), and `mips_send` hot-path trim.
-- **Streaming & Startup:** Windows 11 `IoRing` async DirectStorage backend (`LARP_IORING=1` with automatic `OVERLAPPED` fallback), backward-compatible `VICBLOB2` packed LZ4 PSO cache (~20%+ faster startup hold with zero `v1.4.1` cache wipe), and `LARP_PIPELINE_HOLD=all` enforced by default to eliminate in-game shader compilation stutters.
-- **Stability Fixes:** Ported upstream descriptor-slot recycle race fix (PR #726) targeting `0x887A0006` view-heap page faults and atomic small-placed-copy budget fix (`reserve_placement`, PR #727).
-- **Opt-In CPU & Pacing Tuning:** Ported 8-core console core-split (`LARP_CORES=console` / `console-bg`) and present pacing (`LARP_PRESENT_PACING=1`) from upstream PR #1227 (opt-in; off by default).
+- **CPU & Heavy-NPC Performance:** `GetAsyncKeyState` polling gate (`efdf47f6`) and GPU hot-path lock/linear-scan trims (`b7a71019`) yielding 3–6 ms frame-time gains in dense 8k–10k draw scenarios with zero visual compromise.
+- **Global OptiScaler / ReShade / OpenNR Compatibility (`LARP_PROXY_COMPAT=auto|1|0`):** Auto-detects non-system `dxgi.dll`/`d3d12.dll` and OptiScaler/ReShade/OpenNR modules, cleanly falling back from `PresentQueue` to the main graphics queue and expanding PSO worker stacks to 4 MiB to fix pipeline-prep crashes (zero overhead when unproxied).
+- **RDNA 2 & 16 GB RAM Boot / Paging Stability:** Ported upstream partial 64 KiB `MEM_COMMIT` placeholders (`#6901`), Windows commit-limit exhaustion survival (`#6784`), 512 MiB `<= 8 GiB` VRAM headroom (`27e8dbd`), and RDNA 2 180 s PSO build deadlock guard (`3b762b7`).
+- **Mission, Audio, Save & GPU Crash Fixes:** Ported upstream audio/voice buffer retention (`#1955`), XGameSave size-change guard (`#6905`), XMA EOF decoder fix (`#6906`), fence wait preservation (`#6859`), cancelled piece-upload wake (`#6855`), copyback source retention (`#6889`), absent BVH index guard (`#6856`), MSAA resolve validation (`#6862`), recording-thread staging reclaim (`#6885`, zero-stutter `MINE_DROPPED` sweep), and host RT TLAS NaN/Inf guard (`fda86e8`).
+- **SanLauncher v1.4.3:** Added RDNA 2 / `<= 8 GB` VRAM `compile_threads` & Series S `upscaler_scale = 1.0` pre-flight boot guards, plus fixed Crash Diagnostics to parse only the latest `crashes.log` entry with dedicated `0xC0000005` diagnosis.
 
-### Preserved v1.4.0 & v1.3.1 Core Stack
+### Preserved v1.4.2, v1.4.0 & v1.3.1 Core Stack
+
+- **v1.4.2 Additions:** Unordered copy-queue uploads (`LARP_PIECES_COPY_UNORDERED=1`), dedicated high-priority `PresentQueue` (`LARP_PRESENT_QUEUE=1`), cached `GetResourceAllocationInfo` (`AllocCache`), Windows 11 `IoRing` async DirectStorage (`LARP_IORING=1`), `VICBLOB2` packed LZ4 PSO cache + `LARP_PIPELINE_HOLD=all`, upstream PRs `#726`/`#727`, and opt-in `LARP_CORES` / `LARP_PRESENT_PACING`.
 
 - **v1.4.0 Additions:** Integrated **VISE Mod Menu** toggle (**F7**, OFF by default), First-Person View remapped to **F8**, unified Obsidian/Crimson/Rose/Silver overlay theme (`F9`, `F10`, pipeline toast), XeSS FG launch crash fix, and `Focus (L3 + R3)` chord binding (`CapsLock`).
 
@@ -61,7 +64,7 @@ A beginner-friendly **Xbox Series X|S → Windows 10/11 x64 Direct3D 12 translat
 ## 3. Quick Start
 
 1. **Download & Install**
-   - Grab **`San-AMD-Enhanced-1.4.2-Setup.exe`** *(or **`San-AMD-Enhanced-1.4.2-Portable.zip`**)* from [**Releases**](https://github.com/san7712/San-AMD-Enhanced/releases).
+   - Grab **`San-AMD-Enhanced-1.4.3-Setup.exe`** *(or **`San-AMD-Enhanced-1.4.3-Portable.zip`**)* from [**Releases**](https://github.com/san7712/San-AMD-Enhanced/releases).
    - Run `Setup.exe` (no admin rights needed) and launch **San AMD-Enhanced**.
 2. **Select Your Game Folder (`Setup` Tab)**
    - Click **Select Game Folder** and point to the root folder containing your legally obtained unpacked Xbox files (`game_scarlett_master.exe` is found automatically).

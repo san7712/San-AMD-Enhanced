@@ -245,11 +245,216 @@ pub(crate) fn pieces_copy_unordered() -> bool {
 #[inline]
 pub(crate) fn present_queue() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "LARP_PRESENT_QUEUE",
-        "dedicated high-priority present queue",
-    )
+    *ON.get_or_init(|| {
+        if proxy_compat() {
+            tracing::info!(
+                on = false,
+                "perf: dedicated high-priority present queue (LARP_PRESENT_QUEUE, disabled by proxy compat)"
+            );
+            return false;
+        }
+        let on = flag_on(std::env::var_os("LARP_PRESENT_QUEUE").as_deref());
+        tracing::info!(on, "perf: dedicated high-priority present queue (LARP_PRESENT_QUEUE)");
+        on
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProxyCompatMode {
+    Auto,
+    ForceOn,
+    ForceOff,
+}
+
+#[inline]
+pub(crate) fn parse_proxy_compat(val: Option<&std::ffi::OsStr>) -> ProxyCompatMode {
+    let Some(v) = val else {
+        return ProxyCompatMode::Auto;
+    };
+    let s = v.to_string_lossy();
+    let t = s.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+        ProxyCompatMode::Auto
+    } else if matches!(t.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") {
+        ProxyCompatMode::ForceOn
+    } else if matches!(t.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+        ProxyCompatMode::ForceOff
+    } else {
+        ProxyCompatMode::Auto
+    }
+}
+
+#[inline]
+fn normalize_win_path(p: &str) -> String {
+    let s = p.trim().replace('/', "\\");
+    s.strip_prefix("\\\\?\\").unwrap_or(&s).to_ascii_lowercase()
+}
+
+pub(crate) fn is_system32_path(path: &str, system_dir: Option<&str>) -> bool {
+    let norm = normalize_win_path(path);
+    if let Some(sys) = system_dir {
+        let mut sys_norm = normalize_win_path(sys);
+        if !sys_norm.ends_with('\\') {
+            sys_norm.push('\\');
+        }
+        if norm.starts_with(&sys_norm) {
+            return true;
+        }
+    }
+    norm.contains(":\\windows\\system32\\")
+}
+
+pub(crate) fn is_non_system_dxgi_or_d3d12(path: &str, system_dir: Option<&str>) -> bool {
+    let norm = normalize_win_path(path);
+    let file = norm.rsplit('\\').next().unwrap_or("");
+    matches!(file, "dxgi.dll" | "d3d12.dll") && !is_system32_path(&norm, system_dir)
+}
+
+pub(crate) fn is_proxy_module_name(name_or_path: &str) -> bool {
+    let norm = normalize_win_path(name_or_path);
+    let file = norm.rsplit('\\').next().unwrap_or("");
+    matches!(file, "reshade64.dll" | "optiscaler.dll" | "amdhip64_7.dll")
+        || (file.contains("nrruntime") && file.ends_with(".dll"))
+}
+
+pub(crate) fn is_proxy_sibling_name(file_name: &str) -> bool {
+    let lower = file_name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "optiscaler.ini" | "reshade.ini" | "reshade64.dll")
+        || lower.ends_with(".addon64")
+}
+
+#[cfg(windows)]
+fn system32_dir() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 260];
+    // SAFETY: valid buffer and length for GetSystemDirectoryW.
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+#[cfg(windows)]
+fn detect_proxy_reason() -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let sys_dir = system32_dir();
+    let module_path = |hmod: HMODULE| -> Option<String> {
+        let mut buf = [0u16; 520];
+        // SAFETY: valid module handle and buffer.
+        let len = unsafe { GetModuleFileNameW(hmod, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 || len >= buf.len() {
+            return None;
+        }
+        Some(OsString::from_wide(&buf[..len]).to_string_lossy().into_owned())
+    };
+
+    for dll in ["dxgi.dll\0", "d3d12.dll\0"] {
+        let wide: Vec<u16> = dll.encode_utf16().collect();
+        // SAFETY: NUL-terminated UTF-16 module name.
+        let hmod = unsafe { GetModuleHandleW(wide.as_ptr()) };
+        if !hmod.is_null()
+            && let Some(path) = module_path(hmod)
+            && is_non_system_dxgi_or_d3d12(&path, sys_dir.as_deref())
+        {
+            return Some(format!("loaded non-system {}", path));
+        }
+    }
+
+    // Scan loaded modules for ReShade64.dll / OptiScaler.dll / *NrRuntime*.dll / amdhip64_7.dll.
+    let proc = unsafe { GetCurrentProcess() };
+    let mut mods = [std::ptr::null_mut(); 512];
+    let mut needed = 0u32;
+    // SAFETY: valid process handle and module array.
+    if unsafe {
+        EnumProcessModules(
+            proc,
+            mods.as_mut_ptr(),
+            std::mem::size_of_val(&mods) as u32,
+            &mut needed,
+        )
+    } != 0
+    {
+        let count = (needed as usize / std::mem::size_of::<HMODULE>()).min(mods.len());
+        for &hmod in &mods[..count] {
+            if hmod.is_null() {
+                continue;
+            }
+            if let Some(path) = module_path(hmod) {
+                if is_non_system_dxgi_or_d3d12(&path, sys_dir.as_deref())
+                    || is_proxy_module_name(&path)
+                {
+                    return Some(format!("loaded module {}", path));
+                }
+            }
+        }
+    }
+
+    let mut dirs = Vec::with_capacity(2);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && !dirs.iter().any(|d| d == &cwd)
+    {
+        dirs.push(cwd);
+    }
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if is_proxy_sibling_name(&s) {
+                return Some(format!("sibling {}", entry.path().display()));
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(not(windows))]
+fn detect_proxy_reason() -> Option<String> {
+    None
+}
+
+/// Returns whether OptiScaler / ReShade / OpenNR proxy compatibility guards are active.
+/// Controlled by `LARP_PROXY_COMPAT=auto|1|0` (defaults to `auto`).
+/// Adds zero overhead and changes nothing when unproxied.
+#[inline]
+pub(crate) fn proxy_compat() -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    *ACTIVE.get_or_init(|| match parse_proxy_compat(std::env::var_os("LARP_PROXY_COMPAT").as_deref()) {
+        ProxyCompatMode::ForceOff => false,
+        ProxyCompatMode::ForceOn => {
+            tracing::info!(
+                reason = "LARP_PROXY_COMPAT=1",
+                "proxy: compatibility guards active (present_queue=off, pso_stack=4MB)"
+            );
+            true
+        }
+        ProxyCompatMode::Auto => {
+            if let Some(reason) = detect_proxy_reason() {
+                tracing::info!(
+                    reason = %reason,
+                    "proxy: compatibility guards active (present_queue=off, pso_stack=4MB)"
+                );
+                true
+            } else {
+                false
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -281,5 +486,46 @@ mod tests {
         assert!(flag_on(Some(OsStr::new("1"))));
         assert!(!flag_on(Some(OsStr::new("0"))));
         assert!(!flag_on(Some(OsStr::new("off"))));
+    }
+
+    #[test]
+    fn proxy_compat_env_overrides() {
+        use super::{ProxyCompatMode, parse_proxy_compat};
+        assert_eq!(parse_proxy_compat(None), ProxyCompatMode::Auto);
+        assert_eq!(parse_proxy_compat(Some(OsStr::new(""))), ProxyCompatMode::Auto);
+        assert_eq!(parse_proxy_compat(Some(OsStr::new("auto"))), ProxyCompatMode::Auto);
+        assert_eq!(parse_proxy_compat(Some(OsStr::new("AUTO"))), ProxyCompatMode::Auto);
+        assert_eq!(parse_proxy_compat(Some(OsStr::new("1"))), ProxyCompatMode::ForceOn);
+        assert_eq!(parse_proxy_compat(Some(OsStr::new("on"))), ProxyCompatMode::ForceOn);
+        assert_eq!(parse_proxy_compat(Some(OsStr::new("true"))), ProxyCompatMode::ForceOn);
+        assert_eq!(parse_proxy_compat(Some(OsStr::new("0"))), ProxyCompatMode::ForceOff);
+        assert_eq!(parse_proxy_compat(Some(OsStr::new("off"))), ProxyCompatMode::ForceOff);
+        assert_eq!(parse_proxy_compat(Some(OsStr::new("false"))), ProxyCompatMode::ForceOff);
+    }
+
+    #[test]
+    fn proxy_path_classification() {
+        use super::{
+            is_non_system_dxgi_or_d3d12, is_proxy_module_name, is_proxy_sibling_name,
+        };
+        let sys = Some("C:\\Windows\\System32");
+        assert!(!is_non_system_dxgi_or_d3d12("C:\\Windows\\System32\\dxgi.dll", sys));
+        assert!(!is_non_system_dxgi_or_d3d12("c:/windows/system32/D3D12.DLL", sys));
+        assert!(!is_non_system_dxgi_or_d3d12("\\\\?\\C:\\Windows\\System32\\dxgi.dll", sys));
+        assert!(is_non_system_dxgi_or_d3d12("C:\\Games\\Llama-Runtime\\dxgi.dll", sys));
+        assert!(is_non_system_dxgi_or_d3d12("D:\\Mods\\d3d12.dll", sys));
+        assert!(!is_non_system_dxgi_or_d3d12("C:\\Games\\Llama-Runtime\\other.dll", sys));
+
+        assert!(is_proxy_module_name("C:\\Games\\ReShade64.dll"));
+        assert!(is_proxy_module_name("C:\\Games\\OptiScaler.dll"));
+        assert!(is_proxy_module_name("C:\\Games\\OpenNrRuntime.dll"));
+        assert!(is_proxy_module_name("C:\\Games\\amdhip64_7.dll"));
+        assert!(!is_proxy_module_name("C:\\Windows\\System32\\kernel32.dll"));
+
+        assert!(is_proxy_sibling_name("OptiScaler.ini"));
+        assert!(is_proxy_sibling_name("ReShade.ini"));
+        assert!(is_proxy_sibling_name("ReShade64.dll"));
+        assert!(is_proxy_sibling_name("shader_tuner.addon64"));
+        assert!(!is_proxy_sibling_name("larp.exe"));
     }
 }
