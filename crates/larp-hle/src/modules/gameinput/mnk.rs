@@ -511,7 +511,10 @@ fn parse(file: &str) -> Result<Bindings, String> {
         if out.eq_ignore_ascii_case("Sensitivity")
             || out.eq_ignore_ascii_case("mouse_sensitivity")
             || out.eq_ignore_ascii_case("invert_y")
+            || out.eq_ignore_ascii_case("mouse_invert_y")
             || out.eq_ignore_ascii_case("wheel_invert")
+            || out.eq_ignore_ascii_case("wheel_sens")
+            || out.eq_ignore_ascii_case("look_sensitivity")
             || out.eq_ignore_ascii_case("vehicle_auto_center")
         {
             continue;
@@ -537,9 +540,31 @@ fn parse(file: &str) -> Result<Bindings, String> {
     Ok(b)
 }
 
+fn default_binding_candidates(
+    exe: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(bin) = exe.and_then(|p| p.parent()) {
+        if let Some(root) = bin.parent() {
+            candidates.push(root.join("controls.ini"));
+            candidates.push(root.join("data").join("7952987A").join("controls.ini"));
+            candidates.push(root.join("bindings.ini"));
+        }
+        candidates.push(bin.join("controls.ini"));
+        candidates.push(bin.join("bindings.ini"));
+    }
+    if let Some(cwd) = cwd {
+        candidates.push(cwd.join("controls.ini"));
+        candidates.push(cwd.join("bindings.ini"));
+    }
+    candidates
+}
+
 static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
     let explicit_path = std::env::var_os("LARP_MNK_BINDINGS")
-        .or_else(|| std::env::var_os("LARP_CONTROLS_INI"));
+        .filter(|p| !p.is_empty())
+        .or_else(|| std::env::var_os("LARP_CONTROLS_INI").filter(|p| !p.is_empty()));
     let (from, text) = match explicit_path {
         Some(path) => match std::fs::read_to_string(&path) {
             Ok(text) => (path.to_string_lossy().into_owned(), text),
@@ -548,17 +573,15 @@ static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
                 ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned())
             }
         },
-        // Unset: `bindings.ini` in the package's folder (beside `series-x.cmd`), then in
-        // `bin\`, if there is one; else Darner's defaults.
-        None => std::env::current_exe()
-            .ok()
-            .and_then(|exe| {
-                let bin = exe.parent()?.to_path_buf();
-                let root = bin.parent().map(std::path::Path::to_path_buf);
-                root.into_iter().chain(Some(bin)).map(|dir| dir.join("bindings.ini")).find(|f| f.is_file())
-            })
-            .and_then(|file| std::fs::read_to_string(&file).ok().map(|text| (file.display().to_string(), text)))
-            .unwrap_or_else(|| ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned())),
+        // Unset: `controls.ini` / `bindings.ini` in package root, `data\7952987A\`, `bin\`, or cwd; else Darner's defaults.
+        None => default_binding_candidates(
+            std::env::current_exe().ok().as_deref(),
+            std::env::current_dir().ok().as_deref(),
+        )
+        .into_iter()
+        .find(|f| f.is_file())
+        .and_then(|file| std::fs::read_to_string(&file).ok().map(|text| (file.display().to_string(), text)))
+        .unwrap_or_else(|| ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned())),
     };
     match parse(&text) {
         Ok(b) => {
@@ -584,12 +607,18 @@ static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
     }
 });
 
+/// Resolved prompt key bindings from `controls.ini` / `bindings.ini` (or defaults),
+/// even when `LARP_PROMPTS=keys` is requested without `LARP_MNK=1`.
+pub fn resolved_prompt_keys() -> Vec<(PadControl, Vec<u8>)> {
+    bound_controls(&BINDINGS)
+}
+
 /// The keys bound to each gamepad control, first choice first, for the keyboard
 /// prompts (`larp_game::prompts::use_bound_keys`); `None` while mouse and keyboard
 /// is off. The right stick is the mouse, so a look way without a key has none.
 /// Ported from Darner (`mnk::prompt_keys`).
 pub fn prompt_keys() -> Option<Vec<(PadControl, Vec<u8>)>> {
-    enabled().then(|| bound_controls(&BINDINGS))
+    enabled().then(resolved_prompt_keys)
 }
 
 /// [`prompt_keys`] for one set of bindings.
@@ -995,6 +1024,11 @@ fn focused() -> bool {
     hwnd != 0 && unsafe { wm::GetForegroundWindow() } as usize == hwnd
 }
 
+/// Lets go of the mouse capture (used when the world map opens).
+pub(crate) fn release_capture() {
+    apply_capture(false);
+}
+
 /// The window's mouse button messages (the title's thread). Returns true
 /// for a click the title is not to see: the one that takes the mouse back.
 pub(crate) fn on_button(message: u32, wparam: usize) -> bool {
@@ -1153,7 +1187,10 @@ fn mouse_pad(seat: VehicleSeat, b: &Bindings, held: u32) -> PadState {
 /// One poll's stand-in pad from the keys and the mouse; also takes the mouse
 /// or lets it go for what is on the screen.
 pub(super) fn pad(keys: &[KeyState]) -> PadState {
-    let in_menu = mousehook::is_menu_or_paused() || crate::settings::is_open();
+    let map_capture_release =
+        crate::mapmouse::is_map_active() && !crate::mapmouse::wheel_only();
+    let in_menu =
+        mousehook::is_menu_or_paused() || crate::settings::is_open() || map_capture_release;
     apply_capture(USER_WANTS.load(Ordering::Relaxed) && focused() && !in_menu);
     let seat = mousehook::vehicle_seat();
     let b = &*BINDINGS;
@@ -1161,11 +1198,34 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
     let wheel = wheel_press();
     let k = stand_in_pad_with(keys, b, seat, mouse_bits, wheel);
     let m = mouse_pad(seat, b, mouse_bits);
+    let map = crate::mapmouse::pad();
     let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
+    let mut buttons = k.buttons | m.buttons;
+    for (pressed, bit) in [
+        (map.a, A),
+        (map.b, B),
+        (map.x, X),
+        (map.left_shoulder, LEFT_SHOULDER),
+        (map.right_shoulder, RIGHT_SHOULDER),
+    ] {
+        if pressed {
+            buttons |= bit;
+        }
+    }
+    let left_trigger = if map.left_trigger {
+        1.0
+    } else {
+        further(k.left_trigger, m.left_trigger)
+    };
+    let right_trigger = if map.right_trigger {
+        1.0
+    } else {
+        further(k.right_trigger, m.right_trigger)
+    };
     PadState {
-        buttons: k.buttons | m.buttons,
-        left_trigger: further(k.left_trigger, m.left_trigger),
-        right_trigger: further(k.right_trigger, m.right_trigger),
+        buttons,
+        left_trigger,
+        right_trigger,
         left_x: k.left_x,
         left_y: k.left_y,
         right_x: further(k.right_x, m.right_x),
@@ -1259,5 +1319,61 @@ mod tests {
 
         let driving = stand_in_pad_with(&held(&[0x14]), &b, VehicleSeat::Driver, 0, 0);
         assert_eq!(driving.buttons, LEFT_STICK | RIGHT_STICK);
+    }
+
+    #[test]
+    fn custom_controls_ini_keybinds_resolve_for_key_cap_prompts() {
+        let ini = "\
+; Managed by San AMD-Enhanced Launcher
+sensitivity = 1.25
+invert_y = 0
+wheel_invert = 0
+vehicle_auto_center = 1
+move_up = E
+move_down = D
+move_left = S
+move_right = F
+crouch = C
+sprint = Space
+reload = CapsLock
+jump = G
+enter_vehicle = V
+aim_key = Mouse2, F1
+shoot_key = Mouse1, X
+weapon_wheel = Q, Mouse4
+cover = LBracket, Mouse5
+look_behind = Mouse3
+focus = Tab
+";
+        let parsed = parse(ini).expect("parse SanLauncher controls.ini");
+        let resolved = bound_controls(&parsed);
+        let keys_for = |want: PadControl| -> &[u8] {
+            resolved
+                .iter()
+                .find(|(c, _)| *c == want)
+                .map(|(_, v)| v.as_slice())
+                .unwrap_or(&[])
+        };
+        assert_eq!(keys_for(PadControl::A), &[0x20]); // Space
+        assert_eq!(keys_for(PadControl::B), &[0x14]); // CapsLock
+        assert_eq!(keys_for(PadControl::X), &[b'G']);
+        assert_eq!(keys_for(PadControl::Y), &[b'V']);
+        assert_eq!(keys_for(PadControl::LeftStick), &[b'C']);
+        assert_eq!(keys_for(PadControl::LeftTrigger), &[0x02, 0x70]); // Mouse2, F1
+        assert_eq!(keys_for(PadControl::RightShoulder), &[0xDB, 0x06]); // LBracket, Mouse5
+        assert_eq!(keys_for(PadControl::LeftStickUp), &[b'E']);
+        assert_eq!(keys_for(PadControl::LeftStickDown), &[b'D']);
+
+        let exe = std::path::Path::new(r"C:\Games\Llama-Runtime\bin\larp.exe");
+        let cwd = std::path::Path::new(r"C:\Games\Llama-Runtime");
+        let candidates = default_binding_candidates(Some(exe), Some(cwd));
+        assert_eq!(
+            candidates[0],
+            std::path::PathBuf::from(r"C:\Games\Llama-Runtime\controls.ini")
+        );
+        assert_eq!(
+            candidates[1],
+            std::path::PathBuf::from(r"C:\Games\Llama-Runtime\data\7952987A\controls.ini")
+        );
     }
 }

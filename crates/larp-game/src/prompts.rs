@@ -185,12 +185,19 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x10 | 0xA0 | 0xA1 => "Shift",
         0x11 | 0xA2 | 0xA3 => "Ctrl",
         0x12 | 0xA4 | 0xA5 => "Alt",
+        0x14 => "Caps",
         VK_ESCAPE => "Esc",
         0x20 => "Space",
+        0x21 => "PgUp",
+        0x22 => "PgDn",
+        0x23 => "End",
+        0x24 => "Home",
         VK_LEFT => "\u{2190}",
         VK_UP => "\u{2191}",
         VK_RIGHT => "\u{2192}",
         VK_DOWN => "\u{2193}",
+        0x2D => "Ins",
+        0x2E => "Del",
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
             DIGITS.get(at..=at)?
@@ -201,6 +208,39 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
             let at = usize::from(letter.wrapping_sub(b'A'));
             LETTERS.get(at..=at)?
         }
+        0x60 => "N0",
+        0x61 => "N1",
+        0x62 => "N2",
+        0x63 => "N3",
+        0x64 => "N4",
+        0x65 => "N5",
+        0x66 => "N6",
+        0x67 => "N7",
+        0x68 => "N8",
+        0x69 => "N9",
+        0x70 => "F1",
+        0x71 => "F2",
+        0x72 => "F3",
+        0x73 => "F4",
+        0x74 => "F5",
+        0x75 => "F6",
+        0x76 => "F7",
+        0x77 => "F8",
+        0x78 => "F9",
+        0x79 => "F10",
+        0x7A => "F11",
+        0x7B => "F12",
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
         _ => return None,
     })
 }
@@ -1027,7 +1067,8 @@ mod tests {
         }
         assert_eq!(key_label(0x1B), Some("Esc"));
         assert_eq!(key_label(b'Q'), Some("Q"));
-        assert_eq!(key_label(0x70), None);
+        assert_eq!(key_label(0x70), Some("F1"));
+        assert_eq!(key_label(0xFF), None);
     }
 
     #[test]
@@ -1035,12 +1076,20 @@ mod tests {
         use super::labels_for;
         let bound = vec![
             (PadControl::A, vec![0x0E, 0x10, 0x0D]),
+            (PadControl::B, vec![0x14]),
             (PadControl::RightTrigger, vec![0x01]),
+            (PadControl::LeftTrigger, vec![0x70]),
+            (PadControl::RightShoulder, vec![0xDB]),
+            (PadControl::LeftStick, vec![0xA2]),
             (PadControl::X, vec![0x20]),
             (PadControl::Y, vec![b'5']),
         ];
         assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::B]), Some(vec!["Caps"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::LeftTrigger]), Some(vec!["F1"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightShoulder]), Some(vec!["["]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::LeftStick]), Some(vec!["Ctrl"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
         // Not bound (the right stick is the mouse): the gamepad picture stays.
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);

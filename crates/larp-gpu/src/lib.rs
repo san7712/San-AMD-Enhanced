@@ -147,6 +147,7 @@ mod writers;
 pub use host::{alt_enter, ask_borderless, borderless_status, on_every_report, on_failure, on_frame_thread, on_report};
 pub use hud_layout::{ask_placement as ask_hud_placement, ask_scale as ask_hud_scale};
 pub use output_mode::{set_default_present_cap, set_present_size};
+pub use pipeline::{ask_depth_of_field, depth_of_field_kept};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

@@ -171,6 +171,36 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
     if !mnk::enabled() {
         return None;
     }
+    if crate::mapmouse::is_map_active() {
+        if !crate::mapmouse::wheel_only() {
+            if mnk::mouse_captured() {
+                mnk::release_capture();
+            }
+            if message == wm::WM_SETCURSOR && (lparam & 0xffff) == wm::HTCLIENT as isize {
+                // SAFETY: plain cursor call on the window's thread.
+                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                return Some(1);
+            }
+            if matches!(
+                message,
+                wm::WM_MOUSEMOVE
+                    | wm::WM_LBUTTONDOWN
+                    | wm::WM_LBUTTONUP
+                    | wm::WM_RBUTTONDOWN
+                    | wm::WM_RBUTTONUP
+                    | wm::WM_MBUTTONDOWN
+                    | wm::WM_MBUTTONUP
+                    | wm::WM_XBUTTONDOWN
+                    | wm::WM_MOUSEWHEEL
+            ) {
+                crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+                return None;
+            }
+        } else if message == wm::WM_MOUSEWHEEL {
+            crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+            return Some(0);
+        }
+    }
     match message {
         wm::WM_INPUT if mnk::mouse_captured() => {
             mnk::on_raw_input(lparam);
@@ -202,7 +232,10 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
         wm::WM_MOUSEWHEEL => {
             mnk::on_wheel(wparam);
         }
-        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => mnk::on_focus_lost(),
+        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => {
+            crate::mapmouse::on_focus_lost();
+            mnk::on_focus_lost();
+        }
         wm::WM_MOVE | wm::WM_SIZE => mnk::refresh_cursor_clip(hwnd),
         wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 => match wparam as u32 {
             mnk::VK_TOGGLE => {

@@ -26,8 +26,8 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("San AMD-Enhanced Launcher")]
 [assembly: System.Reflection.AssemblyProduct("San AMD-Enhanced")]
-[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.1.0")]
 
 public sealed class F10Option
 {
@@ -190,7 +190,7 @@ public class SanLauncherWindow : Window
                (physGb <= LowRamPagefileTriggerGb && pagefileGb < MinRecommendedPagefileGb);
     }
 
-    private const string DefaultAppVersion = "1.4.0";
+    private const string DefaultAppVersion = "1.4.1";
 
     private readonly string baseDir;
     private readonly string cfgPath;
@@ -223,7 +223,7 @@ public class SanLauncherWindow : Window
     private string consoleMode = "series-x";
     private string fpsCap = "60";
     private string displayMode = "borderless";
-    private string psoWait = "1";
+    private string psoWait = "0";
     private string preloadThreads = "Auto";
     private string streamBudget = "Auto";
     private string promptStyle = "auto";
@@ -239,7 +239,7 @@ public class SanLauncherWindow : Window
     private bool hdrEnabled = false;
     private bool evenPacing = true;
     private bool asyncCompile = true;
-    private bool holdAll = true;
+    private bool holdAll = false;
     private bool skipEmpty = true;
     private string dynamicVram = "Auto"; // "Auto", "On", "Off"
     private bool perfOverlay = false;
@@ -248,6 +248,10 @@ public class SanLauncherWindow : Window
     private bool silentAdvisor = false;
     private bool skipIntro = false;
     private bool viseModMenu = false;
+    private bool spotifyRadio = false;
+    private bool depthOfField = true;
+    private bool ultimatePack = false;
+    private bool viceCityPack = false;
     private bool autoCheckUpdates = true;
     private bool hardwareGuardrailWarned = false;
     private bool weatherFixSaveBackedUp = false;
@@ -621,6 +625,7 @@ public class SanLauncherWindow : Window
     private TextBlock lblPlayWarmupEta;
     private CheckBox chkPlaySkipIntro;
     private CheckBox chkPlayViseMenu;
+    private CheckBox chkPlaySpotifyRadio;
     private long? cachedCacheMb = null;
     private bool cacheScanRunning = false;
 
@@ -720,6 +725,7 @@ public class SanLauncherWindow : Window
         new F10Option("picture", "first_person", "Picture", "First-Person View (F8)", OffOn),
         new F10Option("picture", "darner_mouse", "Picture", "Mouse & Keyboard (Darner)", OffOn),
         new F10Option("picture", "weather_fix", "Picture", "Dynamic Weather Fix (Experimental)", OffOn),
+        new F10Option("picture", "depth_of_field", "Picture", "ScreenFX: Depth of Field", OffOn),
         new F10Option("picture", "vignette", "Picture", "ScreenFX: Vignette", OffOn),
         new F10Option("picture", "film_grain", "Picture", "ScreenFX: Film Grain", OffOn),
         new F10Option("picture", "lens_flares", "Picture", "ScreenFX: Lens Flares", OffOn),
@@ -832,6 +838,13 @@ public class SanLauncherWindow : Window
         new F10Option("untested", "tex_lod_scale_slod4", "Textures", "Texture Distance, Far 4", new string[] { "default", "8", "16", "24", "32", "48", "64", "128" })
     };
 
+    private SanLauncherWindow(bool headlessSync)
+    {
+        baseDir = AppDomain.CurrentDomain.BaseDirectory;
+        cfgPath = System.IO.Path.Combine(baseDir, "launcher.cfg");
+        LoadLauncherConfig();
+    }
+
     public SanLauncherWindow()
     {
         baseDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -840,6 +853,8 @@ public class SanLauncherWindow : Window
 
         DetectSystemMemory();
         LoadLauncherConfig();
+        ApplyViseRuntimeState(System.IO.Path.Combine(baseDir, "bin"), false);
+        ApplySpotifyRadioRuntimeState(baseDir, false);
         DetectGpuHardware();
         AutoValidateOrLocateGameExe();
         LoadSettingsIni();
@@ -3999,6 +4014,63 @@ public class SanLauncherWindow : Window
         viseMenuRow.Children.Add(viseLabelStack);
         quickTogglesWrap.Children.Add(viseMenuRow);
 
+        StackPanel spotifyRadioRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 16, 0),
+            ToolTip = "Enable GTA VI Spotify Radio station (requires Spotify Desktop app + Windows 11). Radio wheel: select Spotify; D-pad Left + X/B (or Square/Circle) skips tracks."
+        };
+        ToolTipService.SetInitialShowDelay(spotifyRadioRow, 150);
+        chkPlaySpotifyRadio = MakeSwitch(spotifyRadio);
+        chkPlaySpotifyRadio.Checked += delegate
+        {
+            if (!suppressSync)
+            {
+                spotifyRadio = true;
+                SaveLauncherConfig();
+                ApplySpotifyRadioRuntimeState(baseDir, false);
+                RefreshAll();
+            }
+        };
+        chkPlaySpotifyRadio.Unchecked += delegate
+        {
+            if (!suppressSync)
+            {
+                spotifyRadio = false;
+                SaveLauncherConfig();
+                ApplySpotifyRadioRuntimeState(baseDir, false);
+                RefreshAll();
+            }
+        };
+        spotifyRadioRow.Children.Add(chkPlaySpotifyRadio);
+        StackPanel spotifyLabelStack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(9, 0, 0, 0),
+            Cursor = Cursors.Hand
+        };
+        TextBlock lblSpotifyRadio = new TextBlock
+        {
+            Text = "Spotify Radio",
+            FontSize = 12.5,
+            FontWeight = FontWeights.Medium
+        };
+        lblSpotifyRadio.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        TextBlock lblSpotifyRadioSub = new TextBlock
+        {
+            Text = "Wheel: Spotify (Win11)",
+            FontSize = 10.5
+        };
+        lblSpotifyRadioSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+        spotifyLabelStack.Children.Add(lblSpotifyRadio);
+        spotifyLabelStack.Children.Add(lblSpotifyRadioSub);
+        spotifyLabelStack.MouseLeftButtonUp += delegate { chkPlaySpotifyRadio.IsChecked = !(chkPlaySpotifyRadio.IsChecked == true); };
+        spotifyRadioRow.Children.Add(spotifyLabelStack);
+        quickTogglesWrap.Children.Add(spotifyRadioRow);
+
         quickMetaRow.Children.Add(quickTogglesWrap);
 
         lblPlaySummary = new TextBlock
@@ -4678,7 +4750,8 @@ public class SanLauncherWindow : Window
             if (MessageBox.Show("Reset in-game F10 settings back to launcher defaults?", "Reset F10 Settings",
                 MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
             f10Values.Clear();
-            f10Values["taa"] = "0";
+            f10Values["taa"] = "default";
+            f10Values["volumetrics_raymarch_resolution_unclamped"] = "off";
             f10Values["vrs_enabled"] = "on";
             SaveSettingsIni();
             ShowSettingsCategory(activeSettingsGroup);
@@ -4873,8 +4946,15 @@ public class SanLauncherWindow : Window
                     dispCard.Children.Add(hdrCallout);
                     dispCount++;
                 }
-                if (MatchesFilter(filter, "ScreenFX Film Grain Lens Flares Vignette", "film_grain lens_flares vignette settings.ini", ""))
+                if (MatchesFilter(filter, "ScreenFX Depth of Field Film Grain Lens Flares Vignette", "LARP_DEPTH_OF_FIELD depth_of_field film_grain lens_flares vignette settings.ini", ""))
                 {
+                    bool dofVal = depthOfField && !string.Equals(GetF10Value("depth_of_field"), "off", StringComparison.OrdinalIgnoreCase);
+                    dispCard.Children.Add(MakeTitledToggleRow(
+                        "ScreenFX: Depth of Field",
+                        "Cinematic depth-of-field blur (default On for stock console fidelity; Off skips DoF passes at runtime with zero shader recompiles).",
+                        "LARP_DEPTH_OF_FIELD / settings.ini: depth_of_field",
+                        dofVal,
+                        delegate(bool b) { depthOfField = b; SetF10Value("depth_of_field", b ? "on" : "off"); }));
                     dispCard.Children.Add(MakeTitledToggleRow(
                         "ScreenFX: Vignette",
                         "Edge darkening overlay (turn off to remove vignette; synced to settings.ini).",
@@ -5008,6 +5088,26 @@ public class SanLauncherWindow : Window
                     chkSettingsSkipIntro = sCb;
                     inputCount++;
                 }
+                if (MatchesFilter(filter, "Ultimate Pack Edition DLC Add-On Entitlement", "LARP_ULTIMATE_PACK LARP_OWNED 9PN4LLBR8RCH", ""))
+                {
+                    inputCard.Children.Add(MakeTitledToggleRow(
+                        "Ultimate Pack",
+                        "Grants offline add-on entitlement for the Ultimate Edition Upgrade (9PN4LLBR8RCH).",
+                        "LARP_ULTIMATE_PACK / LARP_OWNED: 9PN4LLBR8RCH",
+                        ultimatePack,
+                        delegate(bool b) { ultimatePack = b; SaveLauncherConfig(); RefreshAll(); }));
+                    inputCount++;
+                }
+                if (MatchesFilter(filter, "Vice City Pack DLC Add-On Entitlement", "LARP_VICE_CITY_PACK LARP_OWNED 9PLVSSH8849X", ""))
+                {
+                    inputCard.Children.Add(MakeTitledToggleRow(
+                        "Vice City Pack",
+                        "Grants offline add-on entitlement for the Vice City Pack (9PLVSSH8849X).",
+                        "LARP_VICE_CITY_PACK / LARP_OWNED: 9PLVSSH8849X",
+                        viceCityPack,
+                        delegate(bool b) { viceCityPack = b; SaveLauncherConfig(); RefreshAll(); }));
+                    inputCount++;
+                }
                 if (MatchesFilter(filter, "Input Mode Mouse Keyboard Controller DualSense Xbox PlayStation", "LARP_CONTROLS LARP_PROMPTS LARP_DS_TRIGGERS LARP_DS_LIGHTBAR", inputMode))
                 {
                     DockPanel inputShortcutRow = new DockPanel { Margin = new Thickness(0, 10, 0, 4) };
@@ -5102,7 +5202,7 @@ public class SanLauncherWindow : Window
                         "PSO Wait Limit",
                         "Maximum milliseconds to wait for a missing pipeline state before deferring.",
                         "Caps how long a frame waits for a new shader pipeline before deferring.",
-                        new object[] { new ComboChoice("1", "1 ms (Recommended)"), new ComboChoice("8", "8 ms"), new ComboChoice("0", "0 ms (Unset)") },
+                        new object[] { new ComboChoice("0", "0 ms (Recommended)"), new ComboChoice("1", "1 ms"), new ComboChoice("8", "8 ms") },
                         psoWait,
                         delegate(string v) { psoWait = v; SaveLauncherConfig(); RefreshAll(); }));
                     advCount++;
@@ -5680,6 +5780,8 @@ public class SanLauncherWindow : Window
                 chkPlaySkipIntro.IsChecked = skipIntro;
             if (chkPlayViseMenu != null)
                 chkPlayViseMenu.IsChecked = viseModMenu;
+            if (chkPlaySpotifyRadio != null)
+                chkPlaySpotifyRadio.IsChecked = spotifyRadio;
             if (chkSettingsSkipIntro != null)
                 chkSettingsSkipIntro.IsChecked = skipIntro;
             if (cmbSettingsTheme != null)
@@ -5806,10 +5908,10 @@ public class SanLauncherWindow : Window
 
         // Clean, safe runtime defaults (never enable DRED, Anti-Lag 2 FG, or debug/diagnostic overrides)
         fpsCap = "60";
-        psoWait = "1";
+        psoWait = "0";
         evenPacing = true;
         asyncCompile = true;
-        holdAll = true;
+        holdAll = false;
         skipEmpty = true;
         bvhFences = "Auto";
         preloadThreads = lowCores ? "low" : "Auto";
@@ -5819,11 +5921,12 @@ public class SanLauncherWindow : Window
         disableWatchdog = false;
         silentAdvisor = false;
 
-        // Preserve user preferences: skipIntro, hdrEnabled, weather_fix, themeMode are NEVER touched.
+        // Preserve user preferences: skipIntro, hdrEnabled, weather_fix, depthOfField, ultimatePack, viceCityPack, themeMode are NEVER touched.
         f10Values["resolution"] = targetRes;
         f10Values["upscaler"] = "fsr";
         f10Values["upscaler_mode"] = targetFsrMode;
-        f10Values["taa"] = "0";
+        f10Values["taa"] = "default";
+        f10Values["volumetrics_raymarch_resolution_unclamped"] = "off";
         f10Values["vrs_enabled"] = "on";
         f10Values["lod_scale"] = "1";
         f10Values["frame_generation"] = "off";
@@ -5855,8 +5958,8 @@ public class SanLauncherWindow : Window
         dynamicVram = vram8Gb ? "On" : "Auto";
         streamBudget = vram8Gb ? "2000" : (vram10To12Gb ? "2500" : "Auto");
         preloadThreads = lowCores ? "low" : "Auto";
-        psoWait = "1";
-        holdAll = true;
+        psoWait = "0";
+        holdAll = false;
         asyncCompile = true;
         skipEmpty = true;
         bvhFences = "Auto";
@@ -6850,6 +6953,7 @@ public class SanLauncherWindow : Window
             SaveLauncherConfig();
             SaveSettingsIni();
             ApplyViseRuntimeState(binDir, true);
+            ApplySpotifyRadioRuntimeState(baseDir, true);
         }
         catch (Exception ex)
         {
@@ -7581,6 +7685,42 @@ public class SanLauncherWindow : Window
         }
     }
 
+    private void ApplySpotifyRadioRuntimeState(string rootDir, bool throwOnError)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(rootDir)) return;
+            string modsDir = System.IO.Path.Combine(rootDir, "mods");
+            if (!Directory.Exists(modsDir)) return;
+            string radioActive = System.IO.Path.Combine(modsDir, "vi_radio.asi");
+            string radioDisabled = System.IO.Path.Combine(modsDir, "vi_radio.asi.disabled");
+
+            if (spotifyRadio)
+            {
+                if (!File.Exists(radioActive) && File.Exists(radioDisabled))
+                {
+                    File.Move(radioDisabled, radioActive);
+                }
+                else if (File.Exists(radioActive) && File.Exists(radioDisabled))
+                {
+                    File.Delete(radioDisabled);
+                }
+            }
+            else
+            {
+                if (File.Exists(radioActive))
+                {
+                    if (File.Exists(radioDisabled)) File.Delete(radioDisabled);
+                    File.Move(radioActive, radioDisabled);
+                }
+            }
+        }
+        catch
+        {
+            if (throwOnError) throw;
+        }
+    }
+
     private void LaunchGame()
     {
         if (isLaunchingGame) return;
@@ -7698,6 +7838,7 @@ public class SanLauncherWindow : Window
             SaveLauncherConfig();
             SaveSettingsIni();
             ApplyViseRuntimeState(binDir, true);
+            ApplySpotifyRadioRuntimeState(baseDir, true);
         }
         catch (Exception ex)
         {
@@ -7788,6 +7929,16 @@ public class SanLauncherWindow : Window
 
         // HDR10 & Paper White / Peak Nits (synced with settings.ini)
         psi.EnvironmentVariables["LARP_HDR"] = hdrEnabled ? "1" : "0";
+        psi.EnvironmentVariables["LARP_DEPTH_OF_FIELD"] = depthOfField ? "1" : "0";
+        psi.EnvironmentVariables["LARP_ULTIMATE_PACK"] = ultimatePack ? "1" : "0";
+        psi.EnvironmentVariables["LARP_VICE_CITY_PACK"] = viceCityPack ? "1" : "0";
+        List<string> ownedPacks = new List<string>();
+        if (ultimatePack) ownedPacks.Add("9PN4LLBR8RCH");
+        if (viceCityPack) ownedPacks.Add("9PLVSSH8849X");
+        if (ownedPacks.Count > 0)
+            psi.EnvironmentVariables["LARP_OWNED"] = string.Join(",", ownedPacks.ToArray());
+        else
+            psi.EnvironmentVariables.Remove("LARP_OWNED");
         string hdrPaperWhite = GetF10Value("hdr_paper_white");
         if (!string.Equals(hdrPaperWhite, "default", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_HDR_PAPER_WHITE"] = hdrPaperWhite;
@@ -7832,6 +7983,10 @@ public class SanLauncherWindow : Window
         psi.EnvironmentVariables["LARP_EVEN_PACING"] = evenPacing ? "1" : "0";
         psi.EnvironmentVariables["LARP_COMPILE_ASYNC"] = asyncCompile ? "1" : "0";
         psi.EnvironmentVariables["LARP_SKIP_EMPTY_LISTS"] = skipEmpty ? "1" : "0";
+        if (!psi.EnvironmentVariables.ContainsKey("LARP_SWAP_BUFFERS"))
+            psi.EnvironmentVariables["LARP_SWAP_BUFFERS"] = "3";
+        if (!psi.EnvironmentVariables.ContainsKey("LARP_SUBRENDER_WORKERS"))
+            psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = "6";
         if (string.Equals(dynamicVram, "On", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_DYNAMIC_VRAM"] = "1";
         else if (string.Equals(dynamicVram, "Off", StringComparison.OrdinalIgnoreCase))
@@ -7845,8 +8000,7 @@ public class SanLauncherWindow : Window
         if (preloadThreads == "Auto") psi.EnvironmentVariables.Remove("LARP_PRELOAD_THREADS");
         else psi.EnvironmentVariables["LARP_PRELOAD_THREADS"] = preloadThreads;
 
-        if (psoWait == "0") psi.EnvironmentVariables.Remove("LARP_PIPELINE_WAIT_MS");
-        else psi.EnvironmentVariables["LARP_PIPELINE_WAIT_MS"] = psoWait;
+        psi.EnvironmentVariables["LARP_PIPELINE_WAIT_MS"] = (asyncCompile || psoWait == "0") ? "0" : psoWait;
 
         if (bvhFences == "Auto") psi.EnvironmentVariables.Remove("LARP_BVH_FENCES");
         else psi.EnvironmentVariables["LARP_BVH_FENCES"] = bvhFences;
@@ -7870,14 +8024,25 @@ public class SanLauncherWindow : Window
 
         StreamWriter logWriter = null;
         ManualResetEvent logStreamsDone = null;
+        System.Threading.Timer logFlushTimer = null;
         try
         {
-            logWriter = new StreamWriter(new FileStream(playLogPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false));
-            logWriter.AutoFlush = true;
+            logWriter = new StreamWriter(new FileStream(playLogPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false), 16384);
+            logWriter.AutoFlush = false;
             logStreamsDone = new ManualResetEvent(false);
             object logLock = new object();
             int openStreams = 2;
             bool logClosed = false;
+            logFlushTimer = new System.Threading.Timer(delegate
+            {
+                lock (logLock)
+                {
+                    if (!logClosed && logWriter != null)
+                    {
+                        try { logWriter.Flush(); } catch { }
+                    }
+                }
+            }, null, 250, 250);
 
             DataReceivedEventHandler onLogData = delegate(object sender, DataReceivedEventArgs e)
             {
@@ -7889,6 +8054,7 @@ public class SanLauncherWindow : Window
                         if (openStreams <= 0 && !logClosed)
                         {
                             logClosed = true;
+                            try { if (logFlushTimer != null) logFlushTimer.Dispose(); } catch { }
                             try { if (logWriter != null) { logWriter.Flush(); logWriter.Dispose(); } } catch { }
                             try { logStreamsDone.Set(); } catch { }
                         }
@@ -7912,6 +8078,17 @@ public class SanLauncherWindow : Window
                 if (exitCode != 0 && !windowClosing)
                 {
                     try { logStreamsDone.WaitOne(1000); } catch { }
+                }
+                lock (logLock)
+                {
+                    if (!logClosed && logWriter != null)
+                    {
+                        try { logWriter.Flush(); } catch { }
+                    }
+                    if (logFlushTimer != null)
+                    {
+                        try { logFlushTimer.Dispose(); } catch { }
+                    }
                 }
                 lock (activeGameLock)
                 {
@@ -7943,7 +8120,8 @@ public class SanLauncherWindow : Window
                 lock (logLock)
                 {
                     logClosed = true;
-                    try { if (logWriter != null) logWriter.Dispose(); } catch { }
+                    try { if (logFlushTimer != null) logFlushTimer.Dispose(); } catch { }
+                    try { if (logWriter != null) { logWriter.Flush(); logWriter.Dispose(); } } catch { }
                     try { logStreamsDone.Set(); } catch { }
                 }
                 MessageBox.Show("Windows did not start larp.exe.", "Launch Error", MessageBoxButton.OK, MessageBoxImage.Error);
@@ -7972,7 +8150,8 @@ public class SanLauncherWindow : Window
         }
         catch (Exception ex)
         {
-            try { if (logWriter != null) logWriter.Dispose(); } catch { }
+            try { if (logFlushTimer != null) logFlushTimer.Dispose(); } catch { }
+            try { if (logWriter != null) { logWriter.Flush(); logWriter.Dispose(); } } catch { }
             try { if (logStreamsDone != null) logStreamsDone.Set(); } catch { }
             MessageBox.Show("Failed to launch larp.exe:\n" + ex.Message, "Launch Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
@@ -9147,7 +9326,8 @@ public class SanLauncherWindow : Window
     {
         if (!File.Exists(settingsIniPath))
         {
-            f10Values["taa"] = "0";
+            f10Values["taa"] = "default";
+            f10Values["volumetrics_raymarch_resolution_unclamped"] = "off";
             f10Values["vrs_enabled"] = "on";
             SaveSettingsIni();
         }
@@ -9179,6 +9359,11 @@ public class SanLauncherWindow : Window
         if (string.Equals(key, "hdr", StringComparison.OrdinalIgnoreCase))
         {
             hdrEnabled = string.Equals(val, "on", StringComparison.OrdinalIgnoreCase);
+            SaveLauncherConfig();
+        }
+        if (string.Equals(key, "depth_of_field", StringComparison.OrdinalIgnoreCase))
+        {
+            depthOfField = !string.Equals(val, "off", StringComparison.OrdinalIgnoreCase);
             SaveLauncherConfig();
         }
         SaveSettingsIni();
@@ -9300,6 +9485,12 @@ public class SanLauncherWindow : Window
             hdrEnabled = string.Equals(iniHdr, "on", StringComparison.OrdinalIgnoreCase);
         else if (hdrEnabled)
             f10Values["hdr"] = "on";
+
+        string iniDof;
+        if (f10Values.TryGetValue("depth_of_field", out iniDof))
+            depthOfField = !string.Equals(iniDof, "off", StringComparison.OrdinalIgnoreCase);
+        else if (!depthOfField)
+            f10Values["depth_of_field"] = "off";
     }
 
     private static string NormalizeIniChoice(F10Option opt, string rawVal)
@@ -9555,6 +9746,10 @@ public class SanLauncherWindow : Window
                 "silent_advisor=" + (silentAdvisor ? "1" : "0"),
                 "skip_intro=" + (skipIntro ? "1" : "0"),
                 "vise_mod_menu=" + (viseModMenu ? "1" : "0"),
+                "spotify_radio=" + (spotifyRadio ? "1" : "0"),
+                "depth_of_field=" + (depthOfField ? "1" : "0"),
+                "ultimate_pack=" + (ultimatePack ? "1" : "0"),
+                "vice_city_pack=" + (viceCityPack ? "1" : "0"),
                 "auto_check_updates=" + (autoCheckUpdates ? "1" : "0"),
                 "hw_guardrail_warned=" + (hardwareGuardrailWarned ? "1" : "0"),
                 "weather_fix_save_backed_up=" + (weatherFixSaveBackedUp ? "1" : "0")
@@ -9653,6 +9848,10 @@ public class SanLauncherWindow : Window
                 else if (k == "silent_advisor") silentAdvisor = (v == "1");
                 else if (k == "skip_intro") skipIntro = (v == "1");
                 else if (k == "vise_mod_menu") viseModMenu = (v == "1");
+                else if (k == "spotify_radio") spotifyRadio = (v == "1");
+                else if (k == "depth_of_field") depthOfField = (v != "0");
+                else if (k == "ultimate_pack") ultimatePack = (v == "1");
+                else if (k == "vice_city_pack") viceCityPack = (v == "1");
                 else if (k == "auto_check_updates") autoCheckUpdates = (v != "0");
                 else if (k == "hw_guardrail_warned") hardwareGuardrailWarned = (v == "1");
                 else if (k == "weather_fix_save_backed_up") weatherFixSaveBackedUp = (v == "1");
@@ -10536,8 +10735,16 @@ public class SanLauncherWindow : Window
     }
 
     [STAThread]
-    public static void Main()
+    public static void Main(string[] args)
     {
+        if (args != null && args.Length > 0 && string.Equals(args[0], "--sync-mods", StringComparison.OrdinalIgnoreCase))
+        {
+            string root = AppDomain.CurrentDomain.BaseDirectory;
+            SanLauncherWindow syncHelper = new SanLauncherWindow(true);
+            syncHelper.ApplyViseRuntimeState(System.IO.Path.Combine(root, "bin"), true);
+            syncHelper.ApplySpotifyRadioRuntimeState(root, true);
+            return;
+        }
         EnablePerMonitorDpi();
         try
         {

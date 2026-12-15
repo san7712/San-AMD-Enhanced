@@ -66,6 +66,8 @@ pub(crate) struct Shader {
     quad: OnceLock<Option<Translated>>,
     /// Whether this shader is part of the title's depth-pyramid / culling chain (`crate::cullfirst`).
     pub(crate) cull: bool,
+    /// Whether this shader is a dedicated Depth of Field pass that can be skipped at runtime when DoF is off.
+    pub(crate) dof: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -115,6 +117,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 cull: crate::cullfirst::of_container(stage, bytes),
+                dof: is_dof_shader(stage, bytes),
             })
         })
         .clone()
@@ -405,6 +408,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         quad: OnceLock::new(),
         cull: false,
+        dof: false,
     }))
 }
 
@@ -638,6 +642,60 @@ pub(crate) fn host_counts() -> [u64; 4] {
 #[cfg(feature = "diagnostics")]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
+/// Whether Depth of Field draws/dispatches are kept (`true`, default) or
+/// skipped at runtime (`false`, `LARP_DEPTH_OF_FIELD=0`).
+static KEEP_DEPTH_OF_FIELD: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
+    std::sync::LazyLock::new(|| {
+        let keep = std::env::var("LARP_DEPTH_OF_FIELD")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        std::sync::atomic::AtomicBool::new(keep)
+    });
+
+/// Sets whether Depth of Field passes are kept (`true`) or skipped at runtime (`false`).
+pub fn ask_depth_of_field(keep: bool) {
+    KEEP_DEPTH_OF_FIELD.store(keep, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether Depth of Field passes are currently kept (`true` by default).
+pub fn depth_of_field_kept() -> bool {
+    KEEP_DEPTH_OF_FIELD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Identifies dedicated Depth of Field passes by the embedded container program
+/// name (`*_Wrapped`), excluding shared composite/color-copy/temporal passes
+/// and culling-chain shaders.
+fn is_dof_shader(stage: &str, container: &[u8]) -> bool {
+    if !matches!(stage, "compute" | "pixel") || crate::cullfirst::of_container(stage, container) {
+        return false;
+    }
+    let Some(name) = crate::cullfirst::program_name(container) else {
+        return false;
+    };
+    let n = crate::cullfirst::bare(name);
+    if n.contains("Composite")
+        || n.contains("CopyColor")
+        || n.contains("DownsampleColor")
+        || n.contains("DOFAware")
+        || n.contains("Tonemap")
+        || n.contains("Exposure")
+        || n.contains("Bloom")
+        || n.contains("HeatHaze")
+        || n.contains("Temporal")
+        || n.contains("Resolve")
+        || n.contains("Upscale")
+    {
+        return false;
+    }
+    n.contains("DOF")
+        || n.contains("DepthOfField")
+        || n.contains("Bokeh")
+        || n.contains("CoC")
+        || n.contains("COC")
+        || n.contains("TileDownsample")
+        || n.contains("Downsample8x8")
+}
+
 /// Shader hashes as printed in the pipeline diagnostics.
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
@@ -674,7 +732,12 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    skipped_shader(&p.shaders).is_some()
+        || (!depth_of_field_kept() && p.shaders.iter().any(|shader| shader.dof))
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -687,6 +750,10 @@ pub(crate) fn note_drop(this: This) {
         let p = pipeline(this);
         skipped_shader(&p.shaders)
             .map(|hash| format!("skipped shader {hash}"))
+            .or_else(|| {
+                (!depth_of_field_kept() && p.shaders.iter().any(|shader| shader.dof))
+                    .then(|| "skipped DoF shader".to_owned())
+            })
             .or_else(|| {
                 let why = make::missing(&p.host);
                 if why.as_deref() == Some("being made") {
@@ -1136,5 +1203,20 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+
+    #[test]
+    fn dof_shader_detection_matches_dedicated_passes_and_excludes_shared_passes() {
+        use super::is_dof_shader;
+        assert!(is_dof_shader("compute", b"postfx:CS_DOF_Gather_0123abcd_Wrapped"));
+        assert!(is_dof_shader("pixel", b"postfx:PS_DOF_Bokeh_deadbeef_Wrapped"));
+        assert!(is_dof_shader("compute", b"postfx:CS_CoCTile_11223344_Wrapped"));
+        assert!(is_dof_shader("compute", b"postfx:CS_TileDownsample_aabbccdd_Wrapped"));
+        assert!(!is_dof_shader("vertex", b"postfx:VS_DOF_0123abcd_Wrapped"));
+        assert!(!is_dof_shader("pixel", b"postfx:PS_Composite_0123abcd_Wrapped"));
+        assert!(!is_dof_shader("pixel", b"postfx:PS_CopyColorAndCoC_0123abcd_Wrapped"));
+        assert!(!is_dof_shader("pixel", b"postfx:PS_DownsampleColorAndCoC_0123abcd_Wrapped"));
+        assert!(!is_dof_shader("compute", b"taa:CS_DOFAwareResolve_0123abcd_Wrapped"));
+        assert!(!is_dof_shader("compute", b"cull:CS_DepthPyramid4_0123abcd_Wrapped"));
     }
 }

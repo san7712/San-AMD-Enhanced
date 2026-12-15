@@ -141,6 +141,14 @@ pub fn run(
             _ => None,
         };
         if let Some(style) = style {
+            if matches!(style, larp_game::prompts::Style::KeyCaps) {
+                let _ = larp_game::prompts::use_printed_letters(
+                    larp_hle::modules::gameinput::mnk::printed_letters(),
+                );
+                let _ = larp_game::prompts::use_bound_keys(
+                    larp_hle::modules::gameinput::mnk::resolved_prompt_keys(),
+                );
+            }
             let label = match style {
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
                 larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
@@ -220,6 +228,12 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Sleeping workers woken for queued jobs when the main thread waits (`LARP_JOIN_WAKE`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base()) };
+    // World map mouse cursor, click-to-drag, and mousewheel zoom (build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::mapmouse::install(image.base()) };
     // Mouse and keyboard (`LARP_MNK=1`): the mouse camera hook, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };

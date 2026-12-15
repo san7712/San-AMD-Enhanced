@@ -346,7 +346,9 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
         let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = guard.get_or_insert_with(Default::default);
         for &at in &host_pointers {
-            picks.entry(at).or_insert_with(Picks::default);
+            picks
+                .entry(at)
+                .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(Picks::default())));
         }
     }
     drop(heaps);
@@ -2000,7 +2002,9 @@ struct Span {
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
 /// for the run, and a recycled `HostHeap` address would reuse stale passes,
 /// slots, spans and copies — the stale state is the worse half of the bug.
-static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+/// Each heap has its own `Arc<Mutex<Picks>>` so `heap_buffers` never holds the
+/// global map lock across a pass and `forget_heap_at` never blocks on other heaps.
+static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, std::sync::Arc<std::sync::Mutex<Picks>>>>> =
     std::sync::Mutex::new(None);
 
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
@@ -4119,13 +4123,15 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        static KEPT_UNUSED: () = (); // replaced by module-level HEAP_PICKS
-        let _ = KEPT_UNUSED;
-        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
-        let picks = kept
-            .get_or_insert_with(Default::default)
-            .entry(std::ptr::from_ref(host) as usize)
-            .or_default();
+        let picks_arc = {
+            let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            kept.get_or_insert_with(Default::default)
+                .entry(std::ptr::from_ref(host) as usize)
+                .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(Picks::default())))
+                .clone()
+        };
+        let mut kept = picks_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let picks = &mut *kept;
         // The counts before anything is resolved: what this pass finds
         // shows every change and release up to them, and a later one names
         // its slots at the next pass.
@@ -4211,7 +4217,10 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            let view = {
+                let _walk = crate::descriptor::host::HeapPassWalk::enter();
+                handle.and_then(|handle| host.mirror(index, handle, true))
+            };
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -4509,7 +4518,6 @@ impl State {
             return;
         }
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -5405,10 +5413,21 @@ impl State {
         };
         self.queried(list, ran);
         if !ran {
-            DROPPED.0.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            self.note_not_ran();
         }
+    }
+
+    /// Counts a draw or mesh dispatch that failed to run, excluding pipelines
+    /// intentionally skipped (such as DoF or `LARP_SKIP_PIPELINES`).
+    fn note_not_ran(&self) {
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_drop(self.pipeline as This);
+            return;
+        }
+        DROPPED.0.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        dropped(self.pipeline);
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -6803,9 +6822,7 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.0.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            self.note_not_ran();
         }
     }
 
@@ -7101,9 +7118,7 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.0.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            dropped(self.pipeline);
+            self.note_not_ran();
         }
     }
 }
@@ -8015,8 +8030,8 @@ mod tests {
         {
             let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
             let picks = guard.get_or_insert_with(Default::default);
-            picks.insert(gone, Picks::default());
-            picks.insert(kept, Picks::default());
+            picks.insert(gone, std::sync::Arc::new(std::sync::Mutex::new(Picks::default())));
+            picks.insert(kept, std::sync::Arc::new(std::sync::Mutex::new(Picks::default())));
         }
 
         forget_heap_at(gone);
