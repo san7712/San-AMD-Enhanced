@@ -243,6 +243,16 @@ pub(crate) fn pieces_copy_unordered() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn present_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_PRESENT_QUEUE",
+        "dedicated high-priority present queue",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
@@ -264,5 +274,13 @@ mod tests {
                 "{v:?} should turn the flag off"
             );
         }
+    }
+
+    #[test]
+    fn present_queue_flag_defaults_on_and_zero_disables() {
+        assert!(flag_on(None));
+        assert!(flag_on(Some(OsStr::new("1"))));
+        assert!(!flag_on(Some(OsStr::new("0"))));
+        assert!(!flag_on(Some(OsStr::new("off"))));
     }
 }
