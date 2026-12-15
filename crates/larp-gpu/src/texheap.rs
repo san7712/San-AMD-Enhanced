@@ -38,9 +38,13 @@
 //! (`crate::texevents`).
 
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATES, D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
@@ -50,6 +54,10 @@ unsafe extern "C" {
         heaps: *mut c_void,
         device: *mut c_void,
         desc: *const D3D12_RESOURCE_DESC,
+        whole_size: u64,
+        whole_align: u64,
+        small_size: u64,
+        small_align: u64,
         state: i32,
         grow: i32,
         texture: *mut *mut c_void,
@@ -186,6 +194,113 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         .as_ref()
 }
 
+const SMALL_MOST: u64 = 128 << 10;
+const ALLOC_CACHE_CAP: usize = 16_384;
+
+/// Canonical value key of all fields in [`D3D12_RESOURCE_DESC`] that determine
+/// `ID3D12Device::GetResourceAllocationInfo`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct DescKey {
+    dimension: i32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array: u16,
+    mip_levels: u16,
+    format: i32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: i32,
+    flags: i32,
+}
+
+impl DescKey {
+    #[inline]
+    fn from_desc(d: &D3D12_RESOURCE_DESC) -> Self {
+        Self {
+            dimension: d.Dimension.0,
+            alignment: d.Alignment,
+            width: d.Width,
+            height: d.Height,
+            depth_or_array: d.DepthOrArraySize,
+            mip_levels: d.MipLevels,
+            format: d.Format.0,
+            sample_count: d.SampleDesc.Count,
+            sample_quality: d.SampleDesc.Quality,
+            layout: d.Layout.0,
+            flags: d.Flags.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct CachedAlloc {
+    whole_size: u64,
+    whole_align: u64,
+    /// Non-zero when 4 KiB placement is allowed and strictly smaller than `whole_size`.
+    small_size: u64,
+    small_align: u64,
+}
+
+/// Descriptor-keyed cache for `ID3D12Device::GetResourceAllocationInfo`
+/// (default alignment + optional 4 KiB small-resource probe).
+struct AllocCache {
+    map: RwLock<crate::host::FastMap<DescKey, CachedAlloc>>,
+}
+
+static ALLOC_CACHE: LazyLock<AllocCache> = LazyLock::new(|| AllocCache {
+    map: RwLock::new(crate::host::FastMap::default()),
+});
+
+impl AllocCache {
+    fn get_or_query(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<CachedAlloc> {
+        let key = DescKey::from_desc(desc);
+        if let Some(&cached) = self.map.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+            return Some(cached);
+        }
+        let queried = query_alloc_info(device, desc)?;
+        let mut map = self.map.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() < ALLOC_CACHE_CAP {
+            map.insert(key, queried);
+        }
+        Some(queried)
+    }
+}
+
+fn query_alloc_info(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<CachedAlloc> {
+    // SAFETY: plain device query with a valid single resource description.
+    let whole = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
+    if whole.SizeInBytes == u64::MAX {
+        return None;
+    }
+    let mut small_size = 0u64;
+    let mut small_align = 0u64;
+    let rt_or_ds = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    let eligible_4k = whole.SizeInBytes <= SMALL_MOST
+        && desc.Alignment == 0
+        && desc.SampleDesc.Count == 1
+        && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
+        && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && (desc.Flags & rt_or_ds).0 == 0;
+    if eligible_4k {
+        let align_4k = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+        let mut desc_4k = *desc;
+        desc_4k.Alignment = align_4k;
+        // SAFETY: plain device query probing 4 KiB small-resource placement.
+        let on = unsafe { device.GetResourceAllocationInfo(0, &[desc_4k]) };
+        if on.SizeInBytes != u64::MAX && on.Alignment == align_4k && on.SizeInBytes < whole.SizeInBytes {
+            small_size = on.SizeInBytes;
+            small_align = align_4k;
+        }
+    }
+    Some(CachedAlloc { whole_size: whole.SizeInBytes, whole_align: whole.Alignment, small_size, small_align })
+}
+
+/// Cached `ID3D12Device::GetResourceAllocationInfo` byte size for `desc`.
+pub(crate) fn alloc_size(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> u64 {
+    ALLOC_CACHE.get_or_query(device, desc).map_or(0, |a| a.whole_size)
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
@@ -197,6 +312,8 @@ pub(crate) fn texture(
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
     let allocator = allocator(host)?;
+    // SAFETY: `desc` is a whole description the caller holds.
+    let info = ALLOC_CACHE.get_or_query(&host.device, unsafe { &*desc })?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(block_size());
@@ -207,6 +324,10 @@ pub(crate) fn texture(
             allocator.0,
             host.device.as_raw(),
             desc,
+            info.whole_size,
+            info.whole_align,
+            info.small_size,
+            info.small_align,
             state.0,
             grow.into(),
             &mut texture,
@@ -226,6 +347,10 @@ pub(crate) fn texture(
                 allocator.0,
                 host.device.as_raw(),
                 desc,
+                info.whole_size,
+                info.whole_align,
+                info.small_size,
+                info.small_align,
                 state.0,
                 0,
                 &mut texture,
