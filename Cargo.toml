@@ -38,6 +38,8 @@ memchr = "2.8.3"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# Fast pure-Rust LZ4 block compression for disk pipeline blobs (MIT).
+lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"

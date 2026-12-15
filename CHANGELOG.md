@@ -3,6 +3,22 @@
 Changes of this fork (`san7712/San-AMD-Enhanced`, upstream `llama-spec/larp-amd-enhanced` / `iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.4.2] - 2026-12-15
+
+### Added
+- **GPU & Frame Pacing (`LARP_PIECES_COPY_UNORDERED=1`, `LARP_PRESENT_QUEUE=1`):** Unordered copy-queue uploads for `CopyClass::Heap` piece transfers and a dedicated high-priority `PresentQueue` with GPU fence bracketing (automatic fallback to graphics queue for XeSS/DLSS FG).
+- **Windows 11 `IoRing` Async DirectStorage (`LARP_IORING=1`):** Per-worker `IoRing` async reads with automatic `OVERLAPPED` fallback on unsupported systems.
+- **Opt-In CPU & Pacing Tuning (PR #1227):** Ported 8-core console core-split (`LARP_CORES=console` / `console-bg`) and present-level pacing (`LARP_PRESENT_PACING=1`) — opt-in, off by default.
+
+### Changed
+- **`AllocCache` & `mips_send` Hot-Path Trim:** Cached `GetResourceAllocationInfo` queries (including 4 KiB small-resource probes) in `texheap.rs` and trimmed `mips_send` overhead.
+- **`VICBLOB2` Packed LZ4 PSO Cache & `LARP_PIPELINE_HOLD=all`:** Backward-compatible LZ4-compressed `VICBLOB2` pipeline cache (~20%+ faster startup hold with zero `v1.4.1` cache wipe) alongside `LARP_PIPELINE_HOLD=all` enforced by default to eliminate in-game shader compilation stutters.
+
+### Fixed
+- **Upstream Stability Fixes (PR #726, #727):** Fixed descriptor-slot recycle race (#726) targeting `0x887A0006` view-heap page faults and atomic small-placed-copy budget reservation (`reserve_placement`, #727).
+
+> **Upgrade Note:** 100% shader-cache compatible with `v1.4.1` — zero shader recompile required on upgrade.
+
 ## [1.4.0] - 2026-12-14
 
 ### Added

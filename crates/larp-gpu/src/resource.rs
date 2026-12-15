@@ -1879,8 +1879,7 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
     let Some(host) = crate::host::host() else {
         return 0;
     };
-    // SAFETY: a plain query on a live device.
-    unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+    crate::texheap::alloc_size(&host.device, &desc)
 }
 
 impl HostTexture {

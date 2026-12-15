@@ -5,7 +5,6 @@
 use std::sync::OnceLock;
 
 #[inline]
-#[inline]
 fn flag_on(val: Option<&std::ffi::OsStr>) -> bool {
     val.is_none_or(|v| {
         let s = v.to_string_lossy();
@@ -233,6 +232,26 @@ pub(crate) fn barriers_sorted_rt() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn pieces_copy_unordered() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_PIECES_COPY_UNORDERED",
+        "unordered copy-queue piece uploads",
+    )
+}
+
+#[inline]
+pub(crate) fn present_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_PRESENT_QUEUE",
+        "dedicated high-priority present queue",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
@@ -254,5 +273,13 @@ mod tests {
                 "{v:?} should turn the flag off"
             );
         }
+    }
+
+    #[test]
+    fn present_queue_flag_defaults_on_and_zero_disables() {
+        assert!(flag_on(None));
+        assert!(flag_on(Some(OsStr::new("1"))));
+        assert!(!flag_on(Some(OsStr::new("0"))));
+        assert!(!flag_on(Some(OsStr::new("off"))));
     }
 }

@@ -585,10 +585,8 @@ impl Hosted {
                     return None;
                 };
                 // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
+                let made = unsafe { texture.GetDesc() };
+                let bytes = crate::texheap::alloc_size(&host.device, &made);
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
                 let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)

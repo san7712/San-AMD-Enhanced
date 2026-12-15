@@ -185,8 +185,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         desc.Width.next_multiple_of(64 << 10)
     } else {
         let Some(host) = crate::host::host() else { return };
-        // SAFETY: a plain query on a live device.
-        unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+        crate::texheap::alloc_size(&host.device, &desc)
     };
     tag(resource, pool, place_of(heap), bytes);
 }

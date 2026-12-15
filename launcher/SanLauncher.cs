@@ -26,8 +26,8 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("San AMD-Enhanced Launcher")]
 [assembly: System.Reflection.AssemblyProduct("San AMD-Enhanced")]
-[assembly: System.Reflection.AssemblyVersion("1.4.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.4.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.4.2.0")]
 
 public sealed class F10Option
 {
@@ -190,7 +190,7 @@ public class SanLauncherWindow : Window
                (physGb <= LowRamPagefileTriggerGb && pagefileGb < MinRecommendedPagefileGb);
     }
 
-    private const string DefaultAppVersion = "1.4.1";
+    private const string DefaultAppVersion = "1.4.2";
 
     private readonly string baseDir;
     private readonly string cfgPath;
@@ -239,7 +239,7 @@ public class SanLauncherWindow : Window
     private bool hdrEnabled = false;
     private bool evenPacing = true;
     private bool asyncCompile = true;
-    private bool holdAll = false;
+    private bool holdAll = true;
     private bool skipEmpty = true;
     private string dynamicVram = "Auto"; // "Auto", "On", "Off"
     private bool perfOverlay = false;
@@ -5911,7 +5911,7 @@ public class SanLauncherWindow : Window
         psoWait = "0";
         evenPacing = true;
         asyncCompile = true;
-        holdAll = false;
+        holdAll = true;
         skipEmpty = true;
         bvhFences = "Auto";
         preloadThreads = lowCores ? "low" : "Auto";
@@ -5959,7 +5959,7 @@ public class SanLauncherWindow : Window
         streamBudget = vram8Gb ? "2000" : (vram10To12Gb ? "2500" : "Auto");
         preloadThreads = lowCores ? "low" : "Auto";
         psoWait = "0";
-        holdAll = false;
+        holdAll = true;
         asyncCompile = true;
         skipEmpty = true;
         bvhFences = "Auto";
@@ -7995,7 +7995,7 @@ public class SanLauncherWindow : Window
             psi.EnvironmentVariables.Remove("LARP_DYNAMIC_VRAM");
         psi.EnvironmentVariables["LARP_PERF_OVERLAY"] = perfOverlay ? "1" : "0";
 
-        psi.EnvironmentVariables["LARP_PIPELINE_HOLD"] = holdAll ? "all" : "drawn";
+        psi.EnvironmentVariables["LARP_PIPELINE_HOLD"] = "all";
 
         if (preloadThreads == "Auto") psi.EnvironmentVariables.Remove("LARP_PRELOAD_THREADS");
         else psi.EnvironmentVariables["LARP_PRELOAD_THREADS"] = preloadThreads;

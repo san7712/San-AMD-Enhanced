@@ -203,6 +203,17 @@ enum Mode {
     Fast,
     Title,
     Free,
+    /// `console` (experimental): the console's shape on a host of eight or
+    /// more alike cores ([`console_split`]): the title's threads and the
+    /// layer's frame threads on all of its cores but the last, as the
+    /// console gives the title seven cores of eight, and the layer's
+    /// background workers (storage decoding, pipeline builds) on the last
+    /// core's hardware threads, as the console's own units and system do
+    /// that work beside the title's cores.
+    Console,
+    /// `console-bg` (experimental): only the background workers on the last
+    /// core; nothing else is bound.
+    ConsoleBackground,
 }
 
 /// The mode, read when first asked ([`start`]).
@@ -212,9 +223,13 @@ fn mode() -> Mode {
         let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
+            Ok("console") => Mode::Console,
+            Ok("console-bg") => Mode::ConsoleBackground,
             Ok("fast") | Err(_) => Mode::Fast,
             Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
+                tracing::warn!(
+                    "thread placement: LARP_CORES={other} is none of fast, title, free, console and console-bg; fast is used"
+                );
                 Mode::Fast
             }
         };
@@ -225,24 +240,141 @@ fn mode() -> Mode {
     })
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// Reads the mode and, in [`Mode::Fast`] / [`Mode::Console`], which processors
+/// threads are bound to, and has the layer's frame threads bound as they start.
+/// Called once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
-        larp_gpu::on_frame_thread(frame_thread);
-        #[cfg(feature = "diagnostics")]
+    larp_gpu::on_frame_thread(frame_thread);
+    let bound = bound_to();
+    if let Some(mask) = bound {
+        larp_gpu::set_frame_threads(mask.count_ones() as usize);
+    }
+    // (In the console modes the background core is chosen with the rest,
+    // and in `console-bg` with nothing bound.)
+    if (bound.is_some() || mode() == Mode::ConsoleBackground) && background_ecores_mask().is_some() {
+        larp_gpu::on_background_thread(bind_background_ecores);
+    }
+    #[cfg(feature = "diagnostics")]
+    if bound.is_some() {
         larp_gpu::on_report(report);
+    }
+}
+
+/// The console's shape (`LARP_CORES=console` and `console-bg`): of the
+/// host's cores of its fastest kind within the process's processors, in the
+/// host's order, the last core's processors for the layer's background
+/// workers (kept in [`BACKGROUND_MASK`]) and the other cores' for the title;
+/// `None` (and no background core) where the host has fewer than eight such
+/// cores, as the console's seven for the title and one beside them.
+fn console_split() -> Option<u64> {
+    const LEAST: usize = 8;
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) == 0 {
+        tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
+        return None;
+    }
+    let Ok(found) = classed_cores() else {
+        tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
+        return None;
+    };
+    let fastest = found.iter().map(|core| core.0).max()?;
+    let mut masks: Vec<u64> = found
+        .iter()
+        .filter(|core| core.0 == fastest)
+        .map(|core| core.1 & allowed as u64)
+        .filter(|&mask| mask != 0)
+        .collect();
+    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    if masks.len() < LEAST {
+        tracing::info!(
+            cores = masks.len(),
+            "thread placement: LARP_CORES=console needs {LEAST} cores of the host's fastest kind; nothing is bound"
+        );
+        return None;
+    }
+    let (background, title) = masks.split_last()?;
+    let title = title.iter().fold(0, |all, mask| all | mask);
+    BACKGROUND_MASK.store(*background, Relaxed);
+    tracing::info!(
+        title = listed(title),
+        background = listed(*background),
+        title_bound = mode() == Mode::Console,
+        "thread placement: the console's shape (LARP_CORES=console or console-bg): the layer's background workers \
+         on the last core"
+    );
+    Some(title)
+}
+
+static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
+
+fn background_ecores_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_BG_ECORES").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "OFF" | "FALSE")
+        )
+    })
+}
+
+fn background_ecores_mask() -> Option<usize> {
+    if !background_ecores_enabled() {
+        return None;
+    }
+    let bg = BACKGROUND_MASK.load(Relaxed);
+    // (A hybrid host's E-cores from four; the console modes' one core.)
+    let least = if matches!(mode(), Mode::Console | Mode::ConsoleBackground) { 1 } else { 4 };
+    if bg.count_ones() >= least {
+        Some(bg as usize)
+    } else {
+        None
+    }
+}
+
+/// Binds (`ecores_only = true`) or unbinds (`false`) the current background worker
+/// thread onto non-frame E-cores (or the last core in `console`/`console-bg`).
+pub(crate) fn bind_background_ecores(ecores_only: bool) {
+    let Some(bg_mask) = background_ecores_mask() else { return };
+    thread_local! { static OLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    let previous = OLD.get();
+    if ecores_only == (previous != 0) {
+        return;
+    }
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let old = set(current_thread(), if ecores_only { bg_mask } else { previous });
+    if old == 0 {
+        tracing::debug!("thread placement: background affinity request declined");
+        return;
+    }
+    OLD.set(if ecores_only { old } else { 0 });
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ecores_only && !LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            ecores = listed(bg_mask as u64),
+            count = bg_mask.count_ones(),
+            "thread placement: background decompression & in-world pipeline workers offloaded to E-cores (LARP_BG_ECORES=1), \
+             or to the last core (LARP_CORES=console or console-bg)"
+        );
     }
 }
 
 /// The processors the title's threads and the layer's frame threads are
 /// bound to (the module's text): in [`Mode::Fast`] the host's better cores
 /// within the process's processors, where they are fewer than those;
-/// otherwise none, and nothing is bound.
+/// in [`Mode::Console`] all fastest cores but the last; otherwise none.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| match mode() {
+        Mode::Fast => chosen(),
+        Mode::Console => console_split().map(|mask| mask as usize),
+        Mode::ConsoleBackground => {
+            console_split();
+            None
+        }
+        Mode::Title | Mode::Free => None,
+    })
 }
 
 fn chosen() -> Option<usize> {

@@ -68,10 +68,13 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 /// Current active frame-pacing interval in microseconds (0 before any interval
 /// is set or ticked), updated lock-free alongside [`CLOCK`].
 static INTERVAL_US: AtomicU64 = AtomicU64::new(0);
-/// When the last frame began, for even pacing ([`even_pacing`]).
-static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
-/// When the last non-FG frame finished presenting, to prevent catch-up snaps before `Present(0)`.
+/// Per event kind (origin, vblank, flip), when the last blocking wait for it
+/// ended, for even pacing ([`even_pacing`]).
+static LAST_BEGIN: [Mutex<Option<Instant>>; 3] = [const { Mutex::new(None) }; 3];
+/// When the last non-FG `Present` finished presenting, to prevent catch-up snaps before `Present(0)`.
 static LAST_PRESENT: Mutex<Option<Instant>> = Mutex::new(None);
+/// When the last `LARP_PRESENT_PACING=1` present was handed to the swap chain.
+static LAST_PACED_PRESENT: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// `LARP_EVEN_PACING=1`: frames begin at least one interval apart, never
 /// sooner to catch up (see [`wait`]). On by default (`0`/`false`/`off` disables).
@@ -188,8 +191,9 @@ fn next_present_anchor(last: Option<Instant>, now: Instant, interval: Duration) 
 }
 
 /// Enforces at least `clock_interval()` since the last non-FG `Present` when even pacing is on.
+/// Skipped when `LARP_PRESENT_PACING=1` is active (`before_present` handles present pacing).
 pub(crate) fn pace_before_present() {
-    if !even_pacing() {
+    if present_pacing() || !even_pacing() {
         return;
     }
     let interval = clock_interval();
@@ -205,7 +209,7 @@ pub(crate) fn pace_before_present() {
 
 /// Records completion of a non-FG `Present` for [`pace_before_present`].
 pub(crate) fn note_presented() {
-    if !even_pacing() {
+    if present_pacing() || !even_pacing() {
         return;
     }
     let interval = clock_interval();
@@ -294,13 +298,18 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    let even = origin && even_pacing() && limit >= interval;
+    // Even pacing applies to the waits that pace: blocking ones (a time-out of
+    // a tick or more), of whichever kind. This title polls the origin (with
+    // "token on time-out") and blocks on the flip before each present, so its
+    // frames are paced by the flip wait: an origin-only rule never applied.
+    let even = even_pacing() && limit >= interval;
+    let last_begin = &LAST_BEGIN[(kind as usize).min(LAST_BEGIN.len() - 1)];
     if even {
         // Even pacing (`LARP_EVEN_PACING=1`): a frame begins one interval after the last one
         // began, or at once if it is late, but never sooner. On the grid a late frame is
         // followed by one begun at once to catch up (presents 14 ms apart after 45 ms ones at a
         // 33 ms cap), which frame generation shows as a judder.
-        let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+        let begun = *last_begin.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         wait = begun.map_or(Duration::ZERO, |b| (b + interval).saturating_duration_since(now));
     } else if limit >= wait
@@ -320,7 +329,7 @@ pub(crate) extern "system" fn wait(
             // The begin kept on the even schedule when on time (the sleep's few hundred
             // microseconds over do not add up), moved to now when late.
             let now = Instant::now();
-            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+            let mut begun = last_begin.lock().unwrap_or_else(|e| e.into_inner());
             let target = begun.map_or(now, |b| b + interval);
             *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
         }
@@ -358,6 +367,45 @@ pub(crate) extern "system" fn wait(
         "frame wait: returned"
     );
     hr
+}
+
+/// `LARP_PRESENT_PACING=1`: presents at least one frame interval apart,
+/// measured at the swap chain's Present, never sooner to catch up after a
+/// late one ([`before_present`]). Off unless set; read once.
+fn present_pacing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PRESENT_PACING").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("frame pacing: at the present (presents one interval apart, never sooner to catch up)");
+        }
+        on
+    })
+}
+
+/// Right before the swap chain's Present (`LARP_PRESENT_PACING=1`): waits
+/// until one interval after the last present. The frame waits pace when a
+/// frame begins; the work between that and its present varies by several
+/// milliseconds a frame, and with tearing allowed (variable refresh) the
+/// present is when the picture changes, so this is where the intervals are
+/// made even. A late present is not followed by an early one: the schedule
+/// moves to it. On time within 2 ms, the schedule is kept (the sleep's
+/// overshoot does not add up).
+pub(crate) fn before_present() {
+    if !present_pacing() {
+        return;
+    }
+    let interval = clock_interval();
+    let mut last = LAST_PACED_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
+    let target = last.map(|l| l + interval);
+    if let Some(target) = target {
+        sleep_then_spin(target.saturating_duration_since(Instant::now()));
+    }
+    let now = Instant::now();
+    *last = Some(match target {
+        Some(target) if now.saturating_duration_since(target) < Duration::from_millis(2) => target,
+        _ => now,
+    });
 }
 
 /// Device method: no statistics are kept, so none are returned.
