@@ -68,9 +68,12 @@ pub(crate) fn writes(state: u32) -> bool {
     state & WRITE_STATES != 0
 }
 
-/// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// A copy into a texture's readback buffer. Both ends live until [`ran`].
+/// The frame is set by `buffers::sent` after recording succeeds.
+pub(crate) struct Back(Arc<buffers::Kept>, Arc<HostTexture>, u64);
+
+// Placeholder only: frame zero is valid too. buffers::sent overwrites it before deferral.
+const UNSENT: u64 = 0;
 
 // ----- Counts -----
 
@@ -236,7 +239,7 @@ pub(crate) fn behind(
     let frame = crate::frame::current();
     // Every host texture copied, once.
     let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
-    for (_, copy) in &kept {
+    for Back(_, copy, _) in &kept {
         if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
             sources.push(copy);
         }
@@ -267,17 +270,21 @@ pub(crate) fn behind(
         return None;
     };
     readbacks::recorded(last, buffer_copies, frame);
-    buffers::sent(&kept, frame);
-    if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
-    }
+    textures_recorded(last, kept, frame);
     Some(list)
 }
 
-/// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+pub(crate) fn textures_recorded(last: &HostList, mut kept: Vec<Back>, frame: u64) {
+    if !kept.is_empty() {
+        buffers::sent(&mut kept, frame);
+        last.defer_texture_backs(kept);
+    }
+}
+
+/// After the submission completes, count each copy and drop its references
+/// to the source texture and readback buffer.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
+    for Back(k, _source, sent) in backs {
         buffers::ran(&k, sent);
     }
 }

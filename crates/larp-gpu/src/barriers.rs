@@ -233,6 +233,31 @@ pub(crate) struct Texture {
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
+/// Whether subresource `index` is inside the texture's `shape` (`[mips, slices, planes]`)
+/// and falls in `sub`.
+pub(crate) fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], index: u32) -> bool {
+    let total = shape[0].saturating_mul(shape[1]).saturating_mul(shape[2]);
+    if index >= total {
+        return false;
+    }
+    if sub == WHOLE {
+        return true;
+    }
+    if sub[1] == 0 {
+        return sub[0] == index;
+    }
+    let mip = index % shape[0];
+    let slice_plane = index / shape[0];
+    let slice = slice_plane % shape[1];
+    let plane = slice_plane / shape[1];
+    mip >= sub[0]
+        && mip < sub[0].saturating_add(sub[1])
+        && slice >= sub[2]
+        && slice < sub[2].saturating_add(sub[3])
+        && plane >= sub[4]
+        && plane < sub[4].saturating_add(sub[5])
+}
+
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
 /// queue's of these): a list whose entry takes a texture to one names it
