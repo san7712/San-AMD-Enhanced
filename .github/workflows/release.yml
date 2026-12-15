@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version without leading v (e.g. 1.4.0)'
+        description: 'Release version without leading v (e.g. 1.4.1)'
         required: true
-        default: '1.4.0'
+        default: '1.4.1'
   workflow_call:
     inputs:
       release_tag:
