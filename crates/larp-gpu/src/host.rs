@@ -1984,6 +1984,22 @@ pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
 }
 
+#[allow(dead_code)]
+static ON_BACKGROUND_THREAD: OnceLock<fn(bool)> = OnceLock::new();
+#[allow(dead_code)]
+static FRAME_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Sets what background worker threads call to bind (`true`) or unbind (`false`)
+/// onto non-frame cores.
+pub fn on_background_thread(bind: fn(bool)) {
+    let _ = ON_BACKGROUND_THREAD.set(bind);
+}
+
+/// Records the number of logical processors bound to title/frame threads.
+pub fn set_frame_threads(count: usize) {
+    FRAME_THREADS.store(count, Ordering::Relaxed);
+}
+
 /// Called first by each of the layer's frame threads: the relay, its
 /// helper and the lander, the memory value watcher, the shadow refresh
 /// workers, the texture thread, the frame pacer. The layer's other
@@ -15511,6 +15527,7 @@ impl Host {
             {
                 {
                     let _zone = larp_tracy::zone!("swap chain Present");
+                    crate::frame::before_present();
                     let non_fg = !crate::dlssfg::active_or_asked() && !crate::xefg::presents();
                     if non_fg {
                         crate::frame::pace_before_present();
@@ -15666,6 +15683,9 @@ impl Host {
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
+                // `LARP_PRESENT_PACING=1`: presents one interval apart (before the
+                // present's own time is taken, which the hitch counts as the layer's).
+                crate::frame::before_present();
                 let non_fg = !crate::dlssfg::active_or_asked() && !crate::xefg::presents();
                 if non_fg {
                     crate::frame::pace_before_present();

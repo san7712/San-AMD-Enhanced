@@ -144,7 +144,10 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, ask_borderless, borderless_status, on_every_report, on_failure, on_frame_thread, on_report};
+pub use host::{
+    alt_enter, ask_borderless, borderless_status, on_background_thread, on_every_report, on_failure, on_frame_thread,
+    on_report, set_frame_threads,
+};
 pub use hud_layout::{ask_placement as ask_hud_placement, ask_scale as ask_hud_scale};
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use pipeline::{ask_depth_of_field, depth_of_field_kept};
