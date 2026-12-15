@@ -2506,15 +2506,27 @@ extern "system" fn execute_indirect(
     let key = (signature as usize, reason);
     if !seen.contains(&key) {
         seen.push(key);
-        tracing::warn!(
-            reason,
-            stride,
-            ?args,
-            max,
-            address = ?address.map(|a| format!("{a:#x}")),
-            counted = !count.is_null(),
-            "indirect execution: dropped (said once per signature and reason)"
-        );
+        if reason == "host pipeline not ready" {
+            tracing::debug!(
+                reason,
+                stride,
+                ?args,
+                max,
+                address = ?address.map(|a| format!("{a:#x}")),
+                counted = !count.is_null(),
+                "indirect execution: dropped (said once per signature and reason)"
+            );
+        } else {
+            tracing::warn!(
+                reason,
+                stride,
+                ?args,
+                max,
+                address = ?address.map(|a| format!("{a:#x}")),
+                counted = !count.is_null(),
+                "indirect execution: dropped (said once per signature and reason)"
+            );
+        }
     }
 }
 

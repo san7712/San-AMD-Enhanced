@@ -414,6 +414,23 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         if missing.is_empty() {
+            {
+                // Optional masks the title named that the dispatch goes without.
+                const OPTIONAL: [(usize, &str); 3] = [(3, "exposure"), (4, "reactive"), (5, "transparency")];
+                static SAID: AtomicBool = AtomicBool::new(false);
+                let dropped: Vec<&str> = OPTIONAL
+                    .iter()
+                    .filter(|&&(i, _)| !named[i].is_null() && host[i].is_none())
+                    .map(|&(_, name)| name)
+                    .collect();
+                if !dropped.is_empty() && !SAID.swap(true, Relaxed) {
+                    tracing::warn!(
+                        dropped = ?dropped,
+                        "FSR: an optional mask the title named has no host copy; the dispatch goes without it \
+                         (said once)"
+                    );
+                }
+            }
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();

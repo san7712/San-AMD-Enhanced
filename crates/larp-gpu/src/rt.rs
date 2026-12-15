@@ -109,6 +109,74 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+/// The F10 ray-tracing preset's host half (`lite`/`off`, `larp-hle` settings):
+/// moving bottom levels are refitted every other frame.
+static LITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Bottom-level updates left for a later frame ([`refit_waits`]).
+static REFITS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The ray-tracing preset's host half, at once: `true` refits moving bottom levels every
+/// other frame (`LARP_RT_REFIT_EVERY` wins where set).
+pub fn set_lite(on: bool) {
+    if LITE.swap(on, Ordering::Relaxed) != on {
+        tracing::info!(lite = on, every = refit_every(), "host ray tracing: bottom-level update rate");
+    }
+}
+
+/// Frames between two updates (refits) of one bottom level: `LARP_RT_REFIT_EVERY=N` (1 to 8),
+/// else 2 with the lite/off preset, else 1 (every frame, as the title asks).
+pub fn refit_every() -> u64 {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_RT_REFIT_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|n| n.clamp(1, 8))
+    });
+    asked.unwrap_or(if LITE.load(Ordering::Relaxed) { 2 } else { 1 })
+}
+
+/// Whether the build description whose inputs are at `inputs` is an update of the standing
+/// bottom level at `dest` that waits for a later frame.
+fn refit_waits(dest: u64, inputs: u64) -> bool {
+    if refit_every() <= 1 {
+        return false;
+    }
+    let Ok(h) = header(inputs) else { return false };
+    if h.top || h.flags & 0x20 == 0 || !skip_refit_with(refit_every(), dest, crate::queue::presented()) {
+        return false;
+    }
+    map().as_ref().and_then(|m| m.get(&dest)).is_some_and(|s| !s.top && s.updatable)
+}
+
+fn skip_refit_with(every: u64, dest: u64, frame: u64) -> bool {
+    every > 1 && (frame + (dest >> 8)) % every != 0
+}
+
+/// Bottom-level updates left for a later frame since the last call.
+pub fn refits_skipped_take() -> u64 {
+    REFITS_SKIPPED.swap(0, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod lite_tests {
+    use super::skip_refit_with;
+
+    #[test]
+    fn should_refit_every_frame_when_not_lite() {
+        assert!((0..8).all(|f| !skip_refit_with(1, 0x1000, f)));
+    }
+
+    #[test]
+    fn should_refit_each_structure_once_in_n_frames_staggered() {
+        for dest in [0x0u64, 0x100, 0x2300] {
+            let done = (0..8).filter(|&f| !skip_refit_with(2, dest, f)).count();
+            assert_eq!(done, 4);
+        }
+        assert_ne!(skip_refit_with(2, 0x000, 0), skip_refit_with(2, 0x100, 0));
+    }
+}
+
 mod opt;
 mod scratch;
 
@@ -2828,6 +2896,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
+        if refit_waits(dest, d + 8) {
+            REFITS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
@@ -3410,8 +3482,35 @@ fn header(at: u64) -> Result<Header, Refusal> {
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    let top = kind == 0;
+    let mut flags = flags & 0x3F;
+    #[cfg(feature = "diagnostics")]
+    FLAGS_ASKED[usize::from(top) * 32 + (flags & 0x1F) as usize].fetch_add(1, Ordering::Relaxed);
+    // Top levels and bottom levels that take no updates: PREFER_FAST_TRACE in place of
+    // PREFER_FAST_BUILD. Every caller reads the flags here, so prebuild, build and update agree.
+    if fast_trace() && (top || flags & 0x1 == 0) {
+        flags = (flags | 0x4) & !0x8;
+    }
+    Ok(Header { top, flags, count, descs })
 }
+
+/// `LARP_RT_FAST_TRACE=1`: build top levels and static bottom levels for tracing speed
+/// ([`header`]). Off by default.
+fn fast_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RT_FAST_TRACE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("host ray tracing: LARP_RT_FAST_TRACE=1, top levels and static bottom levels prefer fast trace");
+        }
+        on
+    })
+}
+
+/// Header reads (prebuilds, builds and updates, refit checks) by level and the title's
+/// build flags (low 5 bits): index `top * 32 + flags`. Taken by [`report`].
+#[cfg(feature = "diagnostics")]
+static FLAGS_ASKED: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
 /// the title's side of it that the build reads buffers by.
@@ -5892,6 +5991,25 @@ pub(crate) fn report(frames: f64) {
         lp(L_UNREADABLE),
         lp(L_TAKEN),
     );
+    {
+        // ALLOW_UPDATE 0x1, ALLOW_COMPACTION 0x2, PREFER_FAST_TRACE 0x4, PREFER_FAST_BUILD 0x8,
+        // MINIMIZE_MEMORY 0x10.
+        let asked: Vec<String> = FLAGS_ASKED
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| {
+                let n = v.swap(0, Ordering::Relaxed);
+                let level = if i >= 32 { "top" } else { "bottom" };
+                (n > 0).then(|| format!("{level} {:#x} {:.2}", i % 32, n as f64 / frames))
+            })
+            .collect();
+        tracing::debug!(
+            "  host ray tracing, the title's build flags per frame (header reads: prebuilds, builds, updates, refit checks; \
+             level, flags & 0x1F): {}; LARP_RT_FAST_TRACE {}",
+            if asked.is_empty() { "none".to_owned() } else { asked.join(", ") },
+            if fast_trace() { "on" } else { "off" },
+        );
+    }
     {
         let (leases, leased, slabs, slab_bytes, own) = slab_counts();
         let mb = |b: u64| b as f64 / (1 << 20) as f64;

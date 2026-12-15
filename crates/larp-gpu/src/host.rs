@@ -2216,6 +2216,15 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_COPY,
             ..Default::default()
         })?;
+        if debug {
+            for (q, text) in [
+                (&queue, "host graphics queue"),
+                (&compute, "host compute queue"),
+                (&copy_queue, "host copy queue"),
+            ] {
+                let _ = q.SetName(&windows::core::HSTRING::from(text));
+            }
+        }
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let present_queue = if crate::perf_flags::present_queue() {
             PresentQueue::make(&device)

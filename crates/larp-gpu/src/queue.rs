@@ -1193,10 +1193,21 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
     }
 }
 
+/// `SuspendX(flags)`: the console quiesces the queue before the title is
+/// frozen. Here a suspend always ends the process (`larp-hle` lifecycle),
+/// so there is nothing to hold; succeeds.
+extern "system" fn suspend_x(_: This, _flags: u32) -> HRESULT {
+    S_OK
+}
+/// `ResumeX()`: see [`suspend_x`].
+extern "system" fn resume_x(_: This) -> HRESULT {
+    S_OK
+}
+
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 14] = [
+const METHODS: [(usize, *const ()); 16] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1207,6 +1218,8 @@ const METHODS: [(usize, *const ()); 14] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (21, suspend_x as *const ()),            // 0xa8 (0xb8 in newer queues)
+    (22, resume_x as *const ()),             // 0xb0 (0xc0 in newer queues)
     (26, desc as *const ()),                 // 0xd0
     // 29 (0xe8) `CopyPageMappingsBatchX`: the title's streaming pager calls
     // it, and it does not run (`crate::pager`); a call is said by the
@@ -1377,5 +1390,20 @@ mod tests {
         assert_eq!(release_com(q), 0);
         assert_eq!(refs(gate), 1, "releasing the queue must drop held fence references");
         assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn suspend_and_resume_sit_at_newer_queue_offsets() {
+        assert_eq!(newer_slot(21) * 8, 0xb8);
+        assert_eq!(newer_slot(22) * 8, 0xc0);
+        let missing = object::missing_table::<QUEUE, 38>();
+        for newer in [false, true] {
+            let table = queue_table(newer);
+            for slot in [21, 22] {
+                let at = if newer { newer_slot(slot) } else { slot };
+                assert!(!table[at].is_null(), "slot {at} (newer {newer}) null");
+                assert_ne!(table[at], missing[at], "slot {at} (newer {newer}) missing");
+            }
+        }
     }
 }

@@ -207,9 +207,10 @@ fn by_bytes_into(
                 offset = format_args!("{offset:#x}"),
                 size,
                 error = ?made,
-                "buffer view by byte offset refused by host: left as it was (said once)"
+                "buffer view by byte offset refused by host: made null (said once)"
             );
         });
+        null_srv(device, desc, at);
     }
 }
 

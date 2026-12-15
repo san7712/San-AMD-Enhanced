@@ -1103,7 +1103,19 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut voice.scratch) {
         voice.trace.bad_frames += 1;
-        if voice.trace.bad_frames <= 2 {
+        // The first few of the whole run are warnings: a dropout heard.
+        static FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let failed = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if failed < 8 {
+            tracing::warn!(
+                at,
+                bits = frame.bits,
+                failed = failed + 1,
+                head = ?&frame.data[..frame.data.len().min(8)],
+                %e,
+                "XMA frame did not decode"
+            );
+        } else if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
                 bits = frame.bits,
@@ -1336,7 +1348,14 @@ impl State {
         }
         if self.messages.len() >= self.capacity {
             self.dropped = self.dropped.saturating_add(1);
-            tracing::debug!(kind, dropped = self.dropped, "coprocessor message dropped");
+            // The first few of the whole run are warnings: a full queue
+            // after a stall is not to go unseen.
+            static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                tracing::warn!(kind, dropped = self.dropped, capacity = self.capacity, "coprocessor message dropped: queue full");
+            } else {
+                tracing::debug!(kind, dropped = self.dropped, "coprocessor message dropped");
+            }
             return;
         }
         let mut message = Message {
@@ -1436,9 +1455,16 @@ extern "system" fn submit(
     notification: u32,
 ) -> HRESULT {
     static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
-        tracing::info!(command, "first coprocessor command of this kind");
+    if command < 64 {
+        let first = {
+            let mut seen = lock(&SEEN);
+            let first = *seen & 1 << command == 0;
+            *seen |= 1 << command;
+            first
+        };
+        if first {
+            tracing::info!(command, "first coprocessor command of this kind");
+        }
     }
     let mut state = state(this);
     let word = |at: usize| -> Option<u32> {

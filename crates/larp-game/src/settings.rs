@@ -87,6 +87,10 @@ pub enum Target {
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
+    /// Ray-tracing quality preset (`LARP_RT_PRESET`): 0 off, 1 lite, 2 full (the
+    /// title's own). Off and lite put low values into the title's `rt_*`
+    /// fields and `bvh_quality` left at default, at each apply.
+    RtPreset,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -122,6 +126,7 @@ impl Target {
             Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField => {
                 Some("on")
             }
+            Target::RtPreset => Some("full"),
         }
     }
 
@@ -152,6 +157,7 @@ impl Target {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::DepthOfField
+            | Target::RtPreset
             | Target::Language => false,
         }
     }
@@ -598,6 +604,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the hook is placed once, before the title starts"),
         env: Some("LARP_WEATHER_FIX"),
+    },
+    Setting {
+        key: "ray_tracing",
+        page: Page::Picture,
+        label: "Ray tracing preset",
+        about: "Off: the title's ray-traced shadows at their lowest. Lite: sun shadows medium, the rest low. Both refit moving objects every other frame. Full: the title's own (default).",
+        target: Target::RtPreset,
+        choices: &[c("off", 0.0), c("lite", 1.0), c("full", 2.0)],
+        when: When::Start("the title reads its ray-tracing options at its first apply"),
+        env: Some("LARP_RT_PRESET"),
     },
     Setting {
         key: "depth_of_field",

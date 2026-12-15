@@ -162,6 +162,7 @@ pub fn submitting() -> bool {
 pub use hud_layout::{ask_placement as ask_hud_placement, ask_scale as ask_hud_scale};
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use pipeline::{ask_depth_of_field, depth_of_field_kept};
+pub use rt::{refit_every as rt_refit_every, refits_skipped_take as rt_refits_skipped_take, set_lite as rt_set_lite};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

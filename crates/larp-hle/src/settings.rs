@@ -312,7 +312,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 None
             }
         }
-        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Reflex | Target::RtPreset => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // Also the switch's old numbers, which the documented variable
         // takes: 0 off, 1 on.
         Target::AntiLag2 => match text.trim() {
@@ -424,6 +424,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::DepthOfField => larp_gpu::ask_depth_of_field(value != Some(0.0)),
+        Target::RtPreset => larp_gpu::rt_set_lite(value.is_some_and(|v| v < 1.5)),
         Target::Language => {
             const LANG_TAGS: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
             let tag = match value {
@@ -479,6 +480,7 @@ fn ours_status(target: Target) -> String {
         Target::Borderless => larp_gpu::borderless_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+        Target::RtPreset => format!("Host refits moving structures every {} frame(s).", larp_gpu::rt_refit_every()),
         Target::WeatherFix => crate::weather::status(),
         Target::Language
         | Target::FirstPerson
@@ -834,6 +836,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
+            | Target::RtPreset
             | Target::Language => None,
         }
     }
@@ -884,9 +887,38 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
+            | Target::RtPreset
             | Target::Language => {}
         }
     }
+}
+
+/// The title's ray-tracing fields a preset below full sets where they are
+/// at default: the key, the value for off, the value for lite.
+const RT_PRESET_FIELDS: [(&str, f64, f64); 5] = [
+    ("rt_directional_shadows", 0.0, 1.0),
+    ("rt_local_shadows", 0.0, 0.0),
+    ("rt_lod_light_shadows", 0.0, 0.0),
+    ("rt_dynamic_shadows", 0.0, 1.0),
+    ("bvh_quality", 0.0, 1.0),
+];
+
+/// The ray-tracing preset's values into `block` (off or lite; nothing at full).
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn apply_rt_preset(block: *mut u8, opts: &[Opt]) -> Option<f64> {
+    let preset = opts.iter().find(|o| o.def.target == Target::RtPreset).and_then(Opt::written)?;
+    if preset >= 1.5 {
+        return None;
+    }
+    for (key, off, lite) in RT_PRESET_FIELDS {
+        if let Some(o) = opts.iter().find(|o| o.def.key == key && o.written().is_none()) {
+            // SAFETY: a field of the table, within the caller's block.
+            unsafe { put(block, o.def.target, if preset < 0.5 { off } else { lite }) };
+        }
+    }
+    Some(preset)
 }
 
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
@@ -943,6 +975,8 @@ pub unsafe fn applying(block: *mut u8) {
             }
         );
     }
+    // SAFETY: `block` is a writable settings block of `BLOCK_SIZE` bytes.
+    unsafe { apply_rt_preset(block, &s.opts) };
 }
 
 /// At the entry of `frame_settings_mgr_update(manager)`, in a diagnostics

@@ -343,6 +343,10 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
     if menu::input(held, anything) {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
+        // F8 is the first-person switch's (`menu::FIRST_PERSON`): the
+        // title is not given the key.
+        let mut keys = keys;
+        keys.retain(|k| k.virtual_key != 0x77);
         (pads, keys)
     }
 }

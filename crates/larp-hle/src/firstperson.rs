@@ -41,13 +41,23 @@ pub unsafe fn selecting(mode: *mut u32) {
         if now != FIRST_PERSON {
             if !HELD.swap(true, Ordering::Relaxed) {
                 SAVED.store(now, Ordering::Relaxed);
+                tracing::debug!(saved = now, "first person: view mode held at {FIRST_PERSON}");
+            } else {
+                // Held, and the title set a mode of its own since: that is
+                // the one to give back.
+                let saved = SAVED.swap(now, Ordering::Relaxed);
+                if saved != now {
+                    tracing::debug!(was = saved, now, "first person: the title changed its view mode while held");
+                }
             }
             // SAFETY: as above.
             unsafe { mode.write_unaligned(FIRST_PERSON) };
         }
     } else if HELD.swap(false, Ordering::Relaxed) {
+        let saved = SAVED.load(Ordering::Relaxed);
+        tracing::debug!(saved, "first person: view mode given back");
         // SAFETY: as above.
-        unsafe { mode.write_unaligned(SAVED.load(Ordering::Relaxed)) };
+        unsafe { mode.write_unaligned(saved) };
     }
 }
 
@@ -71,5 +81,17 @@ mod tests {
         set(false);
         assert_eq!(select(), 1);
         assert_eq!(select(), 1);
+        // The title changes its mode while held: that one is given back.
+        set(true);
+        assert_eq!(select(), FIRST_PERSON);
+        let mut mode = 3u32;
+        // SAFETY: a u32 of the test's own.
+        let mut select = || unsafe {
+            selecting(&mut mode);
+            mode
+        };
+        assert_eq!(select(), FIRST_PERSON);
+        set(false);
+        assert_eq!(select(), 3);
     }
 }

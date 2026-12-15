@@ -2684,13 +2684,22 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
-        return false;
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    let skip = *SKIP.get_or_init(|| {
+        amd_glass_skip(
+            std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref(),
+            crate::host::host().and_then(|h| h.adapter_ids()),
+        )
+    });
+    skip && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+}
+
+fn amd_glass_skip(asked: Option<&str>, adapter: Option<(u32, u32)>) -> bool {
+    match asked.map(str::trim) {
+        Some("1") => false,
+        Some("0") => true,
+        _ => adapter.is_some_and(|(vendor, device)| vendor == 0x1002 && amd_rx9000(device)),
     }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
 /// Mesh program at whose `DispatchMesh` AMD's RX 9000 driver loses the device
@@ -2796,10 +2805,12 @@ fn say_left_out() {
                 out.push(format!("{h} ({})", amd_leave_out_why(h)));
             }
         }
-        let glass_kept = std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
-        if crate::host::host().is_some_and(|h| h.is_amd()) && !glass_kept {
+        if amd_glass_skip(
+            std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref(),
+            crate::host::host().and_then(|h| h.adapter_ids()),
+        ) {
             out.push(format!(
-                "{AMD_GLASS_PREPASS} (AMD amdxc64 breakable-glass prepass crash workaround, LARP_AMD_GLASS_PREPASS=1 keeps it)"
+                "{AMD_GLASS_PREPASS} (RDNA 4 amdxc64 breakable-glass prepass crash workaround, LARP_AMD_GLASS_PREPASS=1 keeps it)"
             ));
         }
         if out.is_empty() {
@@ -2823,7 +2834,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some(amd_leave_out_why(&s.hash.to_ascii_lowercase()));
     }
     if amd_glass_left_out(shaders) {
-        return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
+        return Some("RDNA 4 amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
     }
     None
 }
@@ -2852,6 +2863,18 @@ mod tests {
         assert!(!amd_rx9000(0x747e)); // RX 7800 XT (Navi 32)
         assert!(!amd_rx9000(0x73df)); // RX 6700 XT (Navi 22)
         assert!(!amd_rx9000(0x73bf)); // RX 6800 XT (Navi 21)
+    }
+
+    #[test]
+    fn should_skip_amd_glass_prepass_only_on_rdna4_unless_asked() {
+        for device in [0x7550u32, 0x7590] {
+            assert!(amd_glass_skip(None, Some((0x1002, device))));
+            assert!(!amd_glass_skip(Some("1"), Some((0x1002, device))));
+        }
+        assert!(!amd_glass_skip(None, Some((0x1002, 0x744c))));
+        assert!(amd_glass_skip(Some("0"), Some((0x1002, 0x744c))));
+        assert!(!amd_glass_skip(None, Some((0x10de, 0x2684))));
+        assert!(!amd_glass_skip(None, None));
     }
 
     #[test]

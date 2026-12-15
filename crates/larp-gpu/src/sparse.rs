@@ -270,6 +270,14 @@ impl Sparse {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
+        // A buffer starts in the common state whatever is asked (the debug layer says
+        // so, id 1328, for unordered access): ask for that. An acceleration structure's
+        // buffer is the exception, made in its state and never leaving it.
+        let state = if state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
+            state
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        };
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a buffer.
         let r = unsafe { host.device.CreateReservedResource(&desc, state, None, &mut made) };
