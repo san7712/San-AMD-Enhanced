@@ -141,6 +141,14 @@ pub fn run(
             _ => None,
         };
         if let Some(style) = style {
+            if matches!(style, larp_game::prompts::Style::KeyCaps) {
+                let _ = larp_game::prompts::use_printed_letters(
+                    larp_hle::modules::gameinput::mnk::printed_letters(),
+                );
+                let _ = larp_game::prompts::use_bound_keys(
+                    larp_hle::modules::gameinput::mnk::resolved_prompt_keys(),
+                );
+            }
             let label = match style {
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
                 larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
