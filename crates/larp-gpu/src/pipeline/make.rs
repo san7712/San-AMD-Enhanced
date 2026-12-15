@@ -1938,8 +1938,11 @@ static WORKER_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 fn spawn_worker(i: usize, workers: usize) -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
-    let spawned = std::thread::Builder::new()
-        .name(format!("larp-pipelines-{i}"))
+    let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
+    if crate::perf_flags::proxy_compat() {
+        builder = builder.stack_size(4 * 1024 * 1024);
+    }
+    let spawned = builder
         .spawn(move || {
             use windows::Win32::System::Threading::{
                 GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
