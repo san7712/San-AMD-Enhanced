@@ -233,6 +233,16 @@ pub(crate) fn barriers_sorted_rt() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn pieces_copy_unordered() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_PIECES_COPY_UNORDERED",
+        "unordered copy-queue piece uploads",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

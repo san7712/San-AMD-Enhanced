@@ -7892,8 +7892,16 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        let copy_on_graphics = crate::perf_flags::opt_copy_on_graphics();
+        if !copy_on_graphics {
+            let unordered = crate::perf_flags::pieces_copy_unordered();
+            let has_non_heap = copies.iter().any(|c| !matches!(c.class, CopyClass::Heap));
+            if copy_batch_needs_queue_order(unordered, has_non_heap) {
+                self.copies_behind_queues();
+            }
+        }
         let opt = crate::perf_flags::opt_copy_batch();
-        if opt && !crate::perf_flags::opt_copy_on_graphics() {
+        if opt && !copy_on_graphics {
             thread_local! {
                 static TRIMMED: std::cell::RefCell<Vec<(usize, u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
             }
@@ -8068,7 +8076,7 @@ impl Host {
                 }
             }
         };
-        if crate::perf_flags::opt_copy_on_graphics() {
+        if copy_on_graphics {
             let Some((lease, list)) = self.small_list() else {
                 fail(format_args!("no host list to send buffer copies on graphics queue"));
             };
@@ -10454,6 +10462,53 @@ impl Host {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
         crate::pieces::copies_waited();
+    }
+
+    /// The copy queue runs uploads sent from here on behind everything sent to
+    /// the host queues so far, signalled or not: a fence of its own per host
+    /// queue (one for both could be reached early by the other queue),
+    /// signalled now on it, and a wait on the copy queue for it.
+    /// Off by default (`LARP_PIECES_COPY_UNORDERED`, default ON): set
+    /// `LARP_PIECES_COPY_UNORDERED=0` to order copy-queue uploads behind host
+    /// queues' prior work.
+    /// Ported from MrEikka/jaxe (`251ce4f5`, GPL-3.0-or-later) via ReVIve.
+    fn copies_behind_queues(&self) {
+        static STATE: Mutex<Option<([ID3D12Fence; 2], [u64; 2])>> = Mutex::new(None);
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_none() {
+            // SAFETY: our device.
+            let make = || unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) };
+            match make().and_then(|a| make().map(|b| [a, b])) {
+                Ok(f) => *state = Some((f, [0; 2])),
+                Err(e) => {
+                    tracing::warn!(
+                        "the pieces' uploads: no fence to order them behind the host queues ({e})"
+                    );
+                    return;
+                }
+            }
+        }
+        let Some((fences, values)) = state.as_mut() else {
+            return;
+        };
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            values[queue] += 1;
+            let (fence, value) = (&fences[queue], values[queue]);
+            // SAFETY: our queues and a fence of ours; the wait is for a
+            // value signalled just before on a host queue.
+            unsafe {
+                if let Err(e) = self.queues[queue].Signal(fence, value) {
+                    fail(format_args!(
+                        "a host queue could not signal the pieces' fence ({e})"
+                    ));
+                }
+                if let Err(e) = self.copy_queue.Wait(fence, value) {
+                    fail(format_args!(
+                        "the copy queue could not be told to wait for a host queue ({e})"
+                    ));
+                }
+            }
+        }
     }
 
     /// The title's waits put a submission to host queue `queue` behind the
@@ -16473,6 +16528,11 @@ fn swap_buffers_default_to_three_with_or_without_fg() {
     assert_eq!(resolve_swap_buffers(Some(2), true), 2);
 }
 
+#[inline]
+fn copy_batch_needs_queue_order(unordered: bool, has_non_heap: bool) -> bool {
+    !unordered && has_non_heap
+}
+
 #[cfg(test)]
 #[test]
 fn dred_env_disables_on_zero_false_and_empty() {
@@ -16485,4 +16545,13 @@ fn dred_env_disables_on_zero_false_and_empty() {
     assert!(!parse_dred_env(Some(OsStr::new("off"))));
     assert!(parse_dred_env(Some(OsStr::new("1"))));
     assert!(parse_dred_env(Some(OsStr::new("true"))));
+}
+
+#[cfg(test)]
+#[test]
+fn pieces_copy_unordered_toggle_and_batch_order() {
+    assert!(!copy_batch_needs_queue_order(true, true));
+    assert!(!copy_batch_needs_queue_order(true, false));
+    assert!(!copy_batch_needs_queue_order(false, false));
+    assert!(copy_batch_needs_queue_order(false, true));
 }
