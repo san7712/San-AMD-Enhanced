@@ -316,12 +316,38 @@ unsafe impl Send for FrameSet {}
 // SAFETY: as above.
 unsafe impl Sync for FrameSet {}
 
+/// Address hull of all entries in a [`FrameSet`]: empty (`lo == u64::MAX`,
+/// `hi == 0`) until the first view is added, then tracks `[min(start),
+/// max(end))` so [`changed`] can skip sets whose hull cannot meet `[start, end)`.
+struct Bounds {
+    lo: u64,
+    hi: u64,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self { lo: u64::MAX, hi: 0 }
+    }
+}
+
+impl Bounds {
+    fn take(&mut self, range: (u64, u64)) {
+        self.lo = self.lo.min(range.0);
+        self.hi = self.hi.max(range.1);
+    }
+
+    fn meets(&self, start: u64, end: u64) -> bool {
+        self.lo < self.hi && start < self.hi && end > self.lo
+    }
+}
+
 #[derive(Default)]
 struct SetInner {
     slots: Vec<u32>,
     resources: Vec<ID3D12Resource>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
+    bounds: Bounds,
 }
 
 /// Sets not yet ended, now (the slots they hold are counted from
@@ -369,6 +395,7 @@ impl FrameSet {
         heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
         heap.owner[slot as usize].store(self.serial, Release);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.bounds.take(framed.range);
         inner.slots.push(slot);
         if let Some(resource) = resource
             && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
@@ -467,7 +494,7 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed } = std::mem::take(inner);
+        let SetInner { slots, resources, framed, bounds: _ } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
@@ -683,6 +710,9 @@ pub(crate) fn changed(start: u64, end: u64) {
         OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
     for set in sets {
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.bounds.meets(start, end) {
+            continue;
+        }
         count_n(N::LookedFramed, inner.framed.len() as u64);
         for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
             if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
@@ -2710,6 +2740,23 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod set_bounds_tests {
+    use super::Bounds;
+
+    #[test]
+    fn bounds_skip_disjoint_ranges_and_include_overlapping_ranges() {
+        let mut b = Bounds::default();
+        assert!(!b.meets(0, 100));
+        b.take((0x1000, 0x2000));
+        b.take((0x4000, 0x5000));
+        assert!(!b.meets(0, 0x1000));
+        assert!(!b.meets(0x5000, 0x6000));
+        assert!(b.meets(0x2800, 0x3000));
+        assert!(b.meets(0x1800, 0x2200));
+    }
 }
 
 #[cfg(test)]

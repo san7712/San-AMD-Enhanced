@@ -120,6 +120,135 @@ impl KeptShadow {
     }
 }
 
+/// Dynamic slot free-bitset and next-fit cursor for a view heap.
+struct FreeSlots {
+    next: usize,
+    total: usize,
+    bits: Vec<u64>,
+}
+
+impl FreeSlots {
+    fn new(total: u32, fixed: u32) -> Self {
+        let total = total as usize;
+        let words = total.div_ceil(64);
+        let mut bits = vec![0u64; words];
+        let mut s = Self { next: 0, total, bits };
+        let fixed = (fixed as usize).min(total);
+        if fixed > 0 {
+            s.set_range(0, fixed, true);
+        }
+        // Mark trailing padding bits in the final word as taken so scans stop at `total`.
+        if total % 64 != 0
+            && let Some(last) = s.bits.last_mut()
+        {
+            *last |= !0u64 << (total % 64);
+        }
+        s
+    }
+
+    fn set_range(&mut self, start: usize, count: usize, mark: bool) {
+        let mut rem = count;
+        let mut at = start;
+        while rem > 0 {
+            let w = at / 64;
+            let bit = at % 64;
+            let take = rem.min(64 - bit);
+            let mask = if take == 64 { !0u64 } else { ((1u64 << take) - 1) << bit };
+            if mark {
+                self.bits[w] |= mask;
+            } else {
+                self.bits[w] &= !mask;
+            }
+            at += take;
+            rem -= take;
+        }
+    }
+
+    fn take(&mut self, n: usize) -> Option<usize> {
+        if n == 0 || n > self.total || self.bits.is_empty() {
+            return None;
+        }
+        let w0 = self.next / 64;
+        let off = self.next % 64;
+        if n == 1 {
+            let first = !self.bits[w0] & (!0u64 << off);
+            if first != 0 {
+                let at = w0 * 64 + first.trailing_zeros() as usize;
+                self.set_range(at, 1, true);
+                self.next = (at + 1) % self.total;
+                return Some(at);
+            }
+            for w in (w0 + 1..self.bits.len()).chain(0..=w0) {
+                let free = !self.bits[w];
+                if free != 0 {
+                    let at = w * 64 + free.trailing_zeros() as usize;
+                    self.set_range(at, 1, true);
+                    self.next = (at + 1) % self.total;
+                    return Some(at);
+                }
+            }
+            return None;
+        }
+        let mut run = 0usize;
+        let mut run_start = 0usize;
+        let scan = (w0..self.bits.len()).map(|w| (w, w == w0, false)).chain((0..=w0).map(|w| (w, false, w == 0)));
+        let found = 'search: {
+            for (w, tail_only, wrapped) in scan {
+                if wrapped {
+                    run = 0;
+                }
+                let start_bit = if tail_only { off } else { 0 };
+                let word = self.bits[w];
+                if start_bit == 0 && word == 0 {
+                    if run == 0 {
+                        run_start = w * 64;
+                    }
+                    run += 64;
+                    if run >= n {
+                        break 'search Some(run_start);
+                    }
+                    continue;
+                }
+                if word == !0u64 {
+                    run = 0;
+                    continue;
+                }
+                let mut b = start_bit;
+                while b < 64 {
+                    let rem = !word >> b;
+                    let taken_skip = rem.trailing_zeros() as usize;
+                    if taken_skip > 0 {
+                        run = 0;
+                        b += taken_skip;
+                        if b >= 64 {
+                            break;
+                        }
+                    }
+                    let free_run = (rem >> taken_skip).trailing_ones() as usize;
+                    if run == 0 {
+                        run_start = w * 64 + b;
+                    }
+                    run += free_run;
+                    if run >= n {
+                        break 'search Some(run_start);
+                    }
+                    b += free_run;
+                }
+            }
+            None
+        };
+        if let Some(first) = found {
+            self.set_range(first, n, true);
+            self.next = (first + n) % self.total;
+        }
+        found
+    }
+
+    fn give_back(&mut self, first: usize, count: usize) {
+        self.set_range(first, count, false);
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -161,7 +290,7 @@ pub(crate) struct HostHeap {
     kept_shadow: KeptShadow,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    next: Mutex<FreeSlots>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
@@ -626,7 +755,7 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
+            next: Mutex::new(FreeSlots::new(dynamic, fixed)),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
@@ -1099,30 +1228,12 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough { guard.take(n as usize) } else { None };
         let Some(first) = found else {
             if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
@@ -1136,11 +1247,9 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
-        *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.dynamic_base + first as u32)
     }
 
@@ -3267,41 +3376,56 @@ fn buffer_srv_on(
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     // The host buffer the view is made on: the copy, or for a typed view
-    // not on an element of it, a buffer of the same bytes on the element's
-    // grid where the copy has one (`Shadow::on_element`: title memory in
-    // place, the fed heap), with its bytes.
+    // not on an element of it, a byte-offset view directly on `shadow.buffer`
+    // (`ID3D12Device15`) or an element-grid alias buffer (`Shadow::on_element`).
     let mut on_grid: Option<(ID3D12Resource, u64)> = None;
+    let mut by_bytes_offset: Option<u64> = None;
     if window.is_none() {
         let mut start = offset;
         if element == 0 || offset % element != 0 {
-            let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
-            let Some((grid, at, bytes)) = grid else {
-                once!(
-                    offset,
-                    element,
-                    "buffer view: not on an element of its host copy, left null"
-                );
-                let why = match () {
-                    () if element == 0 => w::REFUSED,
-                    () if shadow.has_grids() => w::OFF_ELEMENT_NO_ALIAS,
-                    () => w::OFF_ELEMENT,
-                };
-                left_null(why, false, address, len, element, buffer.FirstElement);
-                null_buffer(why);
-                return None;
-            };
-            #[cfg(feature = "diagnostics")]
+            let align = if element.is_multiple_of(4) { 4 } else { element };
+            if element > 0
+                && offset.is_multiple_of(align)
+                && host().is_some_and(|h| crate::byteviews::available(&h.device))
             {
-                use crate::nullviews::{BUFFER_MADE, MADE_ON_GRID, MADE_ON_GRID_12};
-                BUFFER_MADE[MADE_ON_GRID].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                BUFFER_MADE[MADE_ON_GRID_12].fetch_add(u64::from(element == 12), std::sync::atomic::Ordering::Relaxed);
+                by_bytes_offset = Some(offset.saturating_add(buffer.FirstElement.saturating_mul(element)));
+            } else {
+                let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
+                let Some((grid, at, bytes)) = grid else {
+                    once!(
+                        offset,
+                        element,
+                        "buffer view: not on an element of its host copy, left null"
+                    );
+                    let why = match () {
+                        () if element == 0 => w::REFUSED,
+                        () if shadow.has_grids() => w::OFF_ELEMENT_NO_ALIAS,
+                        () => w::OFF_ELEMENT,
+                    };
+                    left_null(why, false, address, len, element, buffer.FirstElement);
+                    null_buffer(why);
+                    return None;
+                };
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::nullviews::{BUFFER_MADE, MADE_ON_GRID, MADE_ON_GRID_12};
+                    BUFFER_MADE[MADE_ON_GRID].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    BUFFER_MADE[MADE_ON_GRID_12].fetch_add(u64::from(element == 12), std::sync::atomic::Ordering::Relaxed);
+                }
+                start = at;
+                on_grid = Some((grid, bytes));
             }
-            start = at;
-            on_grid = Some((grid, bytes));
         }
-        buffer.FirstElement += start / element;
+        if by_bytes_offset.is_none() {
+            buffer.FirstElement += start / element;
+        }
     }
-    let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
+    let raw_width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
+    let width = if by_bytes_offset.is_some() {
+        raw_width.saturating_sub(offset)
+    } else {
+        raw_width
+    };
     let unit = if window.is_some() { 4 } else { element };
     if window.is_none() {
         buffer.NumElements = with_slack(buffer.NumElements, unit);
@@ -3309,8 +3433,10 @@ fn buffer_srv_on(
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    if !buffer_srv_view_ok(desc.Format, buffer, width) {
-        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if count == 0 || !buffer_srv_view_ok(desc.Format, buffer, width) {
+        if count > 0 {
+            REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, false, address, len, element, first);
         null_buffer(why);
@@ -3337,7 +3463,18 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    match by_bytes_offset {
+        Some(byte_off) => crate::byteviews::srv_at(
+            &host.device,
+            &shadow.buffer,
+            &desc,
+            byte_off,
+            u64::from(count).saturating_mul(bytes),
+            bytes,
+            at,
+        ),
+        None => crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at),
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -3426,8 +3563,10 @@ fn buffer_uav_into(
         // refused by `buffer_view_ok` and left null.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
-    if !buffer_uav_view_ok(desc.Format, buffer, width) {
-        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if count == 0 || !buffer_uav_view_ok(desc.Format, buffer, width) {
+        if count > 0 {
+            REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, true, address, len, element, first);
         null_buffer(why);
@@ -3504,8 +3643,18 @@ pub(crate) fn in_texture_bounds(
         }
     } else {
         match dimension {
-            // Texture1D, Texture2D, Texture3D, a cube.
-            2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
+            // Texture1D, Texture2D, Texture3D.
+            2 | 4 | 8 => within(words[at], words[at + 1], mips),
+            // Cube: six faces (array slices).
+            9 => within(words[at], words[at + 1], mips) && depth >= 6,
+            // Cube array: each cube is six slices.
+            10 => {
+                within(words[at], words[at + 1], mips)
+                    && words[at + 2] < depth
+                    && words[at + 3]
+                        .checked_mul(6)
+                        .is_some_and(|n| n > 0 && n <= depth - words[at + 2])
+            }
             // Texture1D and Texture2D arrays.
             3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
             _ => true,
@@ -4563,7 +4712,7 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 /// resources there, which a later take here would retire from under it.
 /// Only slots that were taken are emptied.
 fn give_back<T>(
-    next: &Mutex<(u32, Vec<bool>)>,
+    next: &Mutex<FreeSlots>,
     kept: &[Mutex<Option<T>>],
     kept_shadow: Option<&KeptShadow>,
     base: u32,
@@ -4575,16 +4724,19 @@ fn give_back<T>(
     let mut old = Vec::new();
     let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
     let end = at.saturating_add(n).min(dynamic) as usize;
-    if let Some(slots) = guard.1.get_mut(at as usize..end) {
-        let mut count = 0;
-        for (i, taken) in slots.iter_mut().enumerate() {
-            if !*taken {
+    let start = (at as usize).min(end);
+    if start < end {
+        let mut count = 0u32;
+        for slot in start..end {
+            let w = slot / 64;
+            let bit = 1u64 << (slot % 64);
+            if guard.bits[w] & bit == 0 {
                 continue;
             }
             count += 1;
-            let index = (base as usize).saturating_add(at as usize + i);
-            if let Some(slot) = kept.get(index) {
-                let mut slot_guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let index = (base as usize).saturating_add(slot);
+            if let Some(slot_kept) = kept.get(index) {
+                let mut slot_guard = slot_kept.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(shadow) = kept_shadow {
                     shadow.set(index, 0);
                 }
@@ -4592,8 +4744,8 @@ fn give_back<T>(
                     old.push(resource);
                 }
             }
-            *taken = false;
         }
+        guard.give_back(start, end - start);
         given(count);
     }
     drop(guard);
@@ -5231,7 +5383,7 @@ mod tests {
     fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
         use std::sync::{Arc, Barrier};
         const ROUNDS: usize = 20_000;
-        let next = Arc::new(Mutex::new((0u32, vec![true])));
+        let next = Arc::new(Mutex::new(FreeSlots::new(1, 1)));
         let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
         let barrier = Arc::new(Barrier::new(2));
         let releaser = {
@@ -5241,7 +5393,7 @@ mod tests {
                 for round in 0..ROUNDS {
                     // The slot is taken and keeps this round's old resource.
                     *kept[0].lock().unwrap() = Some(2 * round);
-                    next.lock().unwrap().1[0] = true;
+                    next.lock().unwrap().set_range(0, 1, true);
                     barrier.wait();
                     let mut count = 0;
                     retired.extend(give_back(&next, &kept, None, 0, 1, 0, 1, |n| count = n));
@@ -5257,8 +5409,8 @@ mod tests {
             barrier.wait();
             loop {
                 let mut guard = next.lock().unwrap();
-                if !guard.1[0] {
-                    guard.1[0] = true;
+                if guard.bits[0] & 1 == 0 {
+                    guard.set_range(0, 1, true);
                     break;
                 }
                 drop(guard);
@@ -5284,17 +5436,32 @@ mod tests {
     /// the dynamic slots or one that overflows is cut where they end.
     #[test]
     fn give_back_counts_and_empties_only_taken_slots() {
-        let next = Mutex::new((0u32, vec![true, false, true, true]));
+        let next = Mutex::new(FreeSlots::new(4, 0));
+        next.lock().unwrap().set_range(0, 1, true);
+        next.lock().unwrap().set_range(2, 2, true);
         let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
         let mut count = 0;
         let old = give_back(&next, &kept, None, 2, 4, 0, 3, |given| count = given);
         assert_eq!((count, old), (2, vec![2, 4]));
         assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
-        assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
+        assert_eq!(next.lock().unwrap().bits[0] & 0b1111, 0b1000);
         let old = give_back(&next, &kept, None, 2, 4, 3, u32::MAX, |given| count = given);
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, None, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
+    }
+
+    #[test]
+    fn free_slots_scans_across_64bit_words() {
+        let mut slots = FreeSlots::new(130, 2);
+        assert_eq!(slots.take(1), Some(2));
+        assert_eq!(slots.take(64), Some(3));
+        assert_eq!(slots.take(63), Some(67));
+        assert_eq!(slots.take(1), None);
+        slots.give_back(3, 64);
+        assert_eq!(slots.take(64), Some(3));
+        slots.give_back(68, 2);
+        assert_eq!(slots.take(2), Some(68));
     }
 }
 

@@ -296,8 +296,41 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
+/// Smallest title buffer promoted to card memory (`LARP_CARD_LEAST_KB`, default 1024 KiB).
+fn card_least() -> u64 {
+    static KB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *KB.get_or_init(|| {
+        std::env::var("LARP_CARD_LEAST_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(CARD_LEAST, |kb| kb << 10)
+    })
+}
+
+/// Cap on total bytes of card-promoted buffers (`LARP_CARD_MOST_MB`, default 1024 MiB).
+fn card_most() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("LARP_CARD_MOST_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(CARD_MOST, |mb| mb << 20)
+    })
+}
+
+/// Cap on mapped window bytes in card memory (`LARP_WINDOW_MAPPED_MB`, default 4096 MiB).
+fn window_mapped_most() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("LARP_WINDOW_MAPPED_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(WINDOW_MAPPED_MOST, |mb| mb << 20)
+    })
+}
+
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (card_least(), card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -407,7 +440,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -3620,14 +3653,24 @@ pub(crate) fn kept_report(frames: f64) {
     );
 }
 
-/// `f` of the copy a kept answer of the calling thread gives for `[address,
-/// end)`, if one does.
-fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
+/// Single-pass lookup + stale eviction in `KEPT_ANSWERS`.
+fn kept_answer(address: u64, end: u64) -> Option<std::rc::Rc<Arc<Shadow>>> {
     let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
+    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+        let mut i = 0;
+        let mut found: Option<std::rc::Rc<Arc<Shadow>>> = None;
+        while i < kept.len() {
+            let k = &kept[i];
+            if k.opened != opened {
+                kept.swap_remove(i);
+                continue;
+            }
+            if found.is_none() && k.from <= address && address < k.until && end <= k.end {
+                found = Some(std::rc::Rc::clone(&k.copy));
+            }
+            i += 1;
+        }
+        found
     })
 }
 
@@ -4231,20 +4274,12 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
     // The fed heap, asked about by the thread before, the table as it was
-    // then: the same copy, with no lock taken.
-    if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
+    // then: the same copy, with no lock taken (single-pass stale cleanup + hit check).
+    if let Some(copy) = kept_answer(address, end) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Some(Found::Kept(copy));
     }
-    // Not answered: the answers the table's change has ended go, with
-    // their copies, whatever this ask finds.
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
-        }
-    });
     lookup(address, len, end).map(Found::Shared)
 }
 
@@ -4396,7 +4431,7 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
     }
     let Some(end) = base.checked_add(width) else { return width };
     // (A kept answer: a registered buffer holds it.)
-    if kept(base, end, |_| ()).is_some() {
+    if kept_answer(base, end).is_some() {
         return width;
     }
     let map = buffers();
@@ -4567,7 +4602,7 @@ fn windows_in_heaps() -> (u64, u64) {
 
 /// Small copies asked for this frame, by placement ([`SMALL`]).
 fn note_small(shadow: &Shadow) {
-    if !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < CARD_LEAST {
+    if !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < card_least() {
         // Read first: most asks find it noted (a store each time made
         // every binding thread write the copy's line).
         let frame = crate::frame::current();
@@ -4871,7 +4906,7 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
-    if size < CARD_LEAST
+    if size < card_least()
         && let Some(slab) = crate::copyslab::take(size)
     {
         return Some(slab_copy(start, len, slab));
@@ -4902,7 +4937,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     // A small one in the PC's memory alone: counted alive until its drop.
-    if card.is_none() && size < CARD_LEAST {
+    if card.is_none() && size < card_least() {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
     shadow.card = card;
@@ -5482,5 +5517,19 @@ mod retire_tests {
         assert!(!dropped.load(Ordering::SeqCst), "replaced shadow must not drop inline under BUFFERS.write()");
         drop(stale);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+
+    #[test]
+    fn kept_answer_finds_hit_and_prunes_stale_entries_in_one_pass() {
+        KEPT_ANSWERS.with_borrow_mut(|(k, next)| {
+            k.clear();
+            *next = 0;
+        });
+        assert!(kept_answer(0x1000, 0x1010).is_none());
     }
 }

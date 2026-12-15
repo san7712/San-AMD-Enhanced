@@ -562,9 +562,87 @@ impl View {
 /// are sampler states), and the shapes of placed views (their descriptions
 /// without the address: as many as the title has kinds of textures and
 /// sizes of buffers, however often it moves them).
+const VIEW_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct ViewShard(std::sync::RwLock<Vec<(View, u32)>>);
+
+struct ViewList {
+    shards: [ViewShard; VIEW_SHARDS],
+    len: std::sync::atomic::AtomicUsize,
+}
+
+impl ViewList {
+    const fn new() -> Self {
+        const EMPTY: ViewShard = ViewShard(std::sync::RwLock::new(Vec::new()));
+        Self {
+            shards: [EMPTY; VIEW_SHARDS],
+            len: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn locate(i: u32) -> (usize, usize) {
+        ((i as usize) & (VIEW_SHARDS - 1), (i as usize) >> 6)
+    }
+
+    fn len(&self) -> usize {
+        self.len.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn capacity(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.0.read().unwrap_or_else(|e| e.into_inner()).capacity())
+            .sum()
+    }
+
+    fn get(&self, i: u32) -> Option<(View, u32)> {
+        let (shard, slot) = Self::locate(i);
+        let guard = self.shards[shard].0.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(slot).cloned()
+    }
+
+    fn push(&self, view: View) -> (u32, u32) {
+        let i = self.len.load(std::sync::atomic::Ordering::Relaxed);
+        let (shard, slot) = Self::locate(i as u32);
+        {
+            let mut guard = self.shards[shard].0.write().unwrap_or_else(|e| e.into_inner());
+            debug_assert_eq!(guard.len(), slot);
+            guard.push((view, 1));
+        }
+        self.len.store(i + 1, std::sync::atomic::Ordering::Release);
+        (i as u32, 1)
+    }
+
+    fn reuse(&self, i: u32, view: View) -> u32 {
+        let (shard, slot) = Self::locate(i);
+        let mut guard = self.shards[shard].0.write().unwrap_or_else(|e| e.into_inner());
+        let entry = &mut guard[slot];
+        entry.0 = view;
+        entry.1
+    }
+
+    fn bump_generation(&self, i: u32, next_generation: u32) {
+        let (shard, slot) = Self::locate(i);
+        let mut guard = self.shards[shard].0.write().unwrap_or_else(|e| e.into_inner());
+        guard[slot].1 = next_generation;
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn visit_all(&self, mut f: impl FnMut(&View)) {
+        for shard in &self.shards {
+            let guard = shard.0.read().unwrap_or_else(|e| e.into_inner());
+            for (view, _) in &*guard {
+                f(view);
+            }
+        }
+    }
+}
+
+static VIEW_LIST: ViewList = ViewList::new();
+
 struct Views {
-    /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
     index: std::collections::BTreeMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
@@ -579,7 +657,6 @@ struct Views {
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
-    list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
@@ -1004,39 +1081,35 @@ impl Views {
     /// frame, so telling the heap pass to remake them would null a slot
     /// the title has not replaced yet.
     fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+        let Some((view, current)) = VIEW_LIST.get(i) else {
             return;
         };
         if current != generation || self.index.get(&view) != Some(&i) {
             return;
         }
         self.index.remove(&view);
-        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        VIEW_LIST.bump_generation(i, ((generation + 1) & GENERATIONS).max(1));
         self.free.push(i);
     }
 
     fn entry_made(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
+        match self.index.get(&view) {
+            Some(&i) => {
+                let current = VIEW_LIST.get(i).map_or(1, |(_, g)| g);
+                [i, current]
+            }
             None => {
-                let i = match self.free.pop() {
-                    Some(i) => {
-                        self.list[i as usize].0 = view.clone();
-                        i
-                    }
-                    None => {
-                        self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
-                    }
+                let (i, generation) = match self.free.pop() {
+                    Some(i) => (i, VIEW_LIST.reuse(i, view.clone())),
+                    None => VIEW_LIST.push(view.clone()),
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 self.index.insert(view, i);
-                i
+                [i, generation]
             }
-        };
-        [i, self.list[i as usize].1]
+        }
     }
 }
 
@@ -1092,8 +1165,8 @@ pub(crate) fn views_counts() -> [u64; 8] {
     [
         views.shapes as u64,
         SHAPES as u64,
-        views.list.len() as u64,
-        views.list.capacity() as u64,
+        VIEW_LIST.len() as u64,
+        VIEW_LIST.capacity() as u64,
         views.free.len() as u64,
         views.ownerless.len() as u64,
         ownerless_cap() as u64,
@@ -1125,17 +1198,15 @@ pub(crate) fn views_kept() -> [u64; 8] {
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
-    for (view, _) in &views.list {
-        match view {
-            View::Constant(..) => constants += 1,
-            View::Placed(..) => placed += 1,
-            _ => {}
-        }
-    }
+    VIEW_LIST.visit_all(|view| match view {
+        View::Constant(..) => constants += 1,
+        View::Placed(..) => placed += 1,
+        _ => {}
+    });
     [
-        views.list.len() as u64,
+        VIEW_LIST.len() as u64,
         views.free.len() as u64,
-        views.list.capacity() as u64 * each
+        VIEW_LIST.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
             + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
             // (The index: a page for each shape until all its pages are touched.)
@@ -1593,7 +1664,9 @@ pub(crate) fn forget(resource: usize) {
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     let mut staged = Vec::new();
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let Some((view, generation)) = VIEW_LIST.get(i) else {
+            continue;
+        };
         // Entries freed through a view's other resource may hold another
         // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
@@ -1601,7 +1674,7 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        VIEW_LIST.bump_generation(i, ((generation + 1) & GENERATIONS).max(1));
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1628,9 +1701,8 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            let (view, current) = VIEW_LIST.get(i)?;
+            (current == generation).then_some(view)
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
@@ -2139,5 +2211,21 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn view_list_sharding_round_trips_and_bumps_generations() {
+        let list = super::ViewList::new();
+        let (idx0, gen0) = list.push(super::View::Constant(0x1000, 64));
+        let (idx64, gen64) = list.push(super::View::Constant(0x2000, 64));
+        assert_eq!(gen0, 1);
+        assert_eq!(gen64, 1);
+        assert!(matches!(list.get(idx0), Some((super::View::Constant(0x1000, 64), 1))));
+        assert!(matches!(list.get(idx64), Some((super::View::Constant(0x2000, 64), 1))));
+        list.bump_generation(idx0, 2);
+        assert!(matches!(list.get(idx0), Some((_, 2))));
+        let reused_gen = list.reuse(idx0, super::View::Constant(0x3000, 128));
+        assert_eq!(reused_gen, 2);
+        assert!(matches!(list.get(idx0), Some((super::View::Constant(0x3000, 128), 2))));
     }
 }

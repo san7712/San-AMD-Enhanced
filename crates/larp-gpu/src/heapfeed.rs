@@ -219,9 +219,25 @@ struct Pending {
 pub(crate) struct Queued {
     pub(crate) buffer: ID3D12Resource,
     pub(crate) offset: u64,
+    pub(crate) data: *mut u8,
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+}
+
+// SAFETY: `data` points into mapped upload memory kept alive by `buffer` (or an arena)
+// and mutated only while held exclusively by the feed lock or `drain_queued`.
+unsafe impl Send for Queued {}
+
+/// Recent queued entries scanned for in-place overwrite coalescing (`LARP_HEAP_IN_PLACE`).
+const IN_PLACE_SCAN: usize = 64;
+
+fn in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_HEAP_IN_PLACE") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Err(_) => true,
+    })
 }
 
 /// The card buffer and what it is of.
@@ -245,6 +261,9 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// Inclusive-exclusive `[pending_lo, pending_hi)` offset hull of `queued` for O(1) in-place rejection.
+    pending_lo: u64,
+    pending_hi: u64,
     pending: Vec<Pending>,
     ram: Vec<u8>,
     spare_pending: Vec<Pending>,
@@ -269,6 +288,8 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    pending_lo: u64::MAX,
+    pending_hi: 0,
     pending: Vec::new(),
     ram: Vec::new(),
     spare_pending: Vec::new(),
@@ -357,6 +378,37 @@ fn take(src: usize, dst: *mut u8, len: usize) {
 }
 
 impl Feed {
+    fn write_in_place(&mut self, start: usize, from: usize, to: usize) -> bool {
+        let new_at = (from - start) as u64;
+        let len = (to - from) as u64;
+        if len == 0 || new_at < self.pending_lo || new_at.saturating_add(len) > self.pending_hi {
+            return false;
+        }
+        let new_end = new_at + len;
+        for q in self.queued.iter().rev().take(IN_PLACE_SCAN) {
+            let Some(q_end) = q.at.checked_add(q.len) else { continue };
+            if q.at <= new_at && new_end <= q_end {
+                let off = (new_at - q.at) as usize;
+                // SAFETY: `q.data` stays mapped for `q`'s lifetime and `off + len <= q.len`.
+                let dst = unsafe { q.data.add(off) };
+                #[cfg(feature = "diagnostics")]
+                if let Some(model) = &mut self.model {
+                    let beside = &mut model[from - start..to - start];
+                    take(from, beside.as_mut_ptr(), len as usize);
+                    // SAFETY: `dst` is mapped upload memory of `len` bytes, apart from `model`.
+                    unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, len as usize) };
+                    return true;
+                }
+                take(from, dst, len as usize);
+                return true;
+            }
+            if q.at < new_end && new_at < q_end {
+                return false;
+            }
+        }
+        false
+    }
+
     /// Title bytes `[from, to)` of the heap into upload memory, and their
     /// copy queued, in this one section of the feed's lock. `made`: upload
     /// memory made for this range's [`Want`] with the lock let go, taken
@@ -364,6 +416,9 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if in_place() && self.write_in_place(start, from, to) {
+            return Ok(());
+        }
         let len = (to - from) as u64;
         let new_at = (from - start) as u64;
         // Fast path: extend the immediately preceding queued upload in-place
@@ -395,11 +450,15 @@ impl Feed {
                         // SAFETY: `dst` is mapped upload memory of `copy_len` bytes, apart from `model`.
                         unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, copy_len) };
                         last.len += gap + len;
+                        self.pending_lo = self.pending_lo.min(last.at);
+                        self.pending_hi = self.pending_hi.max(last.at + last.len);
                         QUEUED.store(true, Ordering::Release);
                         return Ok(());
                     }
                     take(gap_start, dst, copy_len);
                     last.len += gap + len;
+                    self.pending_lo = self.pending_lo.min(last.at);
+                    self.pending_hi = self.pending_hi.max(last.at + last.len);
                     QUEUED.store(true, Ordering::Release);
                     return Ok(());
                 }
@@ -415,12 +474,16 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: new_at, len });
+            self.pending_lo = self.pending_lo.min(new_at);
+            self.pending_hi = self.pending_hi.max(new_at + len);
+            self.queued.push(Queued { buffer, offset, data, arena, at: new_at, len });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: new_at, len });
+        self.pending_lo = self.pending_lo.min(new_at);
+        self.pending_hi = self.pending_hi.max(new_at + len);
+        self.queued.push(Queued { buffer, offset, data, arena, at: new_at, len });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -1811,6 +1874,8 @@ fn drain_queued(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
+        feed.pending_lo = u64::MAX;
+        feed.pending_hi = 0;
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
@@ -1882,6 +1947,7 @@ fn drain_queued(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             queued.push(Queued {
                 buffer: piece.buffer,
                 offset: piece.offset,
+                data: piece.data,
                 arena: piece.arena,
                 at: block.at,
                 len: block_len,
@@ -1983,5 +2049,30 @@ mod tests {
 
         let (_, blocks_capped) = plan_blocks(&pending, &[], 4096, 150);
         assert_eq!(blocks_capped.len(), 3);
+    }
+
+    #[test]
+    fn write_in_place_checks_hull_before_scanning() {
+        let mut f = Feed {
+            heap: None,
+            queued: Vec::new(),
+            pending_lo: 100,
+            pending_hi: 200,
+            pending: Vec::new(),
+            ram: Vec::new(),
+            spare_pending: Vec::new(),
+            spare_ram: Vec::new(),
+            staging: Staging::new("test", |_, _| {}),
+            cards_own: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        };
+        assert!(!f.write_in_place(0, 0, 50));
+        assert!(!f.write_in_place(0, 250, 300));
+        assert!(!f.write_in_place(0, 150, 200));
     }
 }

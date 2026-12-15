@@ -1046,25 +1046,45 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    const INLINE: usize = 8;
     let _zone = larp_tracy::zone_fine!("list: barrier");
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut inline = [UAV_BARRIER; INLINE];
+        let mut inline_len = 0usize;
+        let mut heap: Vec<Barrier> = Vec::new();
+        let mut push = |b: Barrier| {
+            if !heap.is_empty() {
+                heap.push(b);
+            } else if inline_len < INLINE {
+                inline[inline_len] = b;
+                inline_len += 1;
+            } else {
+                heap.reserve(barriers.len() + 1);
+                heap.extend_from_slice(&inline);
+                heap.push(b);
+            }
+        };
+        let mut buffer_wait = false;
+        for b in barriers {
+            if let Some(hb) = host_barrier(list, b) {
+                push(hb);
+            }
+            if !buffer_wait && b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some() {
+                buffer_wait = true;
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
+        if buffer_wait {
+            push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
+        let host = if heap.is_empty() { &inline[..inline_len] } else { heap.as_slice() };
         if !host.is_empty() {
             crate::barriers::flush(list);
             #[cfg(feature = "diagnostics")]
@@ -2456,7 +2476,7 @@ extern "system" fn execute_indirect(
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
+    let mut ran: Result<(), &'static str> = Err("arguments or signature missing");
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2466,7 +2486,7 @@ extern "system" fn execute_indirect(
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
-                s.queried(list, ran);
+                s.queried(list, ran.is_ok());
             }
         });
     } else {
@@ -2477,21 +2497,23 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
-    if ran {
+    let Err(reason) = ran else {
         return;
-    }
+    };
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    static SEEN: std::sync::Mutex<Vec<(usize, &'static str)>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
+    let key = (signature as usize, reason);
+    if !seen.contains(&key) {
+        seen.push(key);
         tracing::warn!(
+            reason,
             stride,
             ?args,
             max,
             address = ?address.map(|a| format!("{a:#x}")),
             counted = !count.is_null(),
-            "indirect execution: dropped (said once per signature)"
+            "indirect execution: dropped (said once per signature and reason)"
         );
     }
 }

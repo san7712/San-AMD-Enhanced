@@ -276,7 +276,11 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     let (layout, access, sync) = match layout {
-        LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
+        LAYOUT_DISPLAYED => (
+            LAYOUT_GENERIC_READ,
+            ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+            SYNC_ALL_SHADING | SYNC_COPY,
+        ),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)
@@ -889,13 +893,17 @@ impl Read {
             at
         };
         if let Some(twin) = twin {
+            const FLAG_DISCARD: u32 = 1;
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: its sync and access also as a global
             // barrier, which orders the twin's writes and reads as the
             // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            if to == LAYOUT_UNORDERED_ACCESS
+                && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+                && r.flags & FLAG_DISCARD == 0
+            {
                 self.twins.push((true, at, twin, r.sub));
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((false, at, twin, r.sub));
@@ -1997,9 +2005,8 @@ fn layout_holds(layout: u32) -> u32 {
         8 => 0x400,
         9 => 0x2000,
         10 => 0x1000,
-        // The back buffer handed to the display: the common layout on the
-        // host ([`side`]).
-        31 => SHADER | 0x400 | 0x800,
+        // The back buffer handed to the display: generic-read on the host ([`side`]).
+        31 => SHADER | 0x800,
         // The direct queue's COMMON, GENERIC_READ, UNORDERED_ACCESS,
         // SHADER_RESOURCE, COPY_SOURCE, COPY_DEST.
         18 => SHADER | 0x400 | 0x800 | 0x8,

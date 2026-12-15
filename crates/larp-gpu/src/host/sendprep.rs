@@ -8,8 +8,10 @@
 //! reads nor consume writes produced by an earlier group's flight. Duplicate
 //! title lists use the original batch so they share their detached recording.
 //!
-//! `LARP_SEND_AS_PREPARED` defaults to live. Set it to `0` or `off` to disable
-//! splitting, or `report` to time proposed cuts in a single submission.
+//! `LARP_SENDPREP` (or `LARP_SEND_AS_PREPARED`) defaults to `auto`, which
+//! splits only when the target host queue has no flights in the air. Set it
+//! to `0`/`off` to disable splitting, `report` to time proposed cuts in a single
+//! submission, or `always` to split regardless of in-flight work.
 //! `LARP_SEND_AS_PREPARED_PARTS` allows two or three groups. The default three
 //! target a quarter, a quarter and a half of the batch's preparation weight.
 
@@ -20,9 +22,30 @@ use std::time::Instant;
 
 use crate::object::This;
 
-const OFF: u8 = 0;
-const REPORT: u8 = 1;
-const LIVE: u8 = 2;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Off,
+    Report,
+    Auto,
+    Always,
+}
+
+fn parse_mode(raw: &str) -> Mode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Mode::Off,
+        "report" => Mode::Report,
+        "always" => Mode::Always,
+        _ => Mode::Auto,
+    }
+}
+
+fn splits(m: Mode, has_flights: impl FnOnce() -> bool) -> bool {
+    match m {
+        Mode::Off => false,
+        Mode::Report | Mode::Always => true,
+        Mode::Auto => !has_flights(),
+    }
+}
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
 /// Defaults to 256 (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
@@ -39,26 +62,26 @@ fn min_weight() -> u64 {
 /// Boundaries looked at and found not closed, at most, in one call.
 const MAX_TRIES: usize = 4;
 
-/// The switch's value, read once.
-fn mode() -> u8 {
-    static MODE: OnceLock<u8> = OnceLock::new();
+/// The switch's value, read once (`LARP_SENDPREP`, falling back to `LARP_SEND_AS_PREPARED`).
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let m = match std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-            "0" | "off" => OFF,
-            "report" => REPORT,
-            _ => LIVE,
-        };
-        if m != OFF {
+        let raw = std::env::var("LARP_SENDPREP")
+            .or_else(|_| std::env::var("LARP_SEND_AS_PREPARED"))
+            .unwrap_or_default();
+        let m = parse_mode(&raw);
+        if m != Mode::Off {
             FIRST_FRAME.store(crate::frame::current(), Relaxed);
             tracing::info!(
                 mode = name(m),
                 parts = parts(),
                 min_weight = min_weight(),
                 "send as prepared: {}",
-                if m == REPORT {
-                    "groups planned and timed, behaviour unchanged"
-                } else {
-                    "each group of a submission goes to the queue once prepared"
+                match m {
+                    Mode::Report => "groups planned and timed, behaviour unchanged",
+                    Mode::Auto => "splits idle queues at closed boundaries as prepared",
+                    Mode::Always => "each group of a submission goes to the queue once prepared",
+                    Mode::Off => unreachable!(),
                 }
             );
         }
@@ -66,11 +89,12 @@ fn mode() -> u8 {
     })
 }
 
-fn name(m: u8) -> &'static str {
+fn name(m: Mode) -> &'static str {
     match m {
-        REPORT => "report",
-        LIVE => "1",
-        _ => "off",
+        Mode::Off => "off",
+        Mode::Report => "report",
+        Mode::Auto => "auto",
+        Mode::Always => "always",
     }
 }
 
@@ -402,7 +426,7 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
 
 /// The call this thread is sending, for the hooks in `Host::submit`.
 struct Call {
-    mode: u8,
+    mode: Mode,
     bounds: Vec<usize>,
     summaries: Vec<Summary>,
     /// Report: where each group's runs end in the one submission.
@@ -435,7 +459,7 @@ impl Drop for Clear {
 /// caller sends them as before), else they are sent here.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool {
     let m = mode();
-    if m == OFF {
+    if !splits(m, || host.has_flights(queue, 0)) {
         return false;
     }
     line_due();
@@ -458,7 +482,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         return false;
     }
     let _clear = Clear;
-    if m == REPORT {
+    if m == Mode::Report {
         let (taken, order) = crate::list::detach(lists);
         let mut run_ends = Vec::with_capacity(groups);
         let mut at = 0;
@@ -523,7 +547,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
 
 /// `Host::submit`, on entry.
 pub(super) fn begin() {
-    if mode() == OFF {
+    if mode() == Mode::Off {
         return;
     }
     CALL.with(|c| {
@@ -536,7 +560,7 @@ pub(super) fn begin() {
 
 /// `Host::submit`: a run's steps have run.
 pub(super) fn prepared() {
-    if mode() == OFF {
+    if mode() == Mode::Off {
         return;
     }
     CALL.with(|c| {
@@ -552,7 +576,7 @@ pub(super) fn prepared() {
 /// results low). Counted for the later groups of a split call: the cost the
 /// checks did not foresee.
 pub(super) fn blocked() {
-    if mode() != LIVE {
+    if matches!(mode(), Mode::Off | Mode::Report) {
         return;
     }
     CALL.with(|c| {
@@ -566,7 +590,7 @@ pub(super) fn blocked() {
 
 /// `Host::submit`: the group was sent with its fence signalled behind it.
 pub(super) fn sent(sent: &super::Sent, runs: usize) {
-    if mode() == OFF {
+    if mode() == Mode::Off {
         return;
     }
     let super::Sent { queue, fence, back, backs, closed, .. } = sent;
@@ -582,7 +606,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             add(SUBMITS, 1);
             add(OUTSIDE_US, outside.as_micros() as u64);
         }
-        if call.mode == REPORT {
+        if call.mode == Mode::Report {
             let groups = call.run_ends.len();
             add(GROUPS, groups as u64);
             if groups > 1 {
@@ -695,7 +719,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         per(d[GROUPS]),
         per(d[EARLY]),
         ms(d[ADVANCE_US]),
-        if mode() == REPORT {
+        if mode() == Mode::Report {
             "upper bound: planned groups' last list prepared to the send"
         } else {
             "early groups on the queue ahead of their call's last"
@@ -759,5 +783,24 @@ mod tests {
         }
         let read = Summary { reads: vec![(1, 35, 45, K_REFRESH), (0, 40, 50, K_HOST)], ..Summary::default() };
         assert_eq!(rest_reason(&prefix, &[read]), None);
+    }
+
+    #[test]
+    fn parses_mode() {
+        assert_eq!(parse_mode(""), Mode::Auto);
+        assert_eq!(parse_mode("auto"), Mode::Auto);
+        assert_eq!(parse_mode("1"), Mode::Auto);
+        assert_eq!(parse_mode("off"), Mode::Off);
+        assert_eq!(parse_mode("0"), Mode::Off);
+        assert_eq!(parse_mode("report"), Mode::Report);
+        assert_eq!(parse_mode("always"), Mode::Always);
+    }
+
+    #[test]
+    fn auto_mode_splits_only_when_queue_idle() {
+        assert!(!splits(Mode::Off, || false));
+        assert!(splits(Mode::Always, || true));
+        assert!(splits(Mode::Auto, || false));
+        assert!(!splits(Mode::Auto, || true));
     }
 }

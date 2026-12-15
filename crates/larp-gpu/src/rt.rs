@@ -3912,6 +3912,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. (Entries stay in job-index order for `next_indexed` below.)
+    let mut arrays_written: Vec<u64> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3967,8 +3968,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier()]);
+            // read it. Hoist the barrier once per batch unless two jobs reuse the same array.
+            if arrays_written.is_empty() || arrays_written.contains(&array.at) {
+                l.list.ResourceBarrier(&[uav_barrier()]);
+            }
+            if !arrays_written.contains(&array.at) {
+                arrays_written.push(array.at);
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
@@ -4367,17 +4373,46 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
-            desc.ScratchAccelerationStructureData = match *at {
-                Ok(title) => title,
-                Err(offset) => base + offset,
-            };
-            let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                DestBuffer: post_gpu + 8 * u64::from(s),
-                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-            });
-            l.mark_non_state_cmd();
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+        let is_top: Vec<bool> = descs
+            .iter()
+            .map(|(d, _, _)| d.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL)
+            .collect();
+        let runs = split_levels(&is_top);
+        let run_count = runs.len();
+        for (run_idx, range) in runs.into_iter().enumerate() {
+            for ((desc, _, slot), at) in descs[range.clone()].iter_mut().zip(&scratch_at[range.clone()]) {
+                desc.ScratchAccelerationStructureData = match *at {
+                    Ok(title) => title,
+                    Err(offset) => base + offset,
+                };
+                let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: post_gpu + 8 * u64::from(s),
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                });
+                l.mark_non_state_cmd();
+                l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            }
+            if run_idx + 1 < run_count {
+                if parallel_mode {
+                    let shading = if l.list.GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+                        D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                    } else {
+                        D3D12_BARRIER_SYNC_ALL_SHADING
+                    };
+                    rt_global_barrier(
+                        l,
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                        shading
+                            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                    );
+                } else {
+                    l4.ResourceBarrier(&[uav_barrier()]);
+                }
+            }
         }
         if parallel_rt {
             // Loom C50A/C67A: defer the post-build RT barrier until opposite-level RT,
@@ -6165,6 +6200,37 @@ fn build_writes(updating: bool, standing: Option<u64>, full: u64) -> u64 {
 #[inline]
 fn build_room(span: Option<u64>, range: Option<u64>) -> u64 {
     span.unwrap_or(u64::MAX).min(range.unwrap_or(u64::MAX))
+}
+
+/// Splits `tops` into contiguous runs of same-level acceleration structure builds
+/// so bottom-level and top-level runs get one barrier between transitions without reordering.
+fn split_levels(tops: &[bool]) -> Vec<std::ops::Range<usize>> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    while start < tops.len() {
+        let level = tops[start];
+        let mut end = start + 1;
+        while end < tops.len() && tops[end] == level {
+            end += 1;
+        }
+        runs.push(start..end);
+        start = end;
+    }
+    runs
+}
+
+#[cfg(test)]
+mod split_levels_tests {
+    use super::split_levels;
+
+    #[test]
+    fn groups_contiguous_blas_and_tlas_runs() {
+        assert_eq!(split_levels(&[]), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(split_levels(&[false, false]), vec![0..2]);
+        assert_eq!(split_levels(&[true, true, true]), vec![0..3]);
+        assert_eq!(split_levels(&[false, false, true, true]), vec![0..2, 2..4]);
+        assert_eq!(split_levels(&[false, true, false]), vec![0..1, 1..2, 2..3]);
+    }
 }
 
 #[cfg(test)]

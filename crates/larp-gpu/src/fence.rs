@@ -247,7 +247,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             // (`crate::host::late`) the signal may be behind them: they are
             // settled, which sets it.
             if crate::host::late() {
-                crate::host::settle_for_fence();
+                crate::host::settle_for_fence_value(this, value);
             }
         });
     }
