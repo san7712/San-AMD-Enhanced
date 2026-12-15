@@ -7981,6 +7981,10 @@ public class SanLauncherWindow : Window
         psi.EnvironmentVariables["LARP_EVEN_PACING"] = evenPacing ? "1" : "0";
         psi.EnvironmentVariables["LARP_COMPILE_ASYNC"] = asyncCompile ? "1" : "0";
         psi.EnvironmentVariables["LARP_SKIP_EMPTY_LISTS"] = skipEmpty ? "1" : "0";
+        psi.EnvironmentVariables["LARP_DSTORAGE_WORKERS"] = "4";
+        psi.EnvironmentVariables["LARP_JOIN_WAKE"] = "1";
+        psi.EnvironmentVariables["LARP_SEND_AS_PREPARED_MIN_WEIGHT"] = "256";
+        psi.EnvironmentVariables["LARP_SEND_AS_PREPARED_PARTS"] = "2";
         if (string.Equals(dynamicVram, "On", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_DYNAMIC_VRAM"] = "1";
         else if (string.Equals(dynamicVram, "Off", StringComparison.OrdinalIgnoreCase))
@@ -7994,7 +7998,7 @@ public class SanLauncherWindow : Window
         if (preloadThreads == "Auto") psi.EnvironmentVariables.Remove("LARP_PRELOAD_THREADS");
         else psi.EnvironmentVariables["LARP_PRELOAD_THREADS"] = preloadThreads;
 
-        if (psoWait == "0") psi.EnvironmentVariables.Remove("LARP_PIPELINE_WAIT_MS");
+        if (asyncCompile || psoWait == "0") psi.EnvironmentVariables.Remove("LARP_PIPELINE_WAIT_MS");
         else psi.EnvironmentVariables["LARP_PIPELINE_WAIT_MS"] = psoWait;
 
         if (bvhFences == "Auto") psi.EnvironmentVariables.Remove("LARP_BVH_FENCES");
@@ -8019,14 +8023,25 @@ public class SanLauncherWindow : Window
 
         StreamWriter logWriter = null;
         ManualResetEvent logStreamsDone = null;
+        System.Threading.Timer logFlushTimer = null;
         try
         {
-            logWriter = new StreamWriter(new FileStream(playLogPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false));
-            logWriter.AutoFlush = true;
+            logWriter = new StreamWriter(new FileStream(playLogPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false), 16384);
+            logWriter.AutoFlush = false;
             logStreamsDone = new ManualResetEvent(false);
             object logLock = new object();
             int openStreams = 2;
             bool logClosed = false;
+            logFlushTimer = new System.Threading.Timer(delegate
+            {
+                lock (logLock)
+                {
+                    if (!logClosed && logWriter != null)
+                    {
+                        try { logWriter.Flush(); } catch { }
+                    }
+                }
+            }, null, 250, 250);
 
             DataReceivedEventHandler onLogData = delegate(object sender, DataReceivedEventArgs e)
             {
@@ -8038,6 +8053,7 @@ public class SanLauncherWindow : Window
                         if (openStreams <= 0 && !logClosed)
                         {
                             logClosed = true;
+                            try { if (logFlushTimer != null) logFlushTimer.Dispose(); } catch { }
                             try { if (logWriter != null) { logWriter.Flush(); logWriter.Dispose(); } } catch { }
                             try { logStreamsDone.Set(); } catch { }
                         }
@@ -8061,6 +8077,17 @@ public class SanLauncherWindow : Window
                 if (exitCode != 0 && !windowClosing)
                 {
                     try { logStreamsDone.WaitOne(1000); } catch { }
+                }
+                lock (logLock)
+                {
+                    if (!logClosed && logWriter != null)
+                    {
+                        try { logWriter.Flush(); } catch { }
+                    }
+                    if (logFlushTimer != null)
+                    {
+                        try { logFlushTimer.Dispose(); } catch { }
+                    }
                 }
                 lock (activeGameLock)
                 {
@@ -8092,7 +8119,8 @@ public class SanLauncherWindow : Window
                 lock (logLock)
                 {
                     logClosed = true;
-                    try { if (logWriter != null) logWriter.Dispose(); } catch { }
+                    try { if (logFlushTimer != null) logFlushTimer.Dispose(); } catch { }
+                    try { if (logWriter != null) { logWriter.Flush(); logWriter.Dispose(); } } catch { }
                     try { logStreamsDone.Set(); } catch { }
                 }
                 MessageBox.Show("Windows did not start larp.exe.", "Launch Error", MessageBoxButton.OK, MessageBoxImage.Error);
@@ -8121,7 +8149,8 @@ public class SanLauncherWindow : Window
         }
         catch (Exception ex)
         {
-            try { if (logWriter != null) logWriter.Dispose(); } catch { }
+            try { if (logFlushTimer != null) logFlushTimer.Dispose(); } catch { }
+            try { if (logWriter != null) { logWriter.Flush(); logWriter.Dispose(); } } catch { }
             try { if (logStreamsDone != null) logStreamsDone.Set(); } catch { }
             MessageBox.Show("Failed to launch larp.exe:\n" + ex.Message, "Launch Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
