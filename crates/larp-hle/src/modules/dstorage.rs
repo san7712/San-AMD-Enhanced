@@ -458,6 +458,31 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+/// Physical-RAM worker tiers; workers run at normal priority (`THREAD_PRIORITY_NORMAL`).
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
+    parallelism.max(1).min(memory_cap(ram_gib))
+}
+
+/// The most workers started where `LARP_DSTORAGE_WORKERS` is not set.
+const DEFAULT_WORKERS_AT_MOST: usize = 4;
+
+/// The workers started where `LARP_DSTORAGE_WORKERS` is not set: what the
+/// memory allows, at most [`DEFAULT_WORKERS_AT_MOST`].
+fn default_workers(ram_gib: Option<u64>, parallelism: usize) -> usize {
+    dstorage_workers_for(ram_gib, parallelism).min(DEFAULT_WORKERS_AT_MOST)
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -484,7 +509,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let default_workers = default_workers(total_ram_gib(), parallelism);
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -1591,5 +1617,15 @@ mod queue_tests {
         drop(run_job(&scheduler, job, succeeding_execute, quiet_landed));
         assert_lane_freed(&scheduler, array, S_OK);
         release(array);
+    }
+
+    #[test]
+    fn unset_workers_are_four_at_most() {
+        assert_eq!(default_workers(Some(31), 16), 4);
+        assert_eq!(default_workers(Some(128), 32), 4);
+        assert_eq!(default_workers(Some(15), 16), 4);
+        assert_eq!(default_workers(None, 12), 4);
+        assert_eq!(default_workers(Some(32), 2), 2);
+        assert_eq!(default_workers(Some(16), 0), 1);
     }
 }

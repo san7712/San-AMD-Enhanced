@@ -1513,7 +1513,7 @@ impl HostHeap {
             }
             buffers.remove(&index)
         };
-        if was {
+        if was && !(in_heap_pass() && !pass_echo()) {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5176,5 +5176,37 @@ mod tests {
         shadow.set(64, 0);
         shadow.set(190, 0);
         assert!(shadow.bits.iter().all(|w| w.load(Ordering::Acquire) == 0));
+    }
+}
+
+thread_local! {
+    /// Whether this thread is inside the walk of slots of the pass over the
+    /// heap's buffer views (`crate::draw`), see [`HostHeap::note_buffer`].
+    static IN_HEAP_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn in_heap_pass() -> bool {
+    IN_HEAP_PASS.with(std::cell::Cell::get)
+}
+
+/// `LARP_PASS_ECHO=1`: the pass names the slots it makes for the next pass, as it did.
+fn pass_echo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PASS_ECHO").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Marks this thread as walking the pass's slots until dropped.
+pub(crate) struct HeapPassWalk;
+
+impl HeapPassWalk {
+    pub(crate) fn enter() -> Self {
+        IN_HEAP_PASS.with(|c| c.set(true));
+        Self
+    }
+}
+
+impl Drop for HeapPassWalk {
+    fn drop(&mut self) {
+        IN_HEAP_PASS.with(|c| c.set(false));
     }
 }
