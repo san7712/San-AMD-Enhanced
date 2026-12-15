@@ -290,6 +290,15 @@ pub(super) fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Res
 
 // Lanes.
 
+// The encoder can omit one or two trailing zero bytes from the normalized
+// state. See @wish131400's single-block streams (larpcity/larp#1855) and
+// @SergeAx's fast-bcpack decoder (skuza-oss/vodka#470).
+fn legal_end(x: u32) -> bool {
+    x == LOW || x == LOW >> 8 || x == LOW >> 16
+}
+
+const BAD_END: Error = Error("invalid BCPack lane end state");
+
 #[derive(Clone, Copy, Default)]
 struct Lane {
     /// Symbol bits - 1 at the full alphabet.
@@ -310,7 +319,7 @@ struct Lane {
 impl Lane {
     /// One step: take the latched byte (header, length or payload) and
     /// decode at most one symbol.
-    fn step(&mut self, t: &Tables) -> Result<(), Error> {
+    fn step(&mut self, t: &Tables, draining: bool) -> Result<(), Error> {
         if self.phase != 3 {
             let Some(b) = self.latch.take() else {
                 return Ok(());
@@ -342,14 +351,24 @@ impl Lane {
             return Ok(());
         }
         let mut x = self.x;
-        if x < LOW
+        let consumed = if x < LOW
             && let Some(b) = self.latch.take()
         {
             self.left = self.left.wrapping_sub(1);
             x = x << 8 | u32::from(b);
-        }
+            true
+        } else {
+            false
+        };
         self.need = self.left != 0 && self.latch.is_none();
-        if x > LOW {
+        if draining {
+            // The last symbol has been handed off. Finish the declared
+            // payload in feeder order, without starting another fragment.
+            if x > LOW {
+                return Err(BAD_END);
+            }
+            self.x = x;
+        } else if x > LOW {
             let freq = &t.freq[usize::from(self.model)];
             let start = &t.start[usize::from(self.model)];
             let slot = x & 0xffff;
@@ -368,16 +387,20 @@ impl Lane {
             };
             self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
             self.out = Some(sym as u8);
-        } else if self.left != 0 {
-            // At exactly 2^24 the lane neither reads nor decodes again; only a
-            // lane that has delivered its symbols may end up there.
+        } else if self.left != 0 || (consumed && x < LOW) {
+            // A short final refill spends one more cycle draining before
+            // requesting a header. Otherwise it takes another lane's byte.
             self.x = x;
         } else {
-            // The fragment ends; a byte read in this step does not reach the carried state.
             self.phase = 0;
             self.need = self.latch.is_none();
             if self.reset {
+                if !legal_end(x) {
+                    return Err(BAD_END);
+                }
                 self.x = 0;
+            } else {
+                self.x = x;
             }
         }
         Ok(())
@@ -424,22 +447,24 @@ pub(super) fn lanes(
     // Where symbol `pos` of lane 0 goes; lane j's is `per * j` further on.
     let mut at = 0;
     while pos < blocks * per {
+        let last = pos + 1 == blocks * per;
         let (mut taken, mut moved) = (0, false);
         for (j, lane) in lanes.iter_mut().enumerate() {
             let bit = 1 << j;
-            let before = taken;
             if !lane.stalled {
-                lane.step(t)?;
+                lane.step(t, last && done & bit != 0)?;
             }
             let waiting = lane.out.is_some() && done & bit != 0;
-            if lane.need && !waiting && taken < ROUND_BYTES {
-                // Past the end nothing arrives; in a valid stream only finished lanes ask there.
-                if let Some(b) = fetch(j) {
-                    lane.latch = Some(b);
-                    taken += 1;
-                }
+            if lane.need
+                && !waiting
+                && taken < ROUND_BYTES
+                && let Some(b) = fetch(j)
+            {
+                lane.latch = Some(b);
+                taken += 1;
             }
-            lane.stalled = (lane.need && before >= ROUND_BYTES) || waiting;
+            // Neither a full round nor EOF grants a missing byte.
+            lane.stalled = waiting || (lane.need && lane.latch.is_none());
             if !lane.stalled
                 && let Some(sym) = lane.out.take()
             {
@@ -448,7 +473,10 @@ pub(super) fn lanes(
                 moved = true;
             }
         }
-        if done == full {
+        if done == full && (!last || lanes.iter().all(|lane| lane.left == 0)) {
+            if last && lanes.iter().any(|lane| !legal_end(lane.x)) {
+                return Err(BAD_END);
+            }
             pos += 1;
             at += if pos.is_multiple_of(per) {
                 stride - per + 1

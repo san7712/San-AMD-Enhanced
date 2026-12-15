@@ -293,9 +293,20 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+// A pool slot is unique for the lifetime of each worker. Keeping the
+// handles in File lets the last request release Windows sharing restrictions
+// immediately, even when the worker stays parked indefinitely.
+thread_local! {
+    static READER_SLOT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 1)) };
+}
+
 struct File {
     generation: u64,
     file: std::fs::File,
+    /// Per-worker reopened handles so concurrent `read_exact_at` calls don't
+    /// serialize on Windows' kernel `FILE_OBJECT` lock (#3951).
+    slots: OnceLock<Box<[OnceLock<Option<std::fs::File>>]>>,
+    no_readers: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -307,8 +318,41 @@ impl File {
         Self {
             generation: NEXT_OPEN.fetch_add(1, Ordering::Relaxed),
             file,
+            slots: OnceLock::new(),
+            no_readers: AtomicBool::new(false),
             id,
         }
+    }
+
+    fn reader(&self) -> &std::fs::File {
+        let (slot, count) = READER_SLOT.get();
+        let slots = self
+            .slots
+            .get_or_init(|| (0..count).map(|_| OnceLock::new()).collect());
+        slots
+            .get(slot)
+            .and_then(|reader| reader.get_or_init(|| self.reopen()).as_ref())
+            .unwrap_or(&self.file)
+    }
+
+    fn reopen(&self) -> Option<std::fs::File> {
+        if self.no_readers.load(Ordering::Relaxed) {
+            return None;
+        }
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+        const GENERIC_READ: u32 = 0x8000_0000;
+        // SAFETY: `self.file` is an open handle; the reopened handle is owned by us.
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            if !self.no_readers.swap(true, Ordering::Relaxed) {
+                tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: ReOpenFile failed; using shared handle");
+            }
+            return None;
+        }
+        // SAFETY: freshly opened handle owned exclusively by this `File`.
+        Some(unsafe { std::fs::File::from_raw_handle(handle) })
     }
 }
 
@@ -521,12 +565,19 @@ fn scheduler() -> Option<&'static Scheduler> {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
+        let mut slot = 0;
         let started = (0..workers)
             .filter(|i| {
-                std::thread::Builder::new()
+                let reader = (slot, workers);
+                let ok = std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
-                    .is_ok()
+                    .spawn(move || {
+                        READER_SLOT.set(reader);
+                        work(scheduler);
+                    })
+                    .is_ok();
+                slot += usize::from(ok);
+                ok
             })
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
@@ -1417,9 +1468,9 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
+    let file = unsafe { &*request.source.cast::<Instance<File>>() }
         .state
-        .file;
+        .reader();
     io::read_exact_at(file, out, request.offset).map_err(|error| from_win32(&error))
 }
 
