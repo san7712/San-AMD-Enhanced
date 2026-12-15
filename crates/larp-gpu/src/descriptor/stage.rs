@@ -2000,7 +2000,21 @@ struct Mine {
     heap_told: u64,
 }
 
-static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
+static MINES: Mutex<Vec<Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
+
+fn reclaim_slots(slots: &mut Vec<u32>, free: &Mutex<Vec<u32>>) {
+    if !slots.is_empty() {
+        free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots.drain(..));
+    }
+}
+
+impl Drop for Mine {
+    fn drop(&mut self) {
+        if let Some(heap) = heap() {
+            reclaim_slots(&mut self.slots, &heap.free);
+        }
+    }
+}
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
@@ -2013,7 +2027,9 @@ thread_local! {
             heap: Vec::new(),
             heap_told: u64::MAX,
         }));
-        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
+        let mut mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        mines.retain(|m| m.strong_count() > 0);
+        mines.push(Arc::downgrade(&mine));
         mine
     };
 }
@@ -2324,7 +2340,11 @@ pub(crate) fn sweep() {
         drop(unindexed);
     }
     // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mines: Vec<Arc<Mutex<Mine>>> = {
+        let mut mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        mines.retain(|m| m.strong_count() > 0);
+        mines.iter().filter_map(Weak::upgrade).collect()
+    };
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
@@ -2685,4 +2705,19 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod reclaim_tests {
+    use super::reclaim_slots;
+    use std::sync::Mutex;
+
+    #[test]
+    fn unused_staging_slots_reclaimed_on_exit() {
+        let free = Mutex::new(Vec::new());
+        let mut slots = vec![10, 11, 12];
+        reclaim_slots(&mut slots, &free);
+        assert!(slots.is_empty());
+        assert_eq!(*free.lock().unwrap(), vec![10, 11, 12]);
+    }
 }
