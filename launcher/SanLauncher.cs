@@ -9000,6 +9000,28 @@ public class SanLauncherWindow : Window
         catch { return ""; }
     }
 
+    private static string ReadLatestCrashEntry(string path)
+    {
+        if (!File.Exists(path)) return "";
+        try
+        {
+            List<string> currentEntry = new List<string>();
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+            {
+                string line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    if (line.StartsWith("unix time ", StringComparison.OrdinalIgnoreCase))
+                        currentEntry.Clear();
+                    currentEntry.Add(line);
+                }
+            }
+            return string.Join(Environment.NewLine, currentEntry);
+        }
+        catch { return ""; }
+    }
+
     private void AnalyzeCrashLogs(int exitCode, out string summary, out string fixLabel, out Action fixAction, out string logExcerpt, out string rawLogPath)
     {
         string dataSaveDir = System.IO.Path.Combine(baseDir, "data", "7952987A");
@@ -9010,7 +9032,7 @@ public class SanLauncherWindow : Window
         string binPlayLog = System.IO.Path.Combine(baseDir, "bin", "play.log");
         string activePlayLog = File.Exists(logsPlayLog) ? logsPlayLog : (File.Exists(rootPlayLog) ? rootPlayLog : binPlayLog);
 
-        string crashTail = ReadTailText(crashesLog, 140);
+        string crashTail = ReadLatestCrashEntry(crashesLog);
         string stallTail = ReadTailText(stallsLog, 60);
         string playTail = ReadTailText(activePlayLog, 120);
 
@@ -9019,7 +9041,7 @@ public class SanLauncherWindow : Window
         StringBuilder excerpt = new StringBuilder();
         if (!string.IsNullOrEmpty(crashTail))
         {
-            excerpt.AppendLine("=== crashes.log (tail) ===");
+            excerpt.AppendLine("=== crashes.log (latest entry) ===");
             excerpt.AppendLine(crashTail);
         }
         if (!string.IsNullOrEmpty(stallTail))
@@ -9036,7 +9058,8 @@ public class SanLauncherWindow : Window
         }
         logExcerpt = excerpt.Length > 0 ? excerpt.ToString() : "No crashes.log, stalls.log, or play.log entries found in data\\7952987A\\ yet.";
 
-        string combined = (crashTail + "\n" + stallTail + "\n" + playTail + "\n" +
+        string diagSource = !string.IsNullOrEmpty(crashTail) ? crashTail : (stallTail + "\n" + playTail);
+        string combined = (diagSource + "\n" +
             exitCode.ToString(CultureInfo.InvariantCulture) + "\n" +
             unchecked((uint)exitCode).ToString("X8", CultureInfo.InvariantCulture)).ToLowerInvariant();
         fixLabel = null;
@@ -9085,6 +9108,25 @@ public class SanLauncherWindow : Window
                 ClearShaderAndPipelineCachesOnly();
                 File.WriteAllText(System.IO.Path.Combine(baseDir, "cache", "build_version.txt"), ComputeLarpCacheStamp(), new UTF8Encoding(false));
                 MessageBox.Show("Cleared compiled shader and pipeline caches safely. Also disable third-party overlays before relaunching.", "Cache Cleared", MessageBoxButton.OK, MessageBoxImage.Information);
+            };
+        }
+        else if ((combined.Contains("c0000005") || combined.Contains("-1073741819") || combined.Contains("access_violation")) &&
+                 (combined.Contains("larp-image-") || (!combined.Contains("amdxc64") && !combined.Contains("blob refused") && !combined.Contains("damaged blob"))))
+        {
+            Match frame0Match = Regex.Match(crashTail, @"^\s*#0\s+([^\r\n]+)", RegexOptions.Multiline);
+            Match atMatch = Regex.Match(crashTail, @"(larp-image-[^\s]+\.dll\+0x[0-9a-fA-F]+)", RegexOptions.IgnoreCase);
+            Match opMatch = Regex.Match(crashTail, @"\((read|write|execute)\s+0x[0-9a-fA-F]+[^)]*\)", RegexOptions.IgnoreCase);
+            string frame0 = frame0Match.Success ? frame0Match.Groups[1].Value.Trim() : (atMatch.Success ? atMatch.Groups[1].Value : "unknown offset");
+            string opDetail = opMatch.Success ? " (" + opMatch.Value.Trim('(', ')') + ")" : "";
+            summary = "Access Violation (0xC0000005) at #0 " + frame0 + opDetail + ".\n" +
+                      "A read/write access violation occurred in title code. Verify Windows Virtual Memory / Pagefile (24–32 GB recommended), and if this occurred right after updating, clear compiled shaders and re-run Warm Up Shaders & Pipelines in Setup.";
+            fixLabel = "Clear Shader Cache & Open Setup";
+            fixAction = delegate
+            {
+                ClearShaderAndPipelineCachesOnly();
+                File.WriteAllText(System.IO.Path.Combine(baseDir, "cache", "build_version.txt"), ComputeLarpCacheStamp(), new UTF8Encoding(false));
+                SwitchTab("Setup");
+                MessageBox.Show("Cleared compiled shader and pipeline caches safely (saves & DirectStorage cache kept). Re-run Warm Up Shaders & Pipelines in Setup, and check Windows Virtual Memory if the issue persists.", "Ready for Warmup", MessageBoxButton.OK, MessageBoxImage.Information);
             };
         }
         else if (combined.Contains("amdxc64") || combined.Contains("c0000005") || combined.Contains("-1073741819") || combined.Contains("access_violation") || combined.Contains("blob refused") || combined.Contains("damaged blob"))
