@@ -5,7 +5,6 @@
 use std::sync::OnceLock;
 
 #[inline]
-#[inline]
 fn flag_on(val: Option<&std::ffi::OsStr>) -> bool {
     val.is_none_or(|v| {
         let s = v.to_string_lossy();

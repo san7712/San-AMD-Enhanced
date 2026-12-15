@@ -3,6 +3,21 @@
 Changes of this fork (`san7712/San-AMD-Enhanced`, upstream `llama-spec/larp-amd-enhanced` / `iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.4.2] - 2026-12-15
+
+### Added
+- **Unordered Copy-Queue Uploads (`LARP_PIECES_COPY_UNORDERED`):** Skips redundant queue-order waits for `CopyClass::Heap` piece uploads.
+- **Dedicated High-Priority `PresentQueue` (`LARP_PRESENT_QUEUE`):** Presents swap-chain frames on a dedicated high-priority direct queue with GPU fence bracketing (automatic fallback to graphics queue for XeSS/DLSS FG).
+- **Windows 11 `IoRing` Async DirectStorage (`LARP_IORING`):** Per-worker `IoRing` async reads with transparent `OVERLAPPED` fallback.
+- **Console Core-Split & Present Pacing:** Opt-in 8-core console split (`LARP_CORES=console`) and present-level pacing (`LARP_PRESENT_PACING`).
+
+### Changed
+- **`AllocCache` & `mips_send` Hot-Path Trim:** Cached `GetResourceAllocationInfo` queries (including 4 KiB small-resource probes) in `texheap.rs` and trimmed `mips_send` overhead.
+- **`VICBLOB2` Packed LZ4 PSO Cache & `LARP_PIPELINE_HOLD=all`:** Backward-compatible LZ4-compressed `VICBLOB2` pipeline cache alongside `LARP_PIPELINE_HOLD=all` default.
+
+### Fixed
+- **Upstream Stability Fixes (#726, #727):** Fixed descriptor-slot recycle race (#726) and atomic small-placed-copy budget reservation (`reserve_placement`, #727).
+
 ## [1.4.0] - 2026-12-14
 
 ### Added
