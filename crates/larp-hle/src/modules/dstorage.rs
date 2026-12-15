@@ -418,6 +418,8 @@ struct Lanes {
     clock: [u64; 4],
     now: u64,
     lane_now: [u64; 4],
+    /// Threads currently waiting on `Scheduler::finished` (`queue` full / `close_lane`).
+    finished_waiters: usize,
 }
 
 /// A queue's requests in the scheduler.
@@ -503,6 +505,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; 4],
                     now: 0,
                     lane_now: [0; 4],
+                    finished_waiters: 0,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -568,7 +571,54 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         lanes = run_job(scheduler, job, execute, larp_gpu::mips::landed);
+        // The read is finished and published; before the next one a worker
+        // leaves the processors to draw-list work while a title submission
+        // waits (`LARP_DSTORAGE_YIELD_MS`, off by default).
+        if yield_cap_ms() != 0 && larp_gpu::submitting() {
+            drop(lanes);
+            yield_to_translators();
+            lanes = scheduler.lock();
+        }
     }
+}
+
+/// `LARP_DSTORAGE_YIELD_MS=N` (AMD card only; unset or 0: off): after each
+/// read, a decompression worker waits (in 0.25 ms steps, at most N ms, 20 at
+/// most) while a submission of the title is active, so background reads do
+/// not starve list recording/submission on CPU-bound AMD systems. Reads are
+/// only delayed, never dropped or reordered.
+fn yield_cap_ms() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        if !larp_gpu::is_amd() {
+            return 0;
+        }
+        let ms = yield_ms_for(std::env::var("LARP_DSTORAGE_YIELD_MS").ok().as_deref());
+        if ms != 0 {
+            tracing::info!(ms, "dstorage: workers yield while a submission waits (LARP_DSTORAGE_YIELD_MS)");
+        }
+        ms
+    })
+}
+
+fn yield_ms_for(asked: Option<&str>) -> u64 {
+    asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(20)
+}
+
+fn yield_to_translators() {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(yield_cap_ms());
+    while larp_gpu::submitting() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_micros(250));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn should_read_the_yield_switch() {
+    assert_eq!(yield_ms_for(None), 0);
+    assert_eq!(yield_ms_for(Some("no")), 0);
+    assert_eq!(yield_ms_for(Some(" 4 ")), 4);
+    assert_eq!(yield_ms_for(Some("500")), 20);
 }
 
 /// Runs one started job to its finish: the request, the mip landing, then `finish`.
@@ -605,7 +655,9 @@ fn run_job<'a>(
     if std::mem::take(&mut lanes.starved) {
         scheduler.work.notify_all();
     }
-    scheduler.finished.notify_all();
+    if lanes.finished_waiters > 0 {
+        scheduler.finished.notify_all();
+    }
     lanes
 }
 
@@ -833,13 +885,17 @@ fn close_lane(id: u64) {
     }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
     }
     lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
+    if lanes.finished_waiters > 0 {
+        scheduler.finished.notify_all();
+    }
     drop(lanes);
     drop(dropped_requests);
 }
@@ -1057,10 +1113,12 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
+        lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {

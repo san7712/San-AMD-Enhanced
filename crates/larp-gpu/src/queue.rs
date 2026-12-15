@@ -686,12 +686,35 @@ extern "system" fn release(this: This) -> u32 {
     count
 }
 
+static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a title command-list submission (`execute`) is currently active.
+pub(crate) fn submitting() -> bool {
+    SUBMITTING.load(Ordering::Relaxed) != 0
+}
+
+struct SubmitGuard;
+
+impl SubmitGuard {
+    fn enter() -> Self {
+        SUBMITTING.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for SubmitGuard {
+    fn drop(&mut self) {
+        SUBMITTING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    let _submitting = SubmitGuard::enter();
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.

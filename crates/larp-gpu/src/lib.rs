@@ -149,6 +149,16 @@ pub use host::{
     alt_enter, ask_borderless, borderless_status, on_background_thread, on_every_report, on_failure, on_frame_thread,
     on_report, set_frame_threads,
 };
+
+/// Whether the host GPU adapter is an AMD device (`VendorId == 0x1002`).
+pub fn is_amd() -> bool {
+    host::host().is_some_and(|h| h.is_amd())
+}
+
+/// Whether a title command-list submission is currently in progress.
+pub fn submitting() -> bool {
+    queue::submitting()
+}
 pub use hud_layout::{ask_placement as ask_hud_placement, ask_scale as ask_hud_scale};
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use pipeline::{ask_depth_of_field, depth_of_field_kept};
