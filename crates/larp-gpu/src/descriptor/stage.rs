@@ -2001,6 +2001,7 @@ struct Mine {
 }
 
 static MINES: Mutex<Vec<Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
+static MINE_DROPPED: AtomicBool = AtomicBool::new(false);
 
 fn reclaim_slots(slots: &mut Vec<u32>, free: &Mutex<Vec<u32>>) {
     if !slots.is_empty() {
@@ -2013,6 +2014,7 @@ impl Drop for Mine {
         if let Some(heap) = heap() {
             reclaim_slots(&mut self.slots, &heap.free);
         }
+        MINE_DROPPED.store(true, Release);
     }
 }
 
@@ -2339,16 +2341,19 @@ pub(crate) fn sweep() {
         retire_all(gone.into_iter().map(Ended::Kept));
         drop(unindexed);
     }
-    // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = {
-        let mut mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
-        mines.retain(|m| m.strong_count() > 0);
-        mines.iter().filter_map(Weak::upgrade).collect()
-    };
-    for mine in mines {
-        let Ok(mut mine) = mine.try_lock() else { continue };
-        if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
-            mine.next_set(frame);
+    // Threads that exited or make views of per-frame memory no more: prune dead
+    // entries and end stale sets only when a thread actually dropped a Mine.
+    if MINE_DROPPED.load(Relaxed) && MINE_DROPPED.swap(false, AcqRel) {
+        let mines: Vec<Arc<Mutex<Mine>>> = {
+            let mut mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
+            mines.retain(|m| m.strong_count() > 0);
+            mines.iter().filter_map(Weak::upgrade).collect()
+        };
+        for mine in mines {
+            let Ok(mut mine) = mine.try_lock() else { continue };
+            if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
+                mine.next_set(frame);
+            }
         }
     }
 }
