@@ -70,6 +70,8 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 static INTERVAL_US: AtomicU64 = AtomicU64::new(0);
 /// When the last frame began, for even pacing ([`even_pacing`]).
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+/// When the last non-FG frame finished presenting, to prevent catch-up snaps before `Present(0)`.
+static LAST_PRESENT: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// `LARP_EVEN_PACING=1`: frames begin at least one interval apart, never
 /// sooner to catch up (see [`wait`]). On by default (`0`/`false`/`off` disables).
@@ -172,6 +174,49 @@ fn clock_interval() -> Duration {
     clock().as_ref().map_or(SIXTIETH, |c| c.interval)
 }
 
+fn present_wait_from(last: Option<Instant>, now: Instant, interval: Duration) -> Duration {
+    last.map_or(Duration::ZERO, |prev| (prev + interval).saturating_duration_since(now))
+}
+
+fn next_present_anchor(last: Option<Instant>, now: Instant, interval: Duration) -> Instant {
+    let target = last.map_or(now, |prev| prev + interval);
+    if now.saturating_duration_since(target) < Duration::from_millis(1) {
+        target
+    } else {
+        now
+    }
+}
+
+/// Enforces at least `clock_interval()` since the last non-FG `Present` when even pacing is on.
+pub(crate) fn pace_before_present() {
+    if !even_pacing() {
+        return;
+    }
+    let interval = clock_interval();
+    if interval.is_zero() {
+        return;
+    }
+    let wait = {
+        let last = *LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
+        present_wait_from(last, Instant::now(), interval)
+    };
+    sleep_then_spin(wait);
+}
+
+/// Records completion of a non-FG `Present` for [`pace_before_present`].
+pub(crate) fn note_presented() {
+    if !even_pacing() {
+        return;
+    }
+    let interval = clock_interval();
+    if interval.is_zero() {
+        return;
+    }
+    let now = Instant::now();
+    let mut last = LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
+    *last = Some(next_present_anchor(*last, now, interval));
+}
+
 /// Device method: events are scheduled at every tick.
 pub(crate) extern "system" fn schedule(
     _: This,
@@ -243,12 +288,13 @@ pub(crate) extern "system" fn wait(
     } else {
         crate::framewaits::Call::EventWait
     });
+    let interval = clock_interval();
     // A blocking wait for an event that has happened since the last wait
     // for it ended (a frame took longer than a tick) ends at once, on the
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    let even = origin && even_pacing() && limit >= clock_interval();
+    let even = origin && even_pacing() && limit >= interval;
     if even {
         // Even pacing (`LARP_EVEN_PACING=1`): a frame begins one interval after the last one
         // began, or at once if it is late, but never sooner. On the grid a late frame is
@@ -256,7 +302,7 @@ pub(crate) extern "system" fn wait(
         // 33 ms cap), which frame generation shows as a judder.
         let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        wait = begun.map_or(Duration::ZERO, |b| (b + clock_interval()).saturating_duration_since(now));
+        wait = begun.map_or(Duration::ZERO, |b| (b + interval).saturating_duration_since(now));
     } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -275,7 +321,7 @@ pub(crate) extern "system" fn wait(
             // microseconds over do not add up), moved to now when late.
             let now = Instant::now();
             let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-            let target = begun.map_or(now, |b| b + clock_interval());
+            let target = begun.map_or(now, |b| b + interval);
             *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
         }
         S_OK
@@ -347,5 +393,23 @@ mod tests {
 
         apply_live_fps(None);
         FRAME.store(saved_frame, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn present_floor_prevents_catch_up_snap_after_late_frame() {
+        let interval = Duration::from_micros(33_333);
+        let t0 = Instant::now();
+        let anchor0 = next_present_anchor(None, t0, interval);
+        assert_eq!(anchor0, t0);
+
+        // Late frame arrives at +45 ms (>1 ms past target +33.333 ms): anchor resets to now.
+        let t1_late = t0 + Duration::from_millis(45);
+        let anchor1 = next_present_anchor(Some(anchor0), t1_late, interval);
+        assert_eq!(anchor1, t1_late);
+
+        // Next frame finishes quickly, 10.7 ms later: floor enforces the remaining 22.633 ms.
+        let t2_early = t1_late + Duration::from_micros(10_700);
+        let wait = present_wait_from(Some(anchor1), t2_early, interval);
+        assert_eq!(wait, interval - Duration::from_micros(10_700));
     }
 }

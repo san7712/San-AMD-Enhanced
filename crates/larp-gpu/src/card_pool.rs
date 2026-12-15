@@ -94,7 +94,9 @@ impl Pool {
 
     /// Drops empty blocks beyond `keep_empty` and remaps `live` block indices.
     fn trim_empty(&mut self, keep_empty: usize) -> Vec<ID3D12Heap> {
-        self.reclaim();
+        if self.reclaimed.is_none_or(|t| t.elapsed() >= RECLAIM_EVERY) {
+            self.reclaim();
+        }
         let mut kept_empty = 0usize;
         let mut remap = vec![usize::MAX; self.blocks.len()];
         let mut new_blocks = Vec::with_capacity(self.blocks.len());

@@ -642,8 +642,20 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
     });
 }
 
+fn log_every_5s() -> (bool, bool) {
+    static OPT_IN: OnceLock<bool> = OnceLock::new();
+    let opt_in = *OPT_IN.get_or_init(|| {
+        std::env::var("LARP_SENDPREP_LOG").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+    });
+    (opt_in, opt_in || tracing::enabled!(tracing::Level::DEBUG))
+}
+
 /// The interval's line every 5 s; called at each call with the switch on.
 fn line_due() {
+    let (_, enabled) = log_every_5s();
+    if !enabled {
+        return;
+    }
     static LINE_MS: AtomicU64 = AtomicU64::new(0);
     static SHOWN: Mutex<([u64; N], u64, u64)> = Mutex::new(([0; N], 0, 0));
     let now = super::now_ms();
@@ -668,7 +680,8 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
     let per = |n: u64| n as f64 / frames;
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let outside = if d[SUBMITS] == 0 { 0.0 } else { d[OUTSIDE_US] as f64 / 1e3 / d[SUBMITS] as f64 };
-    tracing::info!(
+    let (opt_in, _) = log_every_5s();
+    let msg = format!(
         "send as prepared (LARP_SEND_AS_PREPARED={}) {when}: frames={frames:.0} calls={} split_calls={} small_calls={} \
          groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
          outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
@@ -702,6 +715,11 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[ORDER_BAD],
         d[DEP_UNSENT],
     );
+    if opt_in {
+        tracing::info!("{msg}");
+    } else {
+        tracing::debug!("{msg}");
+    }
 }
 
 #[cfg(test)]

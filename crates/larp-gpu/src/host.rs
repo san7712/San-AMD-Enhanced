@@ -996,7 +996,8 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 }
 
 /// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory).
+/// names any more (copies of windows of title memory) on a background
+/// worker so `submitted.lock()` never stalls on COM refcount or pool walks.
 fn sweep() {
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
@@ -1011,21 +1012,33 @@ fn sweep() {
     {
         return;
     }
-    crate::pipeline::save_lists_soon();
-    reclaim_idle_aux_lists();
-    trim_spare();
-    let avail = available_physical_ram();
-    crate::allocators::trim_free(if avail.is_some_and(|a| a < (2 << 30)) {
-        8
-    } else if avail.is_some_and(|a| a < (4 << 30)) {
-        16
-    } else {
-        32
+    static TX: OnceLock<std::sync::mpsc::SyncSender<()>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let _ = std::thread::Builder::new()
+            .name("larp-sweep".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    crate::pipeline::save_lists_soon();
+                    reclaim_idle_aux_lists();
+                    trim_spare();
+                    let avail = available_physical_ram();
+                    crate::allocators::trim_free(if avail.is_some_and(|a| a < (2 << 30)) {
+                        8
+                    } else if avail.is_some_and(|a| a < (4 << 30)) {
+                        16
+                    } else {
+                        32
+                    });
+                    crate::shadow::let_go_idle();
+                    crate::rt::prune_live();
+                    crate::card_pool::trim(2);
+                    crate::copyslab::warm();
+                }
+            });
+        tx
     });
-    crate::shadow::let_go_idle();
-    crate::rt::prune_live();
-    crate::card_pool::trim(2);
-    crate::copyslab::warm();
+    let _ = tx.try_send(());
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -14339,15 +14352,13 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-fn resolve_swap_buffers(override_count: Option<u32>, fg_enabled: bool) -> u32 {
-    override_count.unwrap_or(if fg_enabled { 3 } else { 2 })
+fn resolve_swap_buffers(override_count: Option<u32>, _fg_enabled: bool) -> u32 {
+    override_count.unwrap_or(3)
 }
 
-/// The swap chain's buffers: 2 when frame generation is off, 3 when frame
-/// generation is enabled, or what `LARP_SWAP_BUFFERS` asks (2 to 4). With
-/// frame generation two pictures or more are presented to each of the
-/// title's, and with two buffers a present of ours waited for a buffer to
-/// come free (`crate::dlssfg`).
+/// The swap chain's buffers: 3 by default (or what `LARP_SWAP_BUFFERS`
+/// asks, 2 to 4). Triple buffering avoids waiting on a back buffer to
+/// come free across both non-FG and frame-generation paths.
 fn buffers() -> u32 {
     static EXPLICIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let override_count = *EXPLICIT.get_or_init(|| {
@@ -14415,7 +14426,6 @@ struct Presenter {
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
-    meter: Meter,
 }
 
 impl Drop for Presenter {
@@ -14536,6 +14546,48 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+}
+
+enum MeterLog {
+    Second {
+        secs: f64,
+        fps: f64,
+        gpu: f64,
+        draws: f64,
+    },
+    MemoryLine,
+}
+
+fn meter_log(msg: MeterLog) {
+    static TX: OnceLock<std::sync::mpsc::SyncSender<MeterLog>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<MeterLog>(8);
+        let _ = std::thread::Builder::new()
+            .name("larp-meter-log".into())
+            .spawn(move || {
+                while let Ok(item) = rx.recv() {
+                    match item {
+                        MeterLog::Second { secs, fps, gpu, draws } => {
+                            let _ = crate::cardmem::figures();
+                            crate::hostmem::second();
+                            crate::sessionwatch::second(secs, fps, gpu, draws);
+                        }
+                        MeterLog::MemoryLine => {
+                            crate::cardzones::report();
+                            crate::shadow::memory_line();
+                        }
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send(msg);
+}
+
+fn meter_frame(hwnd: HWND) {
+    static METER: Mutex<Option<Meter>> = Mutex::new(None);
+    let mut guard = METER.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(Meter::new).frame(hwnd);
 }
 
 impl Meter {
@@ -14714,9 +14766,12 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb, cpu);
-        let _ = crate::cardmem::figures();
-        crate::hostmem::second();
-        crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
+        meter_log(MeterLog::Second {
+            secs: elapsed.as_secs_f64(),
+            fps,
+            gpu,
+            draws,
+        });
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -14886,8 +14941,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
-            crate::cardzones::report();
-            crate::shadow::memory_line();
+            meter_log(MeterLog::MemoryLine);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -15091,7 +15145,9 @@ impl Host {
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
-            p.meter.frame(p.hwnd);
+            let hwnd = p.hwnd;
+            drop(presenter);
+            meter_frame(hwnd);
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -15219,6 +15275,10 @@ impl Host {
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
+                let non_fg = !crate::dlssfg::active_or_asked() && !crate::xefg::presents();
+                if non_fg {
+                    crate::frame::pace_before_present();
+                }
                 let called = std::time::Instant::now();
                 crate::xefg::before_present();
                 if !crate::xefg::presents() {
@@ -15229,12 +15289,17 @@ impl Host {
                     }
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
+                if non_fg {
+                    crate::frame::note_presented();
+                }
                 crate::xefg::after_present();
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
+            let hwnd = p.hwnd;
+            drop(presenter);
+            meter_frame(hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -15391,7 +15456,6 @@ impl Host {
                 copy,
                 ahead: Vec::new(),
                 hwnd,
-                meter: Meter::new(),
             })
         }
     }
@@ -16402,8 +16466,8 @@ fn pump() {
 
 #[cfg(test)]
 #[test]
-fn swap_buffers_default_to_two_without_fg_and_three_with_fg() {
-    assert_eq!(resolve_swap_buffers(None, false), 2);
+fn swap_buffers_default_to_three_with_or_without_fg() {
+    assert_eq!(resolve_swap_buffers(None, false), 3);
     assert_eq!(resolve_swap_buffers(None, true), 3);
     assert_eq!(resolve_swap_buffers(Some(4), false), 4);
     assert_eq!(resolve_swap_buffers(Some(2), true), 2);
