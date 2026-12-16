@@ -14928,6 +14928,7 @@ enum MeterLog {
 }
 
 fn meter_log(msg: MeterLog) {
+    crate::hybrid::start();
     static TX: OnceLock<std::sync::mpsc::SyncSender<MeterLog>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<MeterLog>(8);
@@ -16530,20 +16531,7 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        let supported = *SUPPORTED.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
-        });
-        if !supported {
+        if !crate::gpu_upload::on(&self.device) {
             return None;
         }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };

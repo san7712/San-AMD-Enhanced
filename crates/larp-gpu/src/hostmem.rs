@@ -529,12 +529,20 @@ mod tests {
             free: [32 << 20, 16 << 20],
             streamed_free: 32 << 20,
         };
-        let d3d12ma = Some([[256 << 20, 12 << 20, 64 << 20], [128 << 20, 0, 0], [0, 0, 0]]);
+        let d3d12ma = Some([
+            [256 << 20, 12 << 20, 64 << 20],
+            [128 << 20, 0, 0],
+            [0, 0, 0],
+            [32 << 20, 4 << 20, 8 << 20],
+            [64 << 20, 8 << 20, 16 << 20],
+        ]);
         let pc = [("upload", [128 << 20, 8 << 20, 0])];
         let text = census_summary(&account, d3d12ma, &pc);
         assert!(text.contains("streamed textures 512/0"), "{text}");
         assert!(text.contains("upload, staging 0/64"), "{text}");
         assert!(text.contains("tex [256/12/64]"), "{text}");
+        assert!(text.contains("tex1m [32/4/8]"), "{text}");
+        assert!(text.contains("tex4m [64/8/16]"), "{text}");
         assert!(text.contains("upload [128/8/0]"), "{text}");
     }
 }

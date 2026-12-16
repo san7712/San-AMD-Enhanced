@@ -403,6 +403,16 @@ static METHODS: Methods = Methods { query: Piece::query, add_ref: Piece::add_ref
 /// The key of a [`Piece`] in a buffer's private data.
 const KEY: GUID = GUID::from_u128(0x8f3a_2c51_6d0b_4e7a_9c14_5b2e_71d8_a6f3);
 
+/// Returns true when `object` is a buffer placed inside a [`crate::heaps`] pool.
+pub(crate) fn is_piece(object: &ID3D12Object) -> bool {
+    let mut size = 0u32;
+    // SAFETY: plain private-data size probe on a live D3D12 object.
+    let result = unsafe { object.GetPrivateData(&KEY, &mut size, None) };
+    size != 0
+        && (result.is_ok()
+            || result.is_err_and(|e| e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA))
+}
+
 impl Piece {
     unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
         if out.is_null() {

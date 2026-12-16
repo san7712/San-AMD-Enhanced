@@ -92,6 +92,10 @@ pub(crate) fn class(pool: Pool) -> Class {
 /// The budget the launch asked for, in bytes; 0: the system's.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn requested() -> u64 {
+    ASKED.load(Relaxed)
+}
+
 /// The launch names a budget of the card's memory (`larp run
 /// --card-budget`), in bytes: it takes the place of the system's where it
 /// is lower. Call before the title runs.
@@ -155,6 +159,23 @@ impl Figures {
     /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+    }
+
+    /// Bytes over the target including reserve, used as a give-back target.
+    pub(crate) fn kept_asked(&self) -> u64 {
+        self.used.saturating_add(self.reserve()).saturating_sub(self.target())
+    }
+
+    /// Hysteresis-filtered pressure check against target (`was` stays sticky within `reserve`).
+    pub(crate) fn pressed(&self, was: bool) -> bool {
+        let target = self.target();
+        if self.used > target {
+            true
+        } else if self.used.saturating_add(self.reserve()) < target {
+            false
+        } else {
+            was
+        }
     }
 }
 
@@ -546,6 +567,105 @@ pub(crate) fn may_place_cap(budget: u64) -> u64 {
     } else {
         (budget / 10) * 8
     }
+}
+
+pub(crate) fn room_short(bytes: u64) -> bool {
+    figures().is_some_and(|f| {
+        let limit = may_place_cap(f.budget).min(f.target());
+        f.used
+            .saturating_add(PLACED_SINCE.load(Relaxed))
+            .saturating_add(bytes)
+            > limit
+    })
+}
+
+pub(crate) fn ahead_pressed() -> bool {
+    figures().is_some_and(|f| f.used > f.target())
+}
+
+pub(crate) const CAP_UNDER: u64 = 10_240 << 20;
+pub(crate) const GRAIN_BLOCKS: [u64; 5] = [32 << 20, 32 << 20, 8 << 20, 8 << 20, 16 << 20];
+pub(crate) const WASTE_SLACK: u64 = 64 << 20;
+
+/// Returns `[tex, rt, tex4k, tex1m, tex4m]` pool block sizes.
+pub(crate) fn pool_blocks(block: u64, small_grain: bool) -> [u64; 5] {
+    if small_grain {
+        GRAIN_BLOCKS
+    } else {
+        [block, block, 8 << 20, 16 << 20, 32 << 20]
+    }
+}
+
+pub(crate) fn small_grain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let rule = std::env::var("LARP_CARD_SMALL_GRAIN").ok();
+    let on = match rule.as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => match figures() {
+            Some(f) => f.budget > 0 && f.budget < CAP_UNDER,
+            None => return false,
+        },
+    };
+    *ON.get_or_init(|| {
+        tracing::info!(
+            on,
+            under_mb = CAP_UNDER >> 20,
+            "card memory: 5-pool small-grain waste bound (LARP_CARD_SMALL_GRAIN)"
+        );
+        on
+    })
+}
+
+pub(crate) fn waste_ok(held: u64, live: u64, block: u64) -> bool {
+    held.saturating_add(block) <= live.saturating_mul(2).saturating_add(WASTE_SLACK)
+}
+
+static GRAIN_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) extern "C" fn waste_bound(held: u64, live: u64, block: u64) -> i32 {
+    let ok = waste_ok(held, live, block);
+    if !ok {
+        GRAIN_REFUSED.fetch_add(1, Relaxed);
+    }
+    i32::from(ok)
+}
+
+fn vram_full_pct() -> u64 {
+    static PCT: OnceLock<u64> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("LARP_VRAM_FULL_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| (70..=99).contains(v))
+            .unwrap_or(92)
+    })
+}
+
+pub(crate) fn pressure_over(f: &Figures) -> bool {
+    f.budget > 0 && f.used > f.budget
+}
+
+pub(crate) fn pressure_giving(f: &Figures) -> bool {
+    if f.budget == 0 {
+        return false;
+    }
+    let pct_line = ((u128::from(f.budget) * u128::from(vram_full_pct())) / 100) as u64;
+    f.used >= pct_line || f.used > f.budget
+}
+
+pub(crate) fn pressure_give_goal(f: &Figures) -> u64 {
+    let kept = crate::mips::kept_bytes();
+    let demand = f.used.saturating_sub(kept);
+    let pct_line = ((u128::from(f.budget) * u128::from(vram_full_pct())) / 100) as u64;
+    let mut goal = demand.saturating_sub(pct_line);
+    if f.used > f.budget {
+        goal = goal.max(f.used.saturating_sub(f.target()));
+    }
+    goal
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's

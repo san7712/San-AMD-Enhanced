@@ -48,8 +48,17 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
+mod ahead;
+
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        blocks: *const u64,
+        low: i32,
+        bound: Option<extern "C" fn(u64, u64, u64) -> i32>,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -68,6 +77,16 @@ unsafe extern "C" {
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
     fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64, max_release: u64) -> i32;
+    fn larp_d3d12ma_pool(
+        heaps: *mut c_void,
+        at: i32,
+        block: *mut u64,
+        held: *mut u64,
+        taken: *mut u64,
+        ahead: *mut i32,
+    );
+    fn larp_d3d12ma_make_ahead(heaps: *mut c_void, at: i32, made: *mut i32) -> HRESULT;
+    fn larp_d3d12ma_drop_ahead(heaps: *mut c_void, at: i32) -> i32;
     fn larp_d3d12ma_pool_stats(
         heaps: *mut c_void,
         pool_count: u32,
@@ -77,9 +96,9 @@ unsafe extern "C" {
     );
 }
 
-/// Active D3D12MA pool count matching `shim.cpp`'s 3-pool layout (expandable to Wave 3's 5 pools).
-pub(crate) const POOL_COUNT: usize = 3;
-pub(crate) const POOL_NAMES: [&str; POOL_COUNT] = ["tex", "rt", "tex4k"];
+/// Active D3D12MA pool count matching `shim.cpp`'s 5-pool layout.
+pub(crate) const POOL_COUNT: usize = 5;
+pub(crate) const POOL_NAMES: [&str; POOL_COUNT] = ["tex", "rt", "tex4k", "tex1m", "tex4m"];
 /// Per-pool `[capacity, holes, spare]` in bytes.
 pub(crate) type PoolStats = [u64; 3];
 const POOL_STATS_INTERVAL_MS: u64 = 5_000;
@@ -99,6 +118,16 @@ pub(crate) const BLOCK_TIGHT: u64 = 32 << 20;
 const BLOCK_TIGHT_UNDER: u64 = 9 << 30;
 
 static BLOCK_SIZE: OnceLock<u64> = OnceLock::new();
+static BLOCKS: OnceLock<[u64; POOL_COUNT]> = OnceLock::new();
+
+fn streamed_low() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_STREAMED_LOW").as_deref().map(str::trim) != Ok("0");
+        tracing::info!(on, "streamed textures' pools: LOW residency priority on non-RT/DS pools (LARP_STREAMED_LOW)");
+        on
+    })
+}
 
 /// Chooses the pool heap block size (`32 MiB` when `0 < budget < 9 GiB`,
 /// otherwise `64 MiB`).
@@ -179,6 +208,10 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
         choose_block_size(budget)
     });
+    let grain = crate::cardmem::small_grain();
+    let blocks = *BLOCKS.get_or_init(|| crate::cardmem::pool_blocks(block, grain));
+    let bound = grain.then_some(crate::cardmem::waste_bound as extern "C" fn(u64, u64, u64) -> i32);
+    let low = i32::from(streamed_low()) | (i32::from(crate::residency::enabled()) << 1);
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -188,7 +221,15 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+                    larp_d3d12ma_create(
+                        host.device.as_raw(),
+                        adapter.as_raw(),
+                        blocks.as_ptr(),
+                        low,
+                        bound,
+                        &mut allocator,
+                    )
+                    .ok()?;
                     let mut state = SPARE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.apply_initial(allocator, |alloc, desired| {
                         larp_d3d12ma_spares(alloc, desired as u64, MAX_SHED_PER_TICK) != 0
@@ -198,10 +239,15 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             };
             match made {
                 Ok(allocator) => {
+                    ahead::start();
                     tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        block >> 20
+                        "placed textures: 5 D3D12MA pools (tex {} MB, rt {} MB, tex4k {} MB, tex1m {} MB, tex4m {} MB; small_grain={})",
+                        blocks[0] >> 20,
+                        blocks[1] >> 20,
+                        blocks[2] >> 20,
+                        blocks[3] >> 20,
+                        blocks[4] >> 20,
+                        grain
                     );
                     Some(allocator)
                 }
@@ -391,6 +437,13 @@ pub(crate) fn texture(
         });
         return None;
     }
+    let pool = ((how >> 6) & 7) as usize;
+    if how & 16 != 0 || (how & 3) == 2 {
+        ahead::made_placing(pool);
+    }
+    if how & 32 != 0 {
+        ahead::taken(pool);
+    }
     match how & 3 {
         1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
         2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
@@ -546,5 +599,22 @@ mod tests {
         assert!(!super::should_refresh_pool_stats(1_000, 5_999, 5_000));
         assert!(super::should_refresh_pool_stats(1_000, 6_000, 5_000));
         assert_eq!(super::cached_pool_occupancy(), [[0; 3]; super::POOL_COUNT]);
+    }
+
+    #[test]
+    fn five_pool_layout_and_waste_bound_match_abi() {
+        assert_eq!(super::POOL_COUNT, 5);
+        assert_eq!(super::POOL_NAMES, ["tex", "rt", "tex4k", "tex1m", "tex4m"]);
+        assert_eq!(
+            crate::cardmem::pool_blocks(64 << 20, false),
+            [64 << 20, 64 << 20, 8 << 20, 16 << 20, 32 << 20]
+        );
+        assert_eq!(
+            crate::cardmem::pool_blocks(32 << 20, true),
+            [32 << 20, 32 << 20, 8 << 20, 8 << 20, 16 << 20]
+        );
+        assert!(crate::cardmem::waste_ok(0, 0, 8 << 20));
+        assert!(!crate::cardmem::waste_ok(96 << 20, 16 << 20, 8 << 20));
+        assert!(crate::cardmem::waste_ok(88 << 20, 16 << 20, 8 << 20));
     }
 }

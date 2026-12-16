@@ -128,7 +128,43 @@ pub struct Title {
 }
 
 /// The title's streaming categories, each with a budget of its own.
-const CATEGORIES: usize = 10;
+pub(crate) const CATEGORIES: usize = 10;
+
+static BASE_CATEGORIES: Mutex<Option<(u64, [u64; CATEGORIES])>> = Mutex::new(None);
+static THIRD_FIT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub(crate) fn set_third_fit(fit: Option<u64>) -> bool {
+    let Some(t) = TITLE.get() else {
+        return false;
+    };
+    if state().is_none() {
+        return false;
+    }
+    let _lock = Locked::take();
+    let mut base = BASE_CATEGORIES.lock().unwrap_or_else(|e| e.into_inner());
+    let (own, categories) = *base.get_or_insert_with(|| {
+        // SAFETY: `t.budget` and `t.categories` are valid mapped title pointers.
+        let own = unsafe { (t.budget as *const u64).read_volatile() };
+        let cats = std::array::from_fn(|i| unsafe { ((t.categories + i * 8) as *const u64).read_volatile() });
+        (own, cats)
+    });
+    if own == 0 {
+        return false;
+    }
+    let clamped = fit.map_or(u64::MAX, |f| if f >= own { own } else { f & !0xFFFF });
+    THIRD_FIT.store(clamped, Relaxed);
+    let effective = clamped.min(own);
+    let next = if effective < own {
+        scale_category_budgets(own, effective, categories)
+    } else {
+        categories
+    };
+    for (i, &v) in next.iter().enumerate() {
+        // SAFETY: `t.categories` holds `CATEGORIES` 64-bit category budgets.
+        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(v) };
+    }
+    true
+}
 
 /// Where the title keeps the allocator's lock and counters ([`install`]).
 static TITLE: OnceLock<Title> = OnceLock::new();
@@ -324,6 +360,8 @@ pub fn open(base: usize, len: usize) {
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
     lower_budget();
+    crate::texture_budget::apply(title(), ASKED.load(Relaxed) & !0xFFFF);
+    crate::hybrid::start();
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", pages as usize * PAGE),
