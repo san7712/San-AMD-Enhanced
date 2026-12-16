@@ -475,7 +475,7 @@ pub(crate) struct Dispatch {
 }
 
 /// The jitter as passed: the title's, or flipped (`LARP_XESS_JITTER=negate`).
-fn negate_jitter() -> bool {
+pub(crate) fn negate_jitter() -> bool {
     static NEGATE: OnceLock<bool> = OnceLock::new();
     *NEGATE.get_or_init(|| std::env::var("LARP_XESS_JITTER").as_deref() == Ok("negate"))
 }
@@ -487,8 +487,9 @@ pub(crate) fn dispatch(
     ctx: &Context,
     list: &crate::host::HostList,
     state: &mut crate::draw::State,
+    lighting: &crate::lighting::Filter,
     d: &Dispatch,
-) -> Result<(), ()> {
+) -> Result<*mut c_void, ()> {
     let _zone = larp_tracy::zone!("upscaler: XeSS execute");
     let (Some(api), Some(runtime)) = (API.get(), ctx.runtime.as_ref()) else {
         SKIPPED.fetch_add(1, Relaxed);
@@ -609,30 +610,61 @@ pub(crate) fn dispatch(
     } else {
         std::ptr::null_mut()
     };
-    let params = ExecuteParams {
-        color: color.as_raw(),
-        velocity: vectors.as_raw(),
-        depth: depth.as_raw(),
-        exposure_scale: exposure_texture,
-        responsive_mask: std::ptr::null_mut(),
-        output: output.as_raw(),
+    let fg_dispatch = crate::dlssfg::Dispatched {
+        depth: d.depth,
+        vectors: d.vectors,
+        render: d.render,
+        upscale: d.upscale,
+        vectors_scale: scale,
         jitter,
-        exposure: 1.0,
-        reset_history: u32::from(d.reset || !s.evaluated),
-        input: d.render,
-        color_base: [0, 0],
-        velocity_base: [0, 0],
-        depth_base: [0, 0],
-        responsive_mask_base: [0, 0],
-        reserved0: [0, 0],
-        output_base: [0, 0],
-        descriptor_heap: std::ptr::null_mut(),
-        descriptor_heap_offset: 0,
+        reset: d.reset,
+        planes: [0.0; 2],
+        fov: 0.0,
+        depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+        vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+        vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
     };
-    crate::cardzones::own(list, "layer: upscaler (XeSS)");
-    // SAFETY: an initialised context, an open host list and live host
-    // resources in the states the runtime asks.
-    let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
+    let lighting_inputs = crate::lighting::Inputs {
+        textures: [color, depth, vectors],
+        title_resources: [d.color as usize, d.depth as usize, d.vectors as usize, d.output as usize],
+        dispatch: &fg_dispatch,
+        flags: ctx.flags,
+        frame_ms: 16.6,
+        swapped: false,
+    };
+    let reset_history = u32::from(d.reset || !s.evaluated);
+    let result = lighting.evaluate(
+        list,
+        &lighting_inputs,
+        d.reset,
+        |r| *r >= SUCCESS,
+        |filtered_color, _| {
+            let params = ExecuteParams {
+                color: filtered_color.as_raw(),
+                velocity: vectors.as_raw(),
+                depth: depth.as_raw(),
+                exposure_scale: exposure_texture,
+                responsive_mask: std::ptr::null_mut(),
+                output: output.as_raw(),
+                jitter,
+                exposure: 1.0,
+                reset_history,
+                input: d.render,
+                color_base: [0, 0],
+                velocity_base: [0, 0],
+                depth_base: [0, 0],
+                responsive_mask_base: [0, 0],
+                reserved0: [0, 0],
+                output_base: [0, 0],
+                descriptor_heap: std::ptr::null_mut(),
+                descriptor_heap_offset: 0,
+            };
+            crate::cardzones::own(list, "layer: upscaler (XeSS)");
+            // SAFETY: an initialised context, an open host list and live host
+            // resources in the states the runtime asks.
+            unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) }
+        },
+    );
     drop(s);
     // The runtime set its own heaps, root signature and pipeline.
     state.after_foreign(list);
@@ -644,7 +676,7 @@ pub(crate) fn dispatch(
     }
     runtime.state.lock().unwrap_or_else(|e| e.into_inner()).evaluated = true;
     EVALUATED.fetch_add(1, Relaxed);
-    Ok(())
+    Ok(output.as_raw())
 }
 
 /// The XeSS part of the upscaler's report line (diagnostics builds).

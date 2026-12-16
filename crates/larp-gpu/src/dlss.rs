@@ -298,16 +298,107 @@ pub fn answers() -> bool {
     upscaler_of(taken()) != OWN
 }
 
-/// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// The render size on the path DLSS, FSR, or XeSS answers for an output of
+/// `width` x `height`: each side the scale taken of the output's, capped at
+/// [`most_scale_for`] and snapped to [`GRID`].
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let packed = taken();
+    let scale = f32::from_bits(packed as u32);
+    let upscaler = upscaler_of(packed);
+    sized(width, height, held(scale, width, height, upscaler), GRID)
+}
+
+#[allow(dead_code)]
+pub fn render_size_for(width: i32, height: i32, scale: f32) -> (i32, i32) {
+    sized(width, height, held(scale, width, height, upscaler()), GRID)
+}
+
+fn sized(width: i32, height: i32, scale: f32, grid: i32) -> (i32, i32) {
     let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
+        if grid <= 1 {
+            return ((scale * output as f32) as i32).clamp(1, output.max(1));
+        }
+        let lines = (f64::from(output) * f64::from(scale) / f64::from(grid) + 0.5).floor() as i32;
+        lines.min(output / grid).max(1) * grid
     };
     (side(width), side(height))
+}
+
+fn held(scale: f32, width: i32, height: i32, _upscaler: u32) -> f32 {
+    scale.min(most_scale_for(width, height))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Most {
+    Tiles(i64),
+    Size([i32; 2]),
+    Off,
+}
+
+fn most_tiles() -> i64 {
+    i64::from(crate::indirect::most_tiles())
+}
+
+fn most_render() -> Most {
+    static MOST: OnceLock<Most> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let asked = std::env::var("LARP_RENDER_SIZE_MOST").ok();
+        let Some(asked) = asked.as_deref().map(str::trim) else {
+            return Most::Tiles(most_tiles());
+        };
+        if asked.eq_ignore_ascii_case("off") {
+            tracing::warn!("upscaler: the render size is not held (LARP_RENDER_SIZE_MOST=off)");
+            return Most::Off;
+        }
+        let size = asked
+            .split_once(['x', 'X'])
+            .and_then(|(w, h)| Some([w.trim().parse::<i32>().ok()?, h.trim().parse::<i32>().ok()?]))
+            .filter(|s| s.iter().all(|&v| (16..=16384).contains(&v)));
+        match size {
+            Some(s) => {
+                tracing::info!("upscaler: the render size is held at {}x{} (LARP_RENDER_SIZE_MOST)", s[0], s[1]);
+                Most::Size(s)
+            }
+            None => {
+                tracing::warn!("upscaler: LARP_RENDER_SIZE_MOST={asked} is not a size (<w>x<h>) or off, not used");
+                Most::Tiles(most_tiles())
+            }
+        }
+    })
+}
+
+fn tiles(w: i32, h: i32) -> i64 {
+    i64::from((w + 15) / 16) * i64::from((h + 15) / 16)
+}
+
+fn most_of(most: Most, width: i32, height: i32, grid: i32) -> f32 {
+    if width <= 0 || height <= 0 {
+        return 1.0;
+    }
+    match most {
+        Most::Off => 1.0,
+        Most::Size([w, h]) => (w as f32 / width as f32).min(h as f32 / height as f32).min(1.0),
+        Most::Tiles(most) => {
+            let fits = |s: f32| {
+                let (w, h) = sized(width, height, s, grid);
+                tiles(w, h) <= most
+            };
+            if fits(1.0) {
+                return 1.0;
+            }
+            let mut s = ((most * 256) as f64 / (f64::from(width) * f64::from(height)))
+                .sqrt()
+                .min(1.0) as f32;
+            while s > 0.01 && !fits(s) {
+                s -= 1.0 / 1024.0;
+            }
+            s
+        }
+    }
+}
+
+pub fn most_scale_for(width: i32, height: i32) -> f32 {
+    most_of(most_render(), width, height, GRID)
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -833,6 +924,8 @@ struct Context {
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
     xess: Option<crate::xess::Context>,
+    /// Pre-upscale temporal firefly filter shared across DLSS, FSR, and XeSS.
+    lighting: crate::lighting::Filter,
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -968,14 +1061,21 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         }
         _ => (None, None, FFX_OK),
     };
+    let flags: u32 = read(desc, 0x10);
+    let negated = match upscaler {
+        DLSS => NGX.get().is_some_and(|ngx| ngx.negate_jitter),
+        XESS => crate::xess::negate_jitter(),
+        _ => false,
+    };
     let ctx = Context {
-        flags: read(desc, 0x10),
+        flags,
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::new(None),
         refused: Mutex::new(None),
         fsr,
         xess,
+        lighting: crate::lighting::Filter::new(flags, negated),
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -1356,7 +1456,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     );
     crate::list::with_state(title_list, |list, _| crate::barriers::flush(list));
     if let Some(fsr) = &ctx.fsr {
-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        return crate::fsr::dispatch(fsr, ctx.flags, &ctx.lighting, desc, title_list);
     }
     if let Some(xess) = &ctx.xess {
         let mut code = FFX_ERROR;
@@ -1376,10 +1476,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 pre_exposure,
                 reset,
             };
-            if crate::xess::dispatch(xess, list, state, &asked).is_err() {
+            let Ok(out_raw) = crate::xess::dispatch(xess, list, state, &ctx.lighting, &asked) else {
                 return;
-            }
+            };
             code = FFX_OK;
+            crate::sharpen::record(list, state, out_raw, ctx.flags & FFX_HDR != 0, XESS);
             crate::dlssfg::dispatched(
                 list,
                 title_list,
@@ -1413,11 +1514,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let mut code = FFX_ERROR;
     let mut ran = false;
-    let (title_depth, title_vectors) = (depth, vectors);
+    let (title_color, title_depth, title_vectors, title_out) = (color, depth, vectors, out);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
-        let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
+        let found = (
+            input_resource(list, color),
+            input_resource(list, depth),
+            input_resource(list, vectors),
+            output(list, out),
+        );
+        let (Some(color_res), Some(depth_res), Some(vectors_res), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -1432,6 +1538,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        let depth = depth_res.as_raw();
+        let vectors = vectors_res.as_raw();
         let exposure = input(list, exposure);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
@@ -1482,32 +1590,60 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
-        let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-        let result = {
-            let _held = lock();
-            map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
-            map.set_resource(c"Depth", depth);
-            map.set_resource(c"MotionVectors", vectors);
-            map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
-            // Set (null when absent) every dispatch: the map outlives it, a stale mask must not stay.
-            map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut()));
-            map.set_f32(c"Jitter.Offset.X", jitter[0]);
-            map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
-            map.set_i32(c"Reset", i32::from(reset));
-            map.set_f32(c"Sharpness", 0.0);
-            map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
-            map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
-            map.set_f32(c"DLSS.Exposure.Scale", 1.0);
-            map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
-            list.mark_non_state_cmd();
-            crate::cardzones::own(list, "layer: upscaler (DLSS)");
-            // SAFETY: an open host list, a live feature and its map.
-            unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+        let fg_dispatch = crate::dlssfg::Dispatched {
+            depth: title_depth,
+            vectors: title_vectors,
+            render,
+            upscale,
+            vectors_scale: scale,
+            jitter,
+            reset,
+            planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+            fov: read(desc, 0x1A4),
+            depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+            vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+            vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
         };
+        let lighting_inputs = crate::lighting::Inputs {
+            textures: [color_res, depth_res, vectors_res],
+            title_resources: [title_color as usize, title_depth as usize, title_vectors as usize, title_out as usize],
+            dispatch: &fg_dispatch,
+            flags: ctx.flags,
+            frame_ms,
+            swapped: false,
+        };
+        let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+        let result = ctx.lighting.evaluate(
+            list,
+            &lighting_inputs,
+            reset,
+            |r| succeeded(*r),
+            |filtered_color, _| {
+                let _held = lock();
+                map.set_resource(c"Color", filtered_color.as_raw());
+                map.set_resource(c"Output", out);
+                map.set_resource(c"Depth", depth);
+                map.set_resource(c"MotionVectors", vectors);
+                map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+                // Set (null when absent) every dispatch: the map outlives it, a stale mask must not stay.
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut()));
+                map.set_f32(c"Jitter.Offset.X", jitter[0]);
+                map.set_f32(c"Jitter.Offset.Y", jitter[1]);
+                map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
+                map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+                map.set_i32(c"Reset", i32::from(reset));
+                map.set_f32(c"Sharpness", 0.0);
+                map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
+                map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
+                map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+                map.set_f32(c"DLSS.Exposure.Scale", 1.0);
+                map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+                list.mark_non_state_cmd();
+                crate::cardzones::own(list, "layer: upscaler (DLSS)");
+                // SAFETY: an open host list, a live feature and its map.
+                unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+            },
+        );
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
@@ -1516,27 +1652,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0, DLSS);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
-            crate::dlssfg::dispatched(
-                list,
-                title_list,
-                &crate::dlssfg::Dispatched {
-                    depth: title_depth,
-                    vectors: title_vectors,
-                    render,
-                    upscale,
-                    vectors_scale: scale,
-                    jitter,
-                    reset,
-                    planes: [read(desc, 0x19C), read(desc, 0x1A0)],
-                    fov: read(desc, 0x1A4),
-                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
-                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
-                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
-                },
-            );
+            crate::dlssfg::dispatched(list, title_list, &fg_dispatch);
         } else {
             once_failed("evaluating", result);
         }
@@ -1597,4 +1716,33 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_ceiling_render_scale_across_resolutions() {
+        let wide_tiles = i64::from(crate::indirect::MOST_TILES_WIDE);
+        let std_tiles = i64::from(crate::indirect::MOST_TILES);
+
+        // 3840x2160 (32,400 tiles) and 5120x1440 (28,800 tiles) and 5120x2160 (43,200 tiles)
+        // all allow DLAA 1.0 under 8-part SPLIT_WIDE (65,535 tiles).
+        assert_eq!(most_of(Most::Tiles(wide_tiles), 3840, 2160, GRID), 1.0);
+        assert_eq!(most_of(Most::Tiles(wide_tiles), 5120, 1440, GRID), 1.0);
+        assert_eq!(most_of(Most::Tiles(wide_tiles), 5120, 2160, GRID), 1.0);
+
+        // Under 4-part limit (32,767 tiles), 5120x2160 clamps below 1.0 so tiles <= 32,767.
+        let s = most_of(Most::Tiles(std_tiles), 5120, 2160, GRID);
+        assert!(s < 1.0 && s > 0.8);
+        let (rw, rh) = sized(5120, 2160, s, GRID);
+        assert!(tiles(rw, rh) <= std_tiles);
+
+        // 7680x4320 clamps even under 8-part SPLIT_WIDE so tiles <= 65,535.
+        let s8k = most_of(Most::Tiles(wide_tiles), 7680, 4320, GRID);
+        assert!(s8k < 0.75);
+        let (rw8, rh8) = sized(7680, 4320, s8k, GRID);
+        assert!(tiles(rw8, rh8) <= wide_tiles);
+    }
 }

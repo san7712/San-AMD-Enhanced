@@ -64,6 +64,7 @@ mod shows;
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
+mod cas;
 pub mod dlss;
 pub mod dlssfg;
 pub mod ffx;
@@ -101,7 +102,9 @@ mod hud_layout;
 pub(crate) mod hudless;
 mod host;
 mod indirect;
+mod interior;
 mod irradiance;
+pub(crate) mod lighting;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;

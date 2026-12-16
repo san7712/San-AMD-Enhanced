@@ -279,6 +279,33 @@ pub(crate) fn remake(handle: u64, by: host::By) {
     }
 }
 
+/// Rebuilds all sampler descriptors in shader-visible sampler heaps using the
+/// active anisotropic filtering override (`crate::sampler`).
+pub(crate) fn remake_samplers() -> u32 {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(step) = increment(SAMPLERS) else {
+        return 0;
+    };
+    let mut remade = 0;
+    for &(start, _, at) in heaps.iter() {
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers() {
+            continue;
+        }
+        let Some(Some(host)) = heap.host.get() else {
+            continue;
+        };
+        for index in 0..heap.desc.count {
+            let handle = start + u64::from(index) * u64::from(step);
+            if matches!(view(handle), Some(View::Sampler(_) | View::ConsoleSampler(_))) {
+                host.remake(index, handle, host::By::Drain);
+                remade += 1;
+            }
+        }
+    }
+    remade
+}
+
 /// The title address of the top level that the structure view at `handle`
 /// names, if a shader-visible heap holds one there.
 pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {

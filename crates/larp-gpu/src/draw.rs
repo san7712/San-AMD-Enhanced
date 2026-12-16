@@ -4842,6 +4842,9 @@ impl State {
         } else {
             // SAFETY: an open list with everything set.
             unsafe { list.list.Dispatch(x, y, z) };
+            if let [stage] = p.stages.as_slice() {
+                self.limit_diffuse(list, stage, [x, y, z]);
+            }
         }
         if let Some(barrier) = order.after {
             crate::barriers::global(list, barrier);
@@ -5687,6 +5690,32 @@ impl State {
         DROPPED.0.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         dropped(self.pipeline);
+    }
+
+    pub(crate) fn compute_table(&self, slot: u8) -> Option<u64> {
+        match self.roots_ref(true).get(usize::from(slot))? {
+            Root::Table(handle) => Some(*handle),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn bound_heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
+        self.heap_of(handle)
+    }
+
+    pub(crate) fn listed_word(&self, compute: bool, slot: u8, entry: u32) -> Option<u32> {
+        let placed = self.scratch.starts.iter().find(|p| p.slot == slot)?;
+        let words = match placed.source {
+            Source::Table(at) => &self.built_ref(compute, at).words[..],
+            Source::Own(start) => &self.scratch.words[start..start + placed.len],
+        };
+        words.get(entry as usize).copied()
+    }
+
+    pub(crate) fn invalidate_compute_state(&mut self) {
+        self.host_roots[1] = 0;
+        self.host_pipeline = 0;
+        self.bind_cache[1].valid = false;
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -7582,8 +7611,8 @@ impl State {
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
-            let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+            let bounded = if let Some(((_, n_parts), _)) = &parts {
+                crate::indirect::bound_split_parts(list, (&args.buffer, offset), *n_parts)
             } else {
                 Some((args.buffer.clone(), offset))
             };
