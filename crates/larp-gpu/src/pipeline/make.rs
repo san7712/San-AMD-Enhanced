@@ -2165,7 +2165,6 @@ fn worker_count() -> usize {
 static WORKER_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 fn spawn_worker(i: usize, workers: usize) -> bool {
-    let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
     if crate::perf_flags::proxy_compat() {
         builder = builder.stack_size(4 * 1024 * 1024);
@@ -2175,7 +2174,6 @@ fn spawn_worker(i: usize, workers: usize) -> bool {
             use windows::Win32::System::Threading::{
                 GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
             };
-            WORKER_SLOT.set(slot);
             disable_worker_power_throttling();
             register_worker(i);
             let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
@@ -2216,7 +2214,6 @@ fn spawn_worker(i: usize, workers: usize) -> bool {
                 BUSY.fetch_add(1, Ordering::Relaxed);
                 {
                     let _making = Making::new(&p.maker, worker_id(i));
-                    let _compile = Compile::begin(slot, &p);
                     p.make();
                 }
                 BUSY.fetch_sub(1, Ordering::Relaxed);
@@ -2254,7 +2251,6 @@ fn workers() -> bool {
 /// `warm-bad.txt`: pipeline keys whose compile crashed `amdxc64.dll` in two runs.
 const WARM_BAD_FILE: &str = "warm-bad.txt";
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
-static GUARD_CAUGHT: AtomicU64 = AtomicU64::new(0);
 static BAD_KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static BAD_KEYS_LOADED: OnceLock<()> = OnceLock::new();
 static HAS_BAD_KEYS: AtomicBool = AtomicBool::new(false);
@@ -2294,6 +2290,7 @@ fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[allow(dead_code)]
 fn format_bad_entry(key: &str, fingerprint: &str, reason: &str) -> String {
     if reason.is_empty() {
         format!("{key} fp={fingerprint}")
@@ -2334,10 +2331,12 @@ fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
     keys
 }
 
+#[allow(dead_code)]
 fn strike_line(key: &str, fingerprint: &str, shaders: &str) -> String {
     format!("# strike {key} fp={fingerprint} ended the compiler once: {shaders}")
 }
 
+#[allow(dead_code)]
 fn has_strike(listed: &str, key: &str, fingerprint: &str) -> bool {
     let tag = format!("fp={fingerprint}");
     listed.lines().any(|line| {
@@ -2373,6 +2372,7 @@ fn is_bad_key(key: &str) -> bool {
     bad_keys(|keys| keys.contains(key))
 }
 
+#[cfg(test)]
 fn compiler_guard_enabled(env_val: Option<&str>, rdna2: bool) -> bool {
     match env_val.map(str::trim) {
         Some("0") => false,
@@ -2406,252 +2406,12 @@ fn disable_worker_power_throttling() {
     }
 }
 
-/// Whether the driver's compiler crashes are caught: defaults to `crate::amdgen::is_rdna2()`
-/// so RDNA 4 (RX 9000) never installs the first-chance VEH or serializes `ACTIVE_JOBS` locks,
-/// while RDNA 2 stays protected (`LARP_COMPILER_GUARD=1` forces on, `=0` forces off).
-fn guard_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let env_val = std::env::var("LARP_COMPILER_GUARD").ok();
-        compiler_guard_enabled(env_val.as_deref(), crate::amdgen::is_rdna2())
-    })
-}
-
-const MAX_SLOTS: usize = 128;
-static CRASHED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
-static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
-static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
-static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
-static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
-static ACTIVE_JOBS: Mutex<Vec<Option<Arc<Pending>>>> = Mutex::new(Vec::new());
-
-thread_local! {
-    static WORKER_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
-    static COMPILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-struct Compile {
-    slot: usize,
-}
-
-impl Compile {
-    fn begin(slot: usize, p: &Arc<Pending>) -> Compile {
-        if slot < MAX_SLOTS && guard_on() {
-            let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-            if jobs.len() < MAX_SLOTS {
-                jobs.resize(MAX_SLOTS, None);
-            }
-            jobs[slot] = Some(p.clone());
-            COMPILING.set(true);
-        }
-        Compile { slot }
-    }
-}
-
-impl Drop for Compile {
-    fn drop(&mut self) {
-        if COMPILING.replace(false) && self.slot < MAX_SLOTS {
-            let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(job) = jobs.get_mut(self.slot) {
-                *job = None;
-            }
-        }
-    }
-}
-
 fn guard_start() {
-    use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
-    use windows_sys::Win32::System::Threading::CreateEventW;
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if !guard_on() {
-        return;
-    }
     ONCE.call_once(|| {
-        let Some((base, end)) = amdxc_range() else {
-            tracing::info!("the driver's compiler guard is not installed: amdxc64.dll is not loaded (not an AMD D3D12 driver)");
-            return;
-        };
-        AMDXC_BASE.store(base, Ordering::Relaxed);
-        AMDXC_END.store(end, Ordering::Release);
-        // SAFETY: an unnamed auto-reset event, no security attributes.
-        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
-        if event.is_null() {
-            tracing::warn!("no event for the driver's compiler crashes: they are not caught");
-            return;
-        }
-        CRASH_EVENT.store(event as usize, Ordering::Release);
-        let spawned = std::thread::Builder::new().name("larp-pipeline-watch".into()).spawn(watch);
-        if let Err(e) = spawned {
-            tracing::warn!(error = %e, "no thread for the driver's compiler crashes: they are not caught");
-            return;
-        }
-        // SAFETY: a handler that lives as long as the process.
-        unsafe {
-            AddVectoredExceptionHandler(1, Some(compiler_crashed));
-        }
-        tracing::info!("the driver's compiler crashing on a worker is caught (LARP_COMPILER_GUARD=0: not)");
+        super::guard::settle_last_end();
+        super::guard::journal_start();
     });
-}
-
-static AMDXC_BASE: AtomicU64 = AtomicU64::new(0);
-static AMDXC_END: AtomicU64 = AtomicU64::new(0);
-
-fn amdxc_range() -> Option<(u64, u64)> {
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let name: Vec<u16> = "amdxc64.dll".encode_utf16().chain([0]).collect();
-    // SAFETY: NUL-terminated name; module stays loaded with the device.
-    unsafe {
-        let module = GetModuleHandleW(name.as_ptr());
-        if module.is_null() {
-            return None;
-        }
-        let mut info: MODULEINFO = std::mem::zeroed();
-        if K32GetModuleInformation(GetCurrentProcess(), module, &mut info, std::mem::size_of::<MODULEINFO>() as u32) == 0 {
-            return None;
-        }
-        let base = info.lpBaseOfDll as u64;
-        Some((base, base + u64::from(info.SizeOfImage)))
-    }
-}
-
-unsafe extern "system" fn compiler_crashed(
-    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
-) -> i32 {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
-    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
-    use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
-    // SAFETY: the system passes a live record.
-    unsafe {
-        let record = &*(*info).ExceptionRecord;
-        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
-            || record.NumberParameters < 2
-            || record.ExceptionInformation[1] >= 0x10000
-        {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        if !COMPILING.try_with(|c| c.get()).unwrap_or(false) {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            let rip = (*(*info).ContextRecord).Rip;
-            if rip < AMDXC_BASE.load(Ordering::Relaxed) || rip >= AMDXC_END.load(Ordering::Acquire) {
-                return EXCEPTION_CONTINUE_SEARCH;
-            }
-        }
-        let slot = WORKER_SLOT.try_with(|s| s.get()).unwrap_or(usize::MAX);
-        if slot >= MAX_SLOTS {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let _ = COMPILING.try_with(|c| c.set(false));
-        FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
-        #[cfg(target_arch = "x86_64")]
-        FAULT_RIP[slot].store((*(*info).ContextRecord).Rip, Ordering::Relaxed);
-        CRASHED[slot].store(true, Ordering::Release);
-        let event = CRASH_EVENT.load(Ordering::Acquire);
-        if event != 0 {
-            SetEvent(event as windows_sys::Win32::Foundation::HANDLE);
-        }
-        loop {
-            Sleep(u32::MAX - 1);
-        }
-    }
-}
-
-const STUCK_AFTER_CRASH: Duration = Duration::from_secs(120);
-const MAX_GUARD_REPLACEMENTS: u64 = 4;
-
-fn watch() {
-    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
-    let created = || super::blobs::MADE.load(Ordering::Relaxed) + super::blobs::LOADED.load(Ordering::Relaxed);
-    let mut since: Option<(Instant, u64)> = None;
-    loop {
-        let event = CRASH_EVENT.load(Ordering::Acquire);
-        let wait = if since.is_some() { 5_000 } else { INFINITE };
-        // SAFETY: the event lives as long as the process.
-        unsafe { WaitForSingleObject(event as windows_sys::Win32::Foundation::HANDLE, wait) };
-        for slot in 0..MAX_SLOTS {
-            if CRASHED[slot].swap(false, Ordering::AcqRel) {
-                lost(slot);
-                since = Some((Instant::now(), created()));
-            }
-        }
-        if let Some((at, then)) = since {
-            if created() != then {
-                since = None;
-            } else if making_now() == 0 {
-                since = Some((Instant::now(), then));
-            } else if at.elapsed() >= STUCK_AFTER_CRASH {
-                crate::host::fail(format_args!(
-                    "pipelines: none created in {} s since the driver's compiler crashed, with {} in the making: \
-                     the driver is stuck where the crash left it. The pipeline it crashed on is in warm-bad.txt, \
-                     and the next run passes over it (larp #208; LARP_COMPILER_GUARD=0: not caught)",
-                    STUCK_AFTER_CRASH.as_secs(),
-                    making_now()
-                ));
-            }
-        }
-    }
-}
-
-fn lost(slot: usize) {
-    let job = {
-        let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-        jobs.get_mut(slot).and_then(Option::take)
-    };
-    let Some(p) = job else {
-        return;
-    };
-    GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
-    tracing::error!(
-        key = p.key,
-        shaders = ?p.shaders,
-        rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
-        address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
-        "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (larp #208; LARP_COMPILER_GUARD=0: not caught)"
-    );
-    let known = bad_keys(|keys| !keys.insert(p.key.clone()));
-    if !known
-        && let Some(dir) = super::blobs::dir()
-    {
-        use std::io::Write;
-        let path = dir.join(WARM_BAD_FILE);
-        let fingerprint = warm_fingerprint();
-        let listed = std::fs::read_to_string(&path).unwrap_or_default();
-        let line = if has_strike(&listed, &p.key, &fingerprint) {
-            format_bad_entry(&p.key, &fingerprint, &format!("ended the compiler in two runs: {:?}", p.shaders))
-        } else {
-            strike_line(&p.key, &fingerprint, &format!("{:?}", p.shaders))
-        };
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(f, "{line}");
-        }
-    }
-    let _ = p.made.set(None);
-    std::sync::atomic::fence(Ordering::SeqCst);
-    {
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
-    }
-    BUSY.fetch_sub(1, Ordering::Relaxed);
-    WORKERS.fetch_sub(1, Ordering::Relaxed);
-    finished(&p);
-    let caught = GUARD_CAUGHT.load(Ordering::Relaxed);
-    if caught > MAX_GUARD_REPLACEMENTS {
-        crate::host::fail(format_args!(
-            "pipelines: the driver's compiler crashed {caught} times in this run; each crash is noted in warm-bad.txt \
-             and a pipeline that crashes it in two runs is left out from then on (larp #208; LARP_COMPILER_GUARD=0: \
-             not caught)"
-        ));
-    } else {
-        let total = WORKER_TOTAL.load(Ordering::Acquire).max(1);
-        if !spawn_worker(slot % total, total) {
-            tracing::warn!("no worker to take the place of the one the compiler crashed under");
-        }
-    }
 }
 
 const BOOSTABLE: usize = 64;

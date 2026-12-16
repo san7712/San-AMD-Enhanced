@@ -1712,6 +1712,13 @@ pub(crate) fn compute_uav(list: &HostList) {
     );
 }
 
+/// Records a single global barrier on `list`, flushing any pending barriers first.
+pub(crate) fn global(list: &HostList, barrier: Global) {
+    flush(list);
+    list.mark_non_state_cmd();
+    record(&list.list7, &[barrier], &[]);
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {

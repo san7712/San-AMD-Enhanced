@@ -93,6 +93,7 @@ mod hud_layout;
 pub(crate) mod hudless;
 mod host;
 mod indirect;
+mod irradiance;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;

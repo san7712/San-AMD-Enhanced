@@ -4680,6 +4680,14 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let order = p
+            .stages
+            .first()
+            .map(|stage| crate::irradiance::prepare(&stage.shader.hash, stage.plan.structures))
+            .unwrap_or_default();
+        if let Some(barrier) = order.before {
+            crate::barriers::global(list, barrier);
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -4711,6 +4719,9 @@ impl State {
         } else {
             // SAFETY: an open list with everything set.
             unsafe { list.list.Dispatch(x, y, z) };
+        }
+        if let Some(barrier) = order.after {
+            crate::barriers::global(list, barrier);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -7487,6 +7498,15 @@ impl State {
             why("prepare failed");
             return Err("prepare failed");
         }
+        let order = p
+            .stages
+            .first()
+            .filter(|_| kind == DISPATCH)
+            .map(|stage| crate::irradiance::prepare(&stage.shader.hash, stage.plan.structures))
+            .unwrap_or_default();
+        if let Some(barrier) = order.before {
+            crate::barriers::global(list, barrier);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -7536,6 +7556,9 @@ impl State {
                 )
             }
         };
+        if let Some(barrier) = order.after {
+            crate::barriers::global(list, barrier);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]

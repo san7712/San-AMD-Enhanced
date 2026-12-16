@@ -90,6 +90,38 @@ pub(crate) fn is_non_rdna4_amd() -> bool {
     HOST_GEN.get().is_some_and(|&(is_amd, generation, _)| non_rdna4_amd(is_amd, generation))
 }
 
+/// True when the host GPU is an AMD adapter (`VendorId == 0x1002`).
+pub(crate) fn is_amd() -> bool {
+    HOST_GEN.get().is_some_and(|&(is_amd, _, _)| is_amd)
+}
+
+/// True when the host GPU is an AMD RDNA 3 adapter (RX 7000).
+pub(crate) fn is_rdna3(vendor: u32, device: u32) -> bool {
+    vendor == 0x1002 && matches!(generation(device), Some(AmdGen::Rdna3))
+}
+
+/// Navi 48 (RX 9070 / RX 9070 XT) PCI device id.
+pub(crate) const NAVI_48: u32 = 0x7550;
+
+/// Ray-tracing gather barrier policy `[regular, isolate]` by PCI vendor and device id:
+/// - RDNA 2 & RDNA 3: both gather barriers and primary gather isolation
+/// - RDNA 4: gather barriers, plus primary isolation on Navi 48 (`0x7550`)
+/// - Intel: both
+/// - Other AMD / other vendors: none
+pub(crate) fn rt_gathers(vendor: u32, device: u32) -> [bool; 2] {
+    if vendor == 0x8086 {
+        return [true, true];
+    }
+    if vendor != 0x1002 {
+        return [false, false];
+    }
+    match generation(device) {
+        Some(AmdGen::Rdna2 | AmdGen::Rdna3) => [true, true],
+        Some(AmdGen::Rdna4) => [true, device == NAVI_48],
+        Some(AmdGen::Rdna1) | None => [false, false],
+    }
+}
+
 /// The user-mode driver version `IDXGIAdapter::CheckInterfaceSupport` gives, as Windows writes
 /// it (32.0.32029.2010).
 pub(crate) fn driver_version(umd: i64) -> String {
