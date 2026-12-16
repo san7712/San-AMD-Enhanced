@@ -70,12 +70,10 @@ pub const LICM: u32 = 128;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
-/// Not a pass over the module: use the short `narrow16` f32-to-f16 path.
-pub const NARROW: u32 = 256;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | LICM;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST | NARROW;
+pub const ALL: u32 = MODULE | FIRST;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").

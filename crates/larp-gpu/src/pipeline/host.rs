@@ -18,8 +18,6 @@ use super::{Shader, Translated};
 use crate::host::host;
 
 mod amd_roots;
-mod fp16_exports;
-mod mesh_prune;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -638,28 +636,6 @@ impl HostPipeline {
         let mesh = find("mesh");
         if quad && compute.is_some() {
             return refuse("a quad mask variant of a compute pipeline", shaders);
-        }
-        if let (Some(ms), Some(ps)) = (mesh, find("pixel"))
-            && let Some(pair) = mesh_prune::pair(ms, ps)
-        {
-            let pruned: Vec<Arc<Shader>> = shaders
-                .iter()
-                .map(|s| match s {
-                    s if Arc::ptr_eq(s, ms) => pair[0].clone(),
-                    s if Arc::ptr_eq(s, ps) => pair[1].clone(),
-                    s => s.clone(),
-                })
-                .collect();
-            return Self::new(&pruned, g, quad);
-        }
-        if let (Some(g), Some(ps)) = (g, find("pixel"))
-            && let Some(variant) = fp16_exports::variant(ps, fp16_exports::targets(g))
-        {
-            let with: Vec<Arc<Shader>> = shaders
-                .iter()
-                .map(|s| if Arc::ptr_eq(s, ps) { variant.clone() } else { s.clone() })
-                .collect();
-            return Self::new(&with, Some(g), quad);
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {

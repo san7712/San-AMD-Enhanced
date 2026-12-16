@@ -52,47 +52,19 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
-const SHADOW_ATLAS: &[Code] = include!("by_hash/shadow_atlas.rs");
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TileRole {
-    Writer,
-    Reader,
-}
-
-pub(crate) struct WideTile {
-    pub role: TileRole,
-    pub code: Code,
-}
-
-pub(crate) const WIDE_TILES: &[WideTile] = include!("by_hash/wide_tiles.rs");
-
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`], [`SHADOW_ATLAS`], and [`WIDE_TILES`] for a program's GFX10 code as
-/// stored, on this host, in the table's order: a program may have several, each a stretch of its own.
+/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
+/// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
-        .chain(SHADOW_ATLAS.iter().filter(move |r| r.len == len && r.fnv == fnv && crate::shadow_atlas::enabled()))
-        .chain(wide_tiles_for(len, fnv))
-}
-
-pub(crate) fn wide_tiles_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
-    let on = crate::wide_tiles::enabled();
-    WIDE_TILES.iter().map(|t| &t.code).filter(move |r| on && r.len == len && r.fnv == fnv)
-}
-
-#[allow(dead_code)]
-pub(crate) fn wide_tile_role(code: &[u8]) -> Option<TileRole> {
-    let (len, fnv) = (code.len(), code_key(code));
-    WIDE_TILES.iter().find(|t| t.code.len == len && t.code.fnv == fnv).map(|t| t.role)
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
@@ -269,55 +241,6 @@ pub(super) enum Rule {
 }
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
-
-const SSR_PREPASS: &[u64] = include!("by_hash/ssr_prepass.rs");
-
-#[cfg(test)]
-thread_local! {
-    pub(super) static TEST_SSR_PREPASS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-fn ssr_prepass_of(h: u64) -> bool {
-    if super::ssr_prepass_meetings() {
-        return false;
-    }
-    #[cfg(test)]
-    if TEST_SSR_PREPASS.get() == Some(h) {
-        return true;
-    }
-    SSR_PREPASS.contains(&h)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RayIdReads {
-    pub id_read: usize,
-    pub miss: u32,
-    pub reads: &'static [usize],
-}
-
-const RAY_ID_READS: &[(u64, RayIdReads)] = include!("by_hash/ray_id_reads.rs");
-
-#[cfg(test)]
-thread_local! {
-    pub(super) static TEST_RAY_ID_READS: std::cell::Cell<Option<(u64, RayIdReads)>> = const { std::cell::Cell::new(None) };
-}
-
-pub(super) fn ray_id_reads_of(h: u64) -> Option<RayIdReads> {
-    if !super::lower::ray_id_reads::on() {
-        return None;
-    }
-    #[cfg(test)]
-    if let Some((t, entry)) = TEST_RAY_ID_READS.get()
-        && t == h
-    {
-        return Some(entry);
-    }
-    RAY_ID_READS.iter().find(|e| e.0 == h).map(|e| e.1)
-}
-
-pub(super) fn ray_id_reads() -> Option<RayIdReads> {
-    ray_id_reads_of(current_hash())
-}
 
 /// Programs whose LDS reads stay inside the group's memory in the lanes outside EXEC
 /// (`lower::with_idle_lds_reads`). Each of them runs on a host of 32-lane waves in a form that
@@ -523,9 +446,6 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
-    if ssr_prepass_of(h) {
-        return Some(Rule::LanePairs);
-    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -636,26 +556,6 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // (tag 7)
-    if let Some(RayIdReads {
-        id_read,
-        miss,
-        reads,
-    }) = ray_id_reads_of(h)
-    {
-        f.u64(11);
-        f.usize(id_read);
-        f.u32(miss);
-        f.list(reads, |f, &at| f.usize(at));
-        any = true;
-    }
-    if let Some(p) = &program
-        && let crate::native::StageIo::Ps { cb_shader_mask, .. } = p.io
-        && super::color_slots::compact_exports()
-        && super::color_slots::spread(cb_shader_mask)
-    {
-        f.u64(12);
-        any = true;
-    }
     any |= super::sites::feed(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
@@ -713,11 +613,9 @@ mod tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 15] = [
+        let tables: [(&str, Vec<u64>); 13] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
-            ("SSR_PREPASS", SSR_PREPASS.to_vec()),
-            ("RAY_ID_READS", RAY_ID_READS.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
             ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
             ("ALIKE", ALIKE.to_vec()),

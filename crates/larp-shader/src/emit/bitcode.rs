@@ -7,10 +7,8 @@
 
 use std::collections::HashMap;
 
-pub mod amd;
 pub mod opt;
 mod pairs;
-pub(crate) mod sig_ids;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);

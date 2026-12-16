@@ -51,6 +51,8 @@ pub enum Target {
     LightingFilter,
     /// Diffuse resolve interior peak limiter (`larp_gpu::interior`): Off or On.
     InteriorFix,
+    /// AMD FSR Ray Regeneration (`larp_gpu::ray_regen`): Off or On (Win11 + RDNA 4 + FSR 4).
+    RayRegen,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     /// HDR10 output (`larp_gpu::hdr`): 0 off, 1 on.
@@ -121,6 +123,7 @@ impl Target {
             Target::CasSharpness => Some("0.5"),
             Target::Anisotropy => Some("auto"),
             Target::LightingFilter | Target::InteriorFix => Some("on"),
+            Target::RayRegen => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HdrOutput => Some("off"),
             Target::HdrPaperWhite => Some("150 nits"),
@@ -159,6 +162,7 @@ impl Target {
             | Target::Anisotropy
             | Target::LightingFilter
             | Target::InteriorFix
+            | Target::RayRegen
             | Target::Exposure
             | Target::HudPlacement
             | Target::HudScale
@@ -536,6 +540,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_NORT_INTERIOR_FIX"),
+    },
+    Setting {
+        key: "fsr_ray_regeneration",
+        page: Page::Picture,
+        label: "Ray Regeneration",
+        about: "FidelityFX Ray Regeneration RT denoiser on Windows 11 + RDNA 4 with FSR 4 (falls back to standard RT denoising otherwise).",
+        target: Target::RayRegen,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FSR_RAY_REGEN"),
     },
     Setting {
         key: "exposure",

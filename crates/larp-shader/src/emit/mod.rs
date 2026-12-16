@@ -97,8 +97,6 @@
 //!   It binds nothing.
 
 mod alike;
-mod amd;
-pub use amd::{AmdProfile, amd_profile, set_amd_profile};
 mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
@@ -106,20 +104,13 @@ mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
-mod color_slots;
 mod container;
 mod counted;
-pub mod exact;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 pub mod key;
 mod lower;
 mod made;
-mod mesh_prune;
-pub use mesh_prune::{
-    MESH_OUTPUT_PRUNE, OutputPrune, inputs_unlinked, mesh_output_limit, mesh_output_prune, mesh_output_size,
-    rows_differ, unread_outputs, with_pruned_outputs,
-};
 mod own_bits;
 mod rect;
 mod sampler;
@@ -134,9 +125,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_max_wave,
-    host_uses_wave32, reciprocal_census, set_host_amd, set_host_max_wave, set_host_rdna2, set_host_rdna4,
-    wide_sloads_enabled, with_fp16_exports,
+    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_max_wave, host_uses_wave32, set_host_amd,
+    set_host_max_wave, set_host_rdna2, set_host_rdna4, wide_sloads_enabled,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -237,20 +227,6 @@ pub fn join_edges() -> bool {
     ASKED
         .get_or_init(|| parse_bool_env("LARP_JOIN_EDGES"))
         .unwrap_or_else(|| lower::host_is_amd() && !on_wine())
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static TEST_SSR_PREPASS_MEETINGS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-pub(super) fn ssr_prepass_meetings() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_SSR_PREPASS_MEETINGS.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_SSR_PREPASS_FORM").is_ok_and(|v| v.trim() == "meetings"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -677,8 +653,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     }
     let h = by_hash::hash(c);
     let takes = no_live_quads().takes(lower::host_is_amd(), h)
-        || (*no_live_quads() == NoLiveQuads::ByHost
-            && (amd_profile().leave() || (lower::host_is_amd() && learned(h))));
+        || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned(h));
     if takes && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }

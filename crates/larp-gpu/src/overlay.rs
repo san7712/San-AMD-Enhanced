@@ -289,12 +289,7 @@ pub fn memory_rdna_status() -> String {
     };
     let direct_reads = crate::direct_reads::status_short();
     let d3d12ma = crate::texheap::status_short();
-    let heap_first = if larp_shader::emit::amd_profile().scalar() {
-        "On"
-    } else {
-        "Off"
-    };
-    format!("GPU_UPLOAD: {gpu_upload} | Direct Reads: {direct_reads} | 5-Pool D3D12MA: {d3d12ma} | AmdHeapFirst: {heap_first}")
+    format!("GPU_UPLOAD: {gpu_upload} | Direct Reads: {direct_reads} | 5-Pool D3D12MA: {d3d12ma}")
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a

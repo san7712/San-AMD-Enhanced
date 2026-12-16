@@ -712,11 +712,6 @@ impl Shader {
         } else {
             index
         };
-        let index = if super::amd_profile().scalar() {
-            super::amd::heap_index(self, block, index, sampler, nonuniform)
-        } else {
-            index
-        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -834,7 +829,6 @@ impl Shader {
                 }
             }
         }
-        let coherent = super::amd_profile().coherent() && super::amd::cohere(&mut self);
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -967,7 +961,6 @@ impl Shader {
                         Some(no),
                         None,
                     ];
-                    let ops = if coherent { super::amd::root_flags(&mut self, ops) } else { ops };
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 7,

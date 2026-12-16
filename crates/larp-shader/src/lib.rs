@@ -15,10 +15,8 @@ pub mod io;
 pub mod ir;
 pub mod native;
 pub mod resource;
-pub mod shadow_atlas;
 pub mod spill;
 pub mod structure;
-pub mod wide_tiles;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -57,17 +55,11 @@ pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
-    "LARP_AMD_HEAP_FIRST",
-    "LARP_AMD_KILL_EXIT",
-    "LARP_AMD_UAV_COHERENCE",
     "LARP_BVH_FENCES",
-    "LARP_COMPACT_EXPORTS",
     "LARP_DEFER_DISCARDS",
-    "LARP_EXACT",
     "LARP_FAST_ALU",
     "LARP_FAST_F16",
     "LARP_FAST_FP",
-    "LARP_FP16_EXPORTS",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",
     "LARP_HOIST_DESCRIPTORS",
@@ -77,16 +69,11 @@ pub const SWITCHES: &[&str] = &[
     "LARP_LOOP_REPORT",
     "LARP_MESH_COUNTS",
     "LARP_MESH_EDGE_FLAGS",
-    "LARP_MESH_OUTPUT_PRUNE",
     "LARP_NATIVE_WAVE32",
     "LARP_NATIVE_WAVE32_VGPRS",
-    "LARP_RAY_ID_READS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
-    "LARP_SHADOW_ATLAS_ORDER",
-    "LARP_SSR_PREPASS_FORM",
     "LARP_WIDE_SLOADS",
-    "LARP_WIDE_TILES",
 ];
 
 #[cfg(test)]

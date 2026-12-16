@@ -798,6 +798,7 @@ public class SanLauncherWindow : Window
         new F10Option("picture", "anisotropy", "Picture", "Anisotropic Filtering", new string[] { "default", "auto", "2x", "4x", "8x", "16x" }),
         new F10Option("picture", "lighting_filter", "Picture", "Pre-Upscale Firefly Filter", OffOn),
         new F10Option("picture", "interior_fix", "Picture", "Interior Peak Limiter", OffOn),
+        new F10Option("picture", "fsr_ray_regeneration", "Picture", "Ray Regeneration", OffOn),
         new F10Option("picture", "exposure", "Picture", "Exposure (EV)", new string[] { "default", "-2.0", "-1.5", "-1.0", "-0.75", "-0.5", "-0.25", "0.0", "+0.25", "+0.5", "+0.75", "+1.0", "+1.5", "+2.0" }),
         new F10Option("picture", "borderless", "Picture", "Borderless Fullscreen (F10)", OffOn),
         new F10Option("picture", "hdr", "Picture", "HDR10 Output", OffOn),
@@ -1852,30 +1853,14 @@ public class SanLauncherWindow : Window
     {
         if (psi == null) return;
 
-        if (string.Equals(anisotropyLevel, "Auto", StringComparison.OrdinalIgnoreCase))
-            psi.EnvironmentVariables.Remove("LARP_ANISOTROPY");
-        else
-            psi.EnvironmentVariables["LARP_ANISOTROPY"] = anisotropyLevel;
-
-        if (string.Equals(sharpenMode, "auto", StringComparison.OrdinalIgnoreCase))
-            psi.EnvironmentVariables.Remove("LARP_SHARPEN_MODE");
-        else
-            psi.EnvironmentVariables["LARP_SHARPEN_MODE"] = sharpenMode;
-
-        if (Math.Abs(casSharpness - 0.5) < 0.001)
-            psi.EnvironmentVariables.Remove("LARP_CAS_SHARPNESS");
-        else
-            psi.EnvironmentVariables["LARP_CAS_SHARPNESS"] = casSharpness.ToString("0.00", CultureInfo.InvariantCulture);
-
-        if (lightingFilter)
-            psi.EnvironmentVariables.Remove("LARP_LIGHTING_FILTER");
-        else
-            psi.EnvironmentVariables["LARP_LIGHTING_FILTER"] = "0";
-
-        if (interiorPeakLimiter)
-            psi.EnvironmentVariables.Remove("LARP_NORT_INTERIOR_FIX");
-        else
-            psi.EnvironmentVariables["LARP_NORT_INTERIOR_FIX"] = "0";
+        // Live F10-synced controls travel via settings.ini rather than hard child env vars
+        // so larp-hle never marks them "fixed by the environment" or blocks live F10 toggling.
+        psi.EnvironmentVariables.Remove("LARP_ANISOTROPY");
+        psi.EnvironmentVariables.Remove("LARP_SHARPEN_MODE");
+        psi.EnvironmentVariables.Remove("LARP_CAS_SHARPNESS");
+        psi.EnvironmentVariables.Remove("LARP_LIGHTING_FILTER");
+        psi.EnvironmentVariables.Remove("LARP_NORT_INTERIOR_FIX");
+        psi.EnvironmentVariables.Remove("LARP_FSR_RAY_REGEN");
 
         if (string.Equals(ultrawideSplit8, "On", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_SPLIT8"] = "1";
@@ -1909,12 +1894,6 @@ public class SanLauncherWindow : Window
             psi.EnvironmentVariables.Remove("LARP_DIRECT_READS");
         else
             psi.EnvironmentVariables["LARP_DIRECT_READS"] = directReads.ToLowerInvariant();
-
-        bool rayRegenSupported = IsWindows11OrLater() && IsRdna4Gpu();
-        if (fsrRayRegen && rayRegenSupported)
-            psi.EnvironmentVariables["LARP_FSR_RAY_REGEN"] = "1";
-        else
-            psi.EnvironmentVariables.Remove("LARP_FSR_RAY_REGEN");
     }
 
     private string GetDetectedFsrLabel(out bool dllsReady, out string detail)
@@ -5133,7 +5112,7 @@ public class SanLauncherWindow : Window
                         ? "Enables FidelityFX Ray Regeneration on Windows 11 + RDNA 4 (default Off)."
                         : "Requires Windows 11 (build 22000+) and AMD RDNA 4 hardware; falls back safely to standard RT denoising.";
                     string rayRegenTip = rayRegenSupported
-                        ? "LARP_FSR_RAY_REGEN (Off / On)"
+                        ? "settings.ini: fsr_ray_regeneration (Off / On, live in F10)"
                         : (!rayRegenWin11
                             ? "Disabled: Windows 11 (build 22000+) is required for FSR Ray Regeneration."
                             : "Disabled: Requires AMD RDNA 4 (RX 9000) or supported AMD GPU.");
@@ -5143,7 +5122,12 @@ public class SanLauncherWindow : Window
                         rayRegenSub,
                         rayRegenTip,
                         rayRegenSupported && fsrRayRegen,
-                        delegate(bool b) { fsrRayRegen = b; SaveLauncherConfig(); },
+                        delegate(bool b)
+                        {
+                            fsrRayRegen = b;
+                            SaveLauncherConfig();
+                            SetWave6F10Value("fsr_ray_regeneration", b ? "on" : "default");
+                        },
                         out cbRayRegen);
                     cbRayRegen.IsEnabled = rayRegenSupported;
                     dispCard.Children.Add(rayRegenRow);
@@ -5352,7 +5336,12 @@ public class SanLauncherWindow : Window
                             new ComboChoice("16", "16x")
                         },
                         anisotropyLevel,
-                        delegate(string v) { anisotropyLevel = v; SaveLauncherConfig(); }));
+                        delegate(string v)
+                        {
+                            anisotropyLevel = v;
+                            SaveLauncherConfig();
+                            SetWave6F10Value("anisotropy", AnisotropyToIni(v));
+                        }));
                     visCount++;
                 }
                 if (MatchesFilter(filter, "Sharpening Mode CAS NIS FidelityFX", "LARP_SHARPEN_MODE", sharpenMode))
@@ -5369,7 +5358,12 @@ public class SanLauncherWindow : Window
                             new ComboChoice("off", "Off")
                         },
                         sharpenMode,
-                        delegate(string v) { sharpenMode = v; SaveLauncherConfig(); }));
+                        delegate(string v)
+                        {
+                            sharpenMode = v;
+                            SaveLauncherConfig();
+                            SetWave6F10Value("sharpen_mode", SharpenModeToIni(v));
+                        }));
                     visCount++;
                 }
                 if (MatchesFilter(filter, "CAS Sharpness Strength", "LARP_CAS_SHARPNESS", casSharpness.ToString("0.00", CultureInfo.InvariantCulture)))
@@ -5382,7 +5376,12 @@ public class SanLauncherWindow : Window
                         1.0,
                         0.05,
                         casSharpness,
-                        delegate(double val) { casSharpness = Math.Round(val, 2); SaveLauncherConfig(); }));
+                        delegate(double val)
+                        {
+                            casSharpness = Math.Round(val, 2);
+                            SaveLauncherConfig();
+                            SetWave6F10Value("cas_sharpness", CasSharpnessToIni(casSharpness));
+                        }));
                     visCount++;
                 }
                 if (MatchesFilter(filter, "Pre-Upscale Firefly Filter Lighting", "LARP_LIGHTING_FILTER", ""))
@@ -5392,7 +5391,12 @@ public class SanLauncherWindow : Window
                         "Reduces single-frame specular fireflies ahead of upscaling (also live-toggleable in F10).",
                         "LARP_LIGHTING_FILTER (On / Off, default On)",
                         lightingFilter,
-                        delegate(bool b) { lightingFilter = b; SaveLauncherConfig(); }));
+                        delegate(bool b)
+                        {
+                            lightingFilter = b;
+                            SaveLauncherConfig();
+                            SetWave6F10Value("lighting_filter", b ? "default" : "off");
+                        }));
                     visCount++;
                 }
                 if (MatchesFilter(filter, "Interior Peak Limiter Diffuse", "LARP_NORT_INTERIOR_FIX", ""))
@@ -5402,7 +5406,12 @@ public class SanLauncherWindow : Window
                         "Suppresses bright single-frame orange-dot diffuse peaks in dark interiors (live in F10).",
                         "LARP_NORT_INTERIOR_FIX (On / Off, default On)",
                         interiorPeakLimiter,
-                        delegate(bool b) { interiorPeakLimiter = b; SaveLauncherConfig(); }));
+                        delegate(bool b)
+                        {
+                            interiorPeakLimiter = b;
+                            SaveLauncherConfig();
+                            SetWave6F10Value("interior_fix", b ? "default" : "off");
+                        }));
                     visCount++;
                 }
                 if (MatchesFilter(filter, "Ultrawide 8-Part Split Indirect", "LARP_SPLIT8", ultrawideSplit8))
@@ -6487,6 +6496,12 @@ public class SanLauncherWindow : Window
         f10Values["frame_generation"] = "off";
         f10Values["frame_generator"] = "default";
         f10Values["antilag2"] = "off";
+        f10Values.Remove("anisotropy");
+        f10Values.Remove("sharpen_mode");
+        f10Values.Remove("cas_sharpness");
+        f10Values.Remove("lighting_filter");
+        f10Values.Remove("interior_fix");
+        f10Values.Remove("fsr_ray_regeneration");
 
         SaveLauncherConfig();
         SaveSettingsIni();
@@ -6539,8 +6554,15 @@ public class SanLauncherWindow : Window
         streamThirdLive = "Auto";
         directReads = "Auto";
         fsrRayRegen = false;
+        f10Values.Remove("anisotropy");
+        f10Values.Remove("sharpen_mode");
+        f10Values.Remove("cas_sharpness");
+        f10Values.Remove("lighting_filter");
+        f10Values.Remove("interior_fix");
+        f10Values.Remove("fsr_ray_regeneration");
 
         SaveLauncherConfig();
+        SaveSettingsIni();
         if (activeTab == "Settings")
             ShowSettingsCategory(activeSettingsGroup);
         RefreshAll();
@@ -10762,6 +10784,36 @@ public class SanLauncherWindow : Window
             depthOfField = !string.Equals(val, "off", StringComparison.OrdinalIgnoreCase);
             SaveLauncherConfig();
         }
+        if (string.Equals(key, "anisotropy", StringComparison.OrdinalIgnoreCase))
+        {
+            anisotropyLevel = IniToAnisotropy(val);
+            SaveLauncherConfig();
+        }
+        if (string.Equals(key, "sharpen_mode", StringComparison.OrdinalIgnoreCase))
+        {
+            sharpenMode = IniToSharpenMode(val);
+            SaveLauncherConfig();
+        }
+        if (string.Equals(key, "cas_sharpness", StringComparison.OrdinalIgnoreCase))
+        {
+            casSharpness = IniToCasSharpness(val);
+            SaveLauncherConfig();
+        }
+        if (string.Equals(key, "lighting_filter", StringComparison.OrdinalIgnoreCase))
+        {
+            lightingFilter = !string.Equals(val, "off", StringComparison.OrdinalIgnoreCase);
+            SaveLauncherConfig();
+        }
+        if (string.Equals(key, "interior_fix", StringComparison.OrdinalIgnoreCase))
+        {
+            interiorPeakLimiter = !string.Equals(val, "off", StringComparison.OrdinalIgnoreCase);
+            SaveLauncherConfig();
+        }
+        if (string.Equals(key, "fsr_ray_regeneration", StringComparison.OrdinalIgnoreCase))
+        {
+            fsrRayRegen = string.Equals(val, "on", StringComparison.OrdinalIgnoreCase);
+            SaveLauncherConfig();
+        }
         SaveSettingsIni();
         if ((string.Equals(key, "frame_generator", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(key, "upscaler", StringComparison.OrdinalIgnoreCase))
@@ -10812,6 +10864,79 @@ public class SanLauncherWindow : Window
         {
             SetF10Value("weather_fix", "off");
         }
+    }
+
+    private static string AnisotropyToIni(string level)
+    {
+        if (string.Equals(level, "2", StringComparison.OrdinalIgnoreCase)) return "2x";
+        if (string.Equals(level, "4", StringComparison.OrdinalIgnoreCase)) return "4x";
+        if (string.Equals(level, "8", StringComparison.OrdinalIgnoreCase)) return "8x";
+        if (string.Equals(level, "16", StringComparison.OrdinalIgnoreCase)) return "16x";
+        return "default";
+    }
+
+    private static string IniToAnisotropy(string val)
+    {
+        if (string.IsNullOrEmpty(val)) return "Auto";
+        string t = val.Trim().ToLowerInvariant();
+        if (t == "2" || t == "2x") return "2";
+        if (t == "4" || t == "4x") return "4";
+        if (t == "8" || t == "8x") return "8";
+        if (t == "16" || t == "16x") return "16";
+        return "Auto";
+    }
+
+    private static string SharpenModeToIni(string mode)
+    {
+        if (string.Equals(mode, "cas", StringComparison.OrdinalIgnoreCase)) return "CAS";
+        if (string.Equals(mode, "nis", StringComparison.OrdinalIgnoreCase)) return "NIS";
+        if (string.Equals(mode, "off", StringComparison.OrdinalIgnoreCase)) return "off";
+        return "default";
+    }
+
+    private static string IniToSharpenMode(string val)
+    {
+        if (string.IsNullOrEmpty(val)) return "auto";
+        string t = val.Trim().ToLowerInvariant();
+        if (t == "cas") return "cas";
+        if (t == "nis") return "nis";
+        if (t == "off") return "off";
+        return "auto";
+    }
+
+    private static string CasSharpnessToIni(double val)
+    {
+        double snapped = Math.Round(Math.Max(0.0, Math.Min(1.0, val)), 1, MidpointRounding.AwayFromZero);
+        if (Math.Abs(snapped - 0.5) < 0.05) return "default";
+        return snapped.ToString("0.0", CultureInfo.InvariantCulture);
+    }
+
+    private static double IniToCasSharpness(string val)
+    {
+        if (string.IsNullOrEmpty(val) || string.Equals(val, "default", StringComparison.OrdinalIgnoreCase))
+            return 0.5;
+        double parsed;
+        if (double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed) && !double.IsNaN(parsed))
+            return Math.Max(0.0, Math.Min(1.0, Math.Round(parsed, 2)));
+        return 0.5;
+    }
+
+    private void SetWave6F10Value(string key, string iniVal)
+    {
+        if (string.IsNullOrEmpty(iniVal) || string.Equals(iniVal, "default", StringComparison.OrdinalIgnoreCase))
+            f10Values.Remove(key);
+        else
+            f10Values[key] = iniVal;
+
+        ComboBox cb;
+        if (f10Combos.TryGetValue(key, out cb))
+        {
+            bool prevSuppress = suppressSync;
+            suppressSync = true;
+            try { SelectComboValue(cb, GetF10Value(key)); }
+            finally { suppressSync = prevSuppress; }
+        }
+        SaveSettingsIni();
     }
 
     private void ReloadSettingsIniIfChanged()
@@ -10896,6 +11021,42 @@ public class SanLauncherWindow : Window
             depthOfField = !string.Equals(iniDof, "off", StringComparison.OrdinalIgnoreCase);
         else if (!depthOfField)
             f10Values["depth_of_field"] = "off";
+
+        string iniAniso;
+        if (f10Values.TryGetValue("anisotropy", out iniAniso))
+            anisotropyLevel = IniToAnisotropy(iniAniso);
+        else if (!string.Equals(anisotropyLevel, "Auto", StringComparison.OrdinalIgnoreCase))
+            f10Values["anisotropy"] = AnisotropyToIni(anisotropyLevel);
+
+        string iniSmode;
+        if (f10Values.TryGetValue("sharpen_mode", out iniSmode))
+            sharpenMode = IniToSharpenMode(iniSmode);
+        else if (!string.Equals(sharpenMode, "auto", StringComparison.OrdinalIgnoreCase))
+            f10Values["sharpen_mode"] = SharpenModeToIni(sharpenMode);
+
+        string iniCas;
+        if (f10Values.TryGetValue("cas_sharpness", out iniCas))
+            casSharpness = IniToCasSharpness(iniCas);
+        else if (Math.Abs(casSharpness - 0.5) >= 0.05)
+            f10Values["cas_sharpness"] = CasSharpnessToIni(casSharpness);
+
+        string iniLight;
+        if (f10Values.TryGetValue("lighting_filter", out iniLight))
+            lightingFilter = !string.Equals(iniLight, "off", StringComparison.OrdinalIgnoreCase);
+        else if (!lightingFilter)
+            f10Values["lighting_filter"] = "off";
+
+        string iniInterior;
+        if (f10Values.TryGetValue("interior_fix", out iniInterior))
+            interiorPeakLimiter = !string.Equals(iniInterior, "off", StringComparison.OrdinalIgnoreCase);
+        else if (!interiorPeakLimiter)
+            f10Values["interior_fix"] = "off";
+
+        string iniRayRegen;
+        if (f10Values.TryGetValue("fsr_ray_regeneration", out iniRayRegen))
+            fsrRayRegen = string.Equals(iniRayRegen, "on", StringComparison.OrdinalIgnoreCase);
+        else if (fsrRayRegen)
+            f10Values["fsr_ray_regeneration"] = "on";
     }
 
     private static string NormalizeIniChoice(F10Option opt, string rawVal)

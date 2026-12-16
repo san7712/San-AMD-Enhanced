@@ -317,7 +317,8 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         runs = running.as_deref().unwrap_or("?"),
         "FSR: the title's upscaler context made"
     );
-    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
+    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running.clone();
+    crate::ray_regen::set_fsr4_context(running.as_deref().is_some_and(|v| v.starts_with("4.")));
     let _ = crate::ray_regen::evaluate();
     (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
 }
@@ -537,6 +538,7 @@ pub(crate) fn dispatch(
             return;
         }
         EVALUATED.fetch_add(1, Relaxed);
+        crate::ray_regen::on_fsr_dispatch();
         code = ffx::OK;
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.

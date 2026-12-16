@@ -2858,8 +2858,6 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Vec::new(),
-            prune: None,
-            fp16: 0,
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             cull: false,

@@ -313,6 +313,22 @@ mod sampler {
         }
     }
 
+    fn ray_regen_indicator(status: crate::ray_regen::RuntimeStatus) -> (String, Tone) {
+        if !status.requested {
+            ("RR: OFF".to_owned(), Tone::Dim)
+        } else if status.active {
+            ("RR: ON [ACTIVE]".to_owned(), Tone::Rgb(GENERATED))
+        } else if !status.eligible {
+            let text = match status.gate_reason {
+                Some(why) => format!("RR: ON [GATED: {why}]"),
+                None => "RR: ON [GATED]".to_owned(),
+            };
+            (text, Tone::Rgb(crate::overlay::ROSE_SOFT))
+        } else {
+            ("RR: ON [IDLE]".to_owned(), Tone::Value)
+        }
+    }
+
     fn format_cpu_value(cpu_percent: Option<f32>, prep_ms: f32) -> Option<String> {
         let prep_ok = prep_ms.is_finite() && prep_ms >= 0.0;
         match (cpu_percent.filter(|p| p.is_finite()), prep_ok) {
@@ -868,6 +884,8 @@ mod sampler {
                     Some((false, _)) => rows.push(line("Anti-Lag 2", "Paused (FG)", Tone::Dim)),
                     None => rows.push(line("Anti-Lag 2", larp_core::i18n::text("menu.choice.off"), Tone::Dim)),
                 }
+                let (rr_text, rr_tone) = ray_regen_indicator(crate::ray_regen::runtime_status());
+                rows.push(line("Ray Regen", rr_text, rr_tone));
                 return Panel { columns: COLUMNS, rows };
             }
 
@@ -961,6 +979,8 @@ mod sampler {
                 (false, false) => ("menu.choice.off", Tone::Dim),
             };
             rows.push(line("RT", larp_core::i18n::text(rt), rt_tone));
+            let (rr_text, rr_tone) = ray_regen_indicator(crate::ray_regen::runtime_status());
+            rows.push(line("Ray Regen", rr_text, rr_tone));
             rows.push(line(larp_core::i18n::text("perf.upscaler"), upscaler, upscaler_tone));
             if upscaling && rw > 0 && ow > 0 {
                 let ratio = f64::from(ow) / f64::from(rw);
@@ -994,7 +1014,11 @@ mod sampler {
 
     #[cfg(test)]
     mod tests {
-        use super::{BottleneckInput, bare, classify_bottleneck, fit, format_cpu_value, fsr, mode_key};
+        use super::{
+            BottleneckInput, GENERATED, bare, classify_bottleneck, fit, format_cpu_value, fsr, mode_key,
+            ray_regen_indicator,
+        };
+        use crate::ray_regen::RuntimeStatus;
 
         #[test]
         fn classify_bottleneck_prioritizes_vram_shaders_cap_and_compute_balance() {
@@ -1063,6 +1087,46 @@ mod sampler {
             assert_eq!(fit("resolution", 3), "res");
             assert_eq!(fit("分辨率", 3), "分");
             assert_eq!(fit("RT", 10), "RT");
+        }
+
+        #[test]
+        fn ray_regen_indicator_formats_off_gated_idle_and_active() {
+            assert_eq!(
+                ray_regen_indicator(RuntimeStatus {
+                    requested: false,
+                    eligible: false,
+                    active: false,
+                    gate_reason: Some("RDNA 4"),
+                }),
+                ("RR: OFF".to_owned(), super::Tone::Dim)
+            );
+            assert_eq!(
+                ray_regen_indicator(RuntimeStatus {
+                    requested: true,
+                    eligible: false,
+                    active: false,
+                    gate_reason: Some("RT off"),
+                }),
+                ("RR: ON [GATED: RT off]".to_owned(), super::Tone::Rgb(crate::overlay::ROSE_SOFT))
+            );
+            assert_eq!(
+                ray_regen_indicator(RuntimeStatus {
+                    requested: true,
+                    eligible: true,
+                    active: false,
+                    gate_reason: None,
+                }),
+                ("RR: ON [IDLE]".to_owned(), super::Tone::Value)
+            );
+            assert_eq!(
+                ray_regen_indicator(RuntimeStatus {
+                    requested: true,
+                    eligible: true,
+                    active: true,
+                    gate_reason: None,
+                }),
+                ("RR: ON [ACTIVE]".to_owned(), super::Tone::Rgb(GENERATED))
+            );
         }
     }
 }

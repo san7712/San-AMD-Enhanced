@@ -309,7 +309,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "16" | "16x" => Some(16.0),
             _ => None,
         },
-        Target::LightingFilter | Target::InteriorFix => {
+        Target::LightingFilter | Target::InteriorFix | Target::RayRegen => {
             if text.trim().eq_ignore_ascii_case("auto") || text.trim().is_empty() {
                 return None;
             }
@@ -454,6 +454,7 @@ fn ours(target: Target, value: Option<f64>) {
         }),
         Target::LightingFilter => larp_gpu::lighting::set(value.map(|v| v >= 0.5)),
         Target::InteriorFix => larp_gpu::interior::set(value.map(|v| v >= 0.5)),
+        Target::RayRegen => larp_gpu::ray_regen::set(value.map(|v| v >= 0.5)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
@@ -524,6 +525,7 @@ fn ours_status(target: Target) -> String {
         Target::Anisotropy => larp_gpu::sampler::status(),
         Target::LightingFilter => larp_gpu::lighting::status(),
         Target::InteriorFix => larp_gpu::interior::status(),
+        Target::RayRegen => larp_gpu::ray_regen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::Borderless => larp_gpu::borderless_status(),
@@ -873,6 +875,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Anisotropy
             | Target::LightingFilter
             | Target::InteriorFix
+            | Target::RayRegen
             | Target::Exposure
             | Target::HudPlacement
             | Target::HudScale
@@ -929,6 +932,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Anisotropy
             | Target::LightingFilter
             | Target::InteriorFix
+            | Target::RayRegen
             | Target::Exposure
             | Target::HudPlacement
             | Target::HudScale
@@ -1316,7 +1320,7 @@ mod tests {
         assert_eq!(parse(cas_s, "0.5"), Some(Some(5)));
         assert_eq!(from_env("cas_sharpness", "LARP_TEST_W6_CAS", "0.75"), Some(0.75));
 
-        for key in ["lighting_filter", "interior_fix"] {
+        for key in ["lighting_filter", "interior_fix", "fsr_ray_regeneration"] {
             let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!(parse(s, "off"), Some(Some(0)));
             assert_eq!(parse(s, "on"), Some(Some(1)));
