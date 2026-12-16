@@ -3,6 +3,22 @@
 Changes of this fork (`san7712/San-AMD-Enhanced`, upstream `llama-spec/larp-amd-enhanced` / `iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.5.0] - 2026-12-16
+
+### Added
+- **Intel XeSS 3.0.2 Super Resolution + Frame Generation:** Added Intel XeSS 3.0.2 (`libxess.dll`), XeSS 2x Frame Generation (`libxess_fg.dll` 1.3.1), and XeLL (`libxell.dll` 1.3.2) support.
+- **Full In-Game F10 `[Controls]` Parity:** Added Mouse & Camera settings, all 8 keybind categories, Primary/Secondary slots, Reset All to Defaults, live `controls.ini` sync, and full 7-locale coverage (`en`, `de`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW`).
+- **`SanLauncher` Spotify Toggle & Setup DLL Manager:** Added an aligned Play status readout, `Spotify` toggle + setup guide, and per-DLL Download/Delete controls + Auto-Download All DLLs on the `Setup` tab.
+- **`warm-manifest` Fast Boot & Background Saves:** Added `pipeline/manifest.rs` warm-manifest startup acceleration and asynchronous background XGameSave writes.
+
+### Changed
+- **Lossless CPU, Decompression & Frame Pacing (Zero Shader-Cache Rebuild):** Integrated `fast-bcpack 0.2.0` with MT row-band detile, `libdeflate 1.27`, `libopus 1.5.2`, `ReOpenFile` handles, EcoQoS disable, auto `sendprep` / 64-shard views / inline barriers (PR #153), `v2.4.0` draw-list translator priority & disk-read yield, VISE car-spawn pipeline worker throttling, and verified lossless CPU/logging/query/detile wins from VODKA `v0.7.6`.
+
+### Fixed
+- **RDNA 2 & `<= 8 GB` VRAM / `<= 16 GB` RAM Stability:** Added RDNA 2 glass prepass crash skip (`cad3ecfdcdcf2a7d`), `5c6224a6bc3a4066` GPU page-fault descriptor & zero-buffer safety guards, automatic FSR 4 → FSR 3.1 fallback on non-RDNA 4 AMD GPUs, constrained-memory caps, compile-thread scaling, startup GPU-discovery race fixes, FPS cap fixes, launcher UI freeze fixes, and PR #152 GPU/RT/D16S8 fixes.
+
+> **Upgrade Note:** 100% shader-cache compatible with `v1.4.x` (zero shader recompile required).
+
 ## [1.4.3] - 2026-12-16
 
 ### Added

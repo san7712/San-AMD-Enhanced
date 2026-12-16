@@ -198,6 +198,10 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
 }
 
 fn build_config() -> Bindings {
+    build_config_inner(false)
+}
+
+fn build_config_inner(prefer_ini: bool) -> Bindings {
     let env_sens = std::env::var("LARP_MOUSE_SENS")
             .or_else(|_| std::env::var("DARNER_MOUSE_SENS"))
             .ok()
@@ -253,7 +257,7 @@ fn build_config() -> Bindings {
             }
         }
 
-        if env_sens.is_none()
+        if (prefer_ini || env_sens.is_none())
             && let Some(v) = custom
                 .get("sensitivity")
                 .or_else(|| custom.get("mouse_sensitivity"))
@@ -263,17 +267,17 @@ fn build_config() -> Bindings {
                 sens = v;
             }
         }
-        if env_invert_y.is_none()
+        if (prefer_ini || env_invert_y.is_none())
             && let Some(v) = custom.get("invert_y")
         {
             invert_y = v == "1" || v.eq_ignore_ascii_case("true");
         }
-        if env_wheel_inv.is_none()
+        if (prefer_ini || env_wheel_inv.is_none())
             && let Some(v) = custom.get("wheel_invert")
         {
             wheel_inv = v == "1" || v.eq_ignore_ascii_case("true");
         }
-        if env_auto_center.is_none()
+        if (prefer_ini || env_auto_center.is_none())
             && let Some(v) = custom.get("vehicle_auto_center")
         {
             auto_center = !(v == "0" || v.eq_ignore_ascii_case("false"));
@@ -360,7 +364,7 @@ fn load_config() -> RwLockReadGuard<'static, Bindings> {
 /// Reloads `controls.ini` bindings into the `mouse` driver after live edits
 /// in the F10 Controls page so `Auto` mode stays synced without restart.
 pub(super) fn reload_config() {
-    *CONFIG.write().unwrap_or_else(std::sync::PoisonError::into_inner) = build_config();
+    *CONFIG.write().unwrap_or_else(std::sync::PoisonError::into_inner) = build_config_inner(true);
 }
 
 pub fn mouse_captured() -> bool {

@@ -29,8 +29,8 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CLEAR_KEY, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET_KEY, RIGHT,
-    TOGGLE, UP, input, is_capturing, is_open, on_capture_mouse, on_mouse_click,
+    BACK, CLEAR_KEY, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, REBIND_SECONDARY,
+    RESET_KEY, RIGHT, TOGGLE, UP, input, is_capturing, is_open, on_capture_mouse, on_mouse_click,
     on_mouse_right_click, on_mouse_wheel,
 };
 pub(crate) use menu::input_with_keys;

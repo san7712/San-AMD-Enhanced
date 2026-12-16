@@ -293,8 +293,8 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// the title gets pads at rest and no keys.
 fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
     use crate::settings as menu;
-    // Virtual keys: F10, F8, the arrows, Enter, Escape, Tab, Page Up, Page Down, Delete, Backspace.
-    const KEYS: [(u8, u32); 13] = [
+    // Virtual keys: F10, F8, the arrows, Enter, Escape, Tab, Page Up, Page Down, Delete, Backspace, Space.
+    const KEYS: [(u8, u32); 14] = [
         (0x79, menu::TOGGLE),
         (0x77, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -308,6 +308,7 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         (0x22, menu::NEXT_PAGE),
         (0x2E, menu::RESET_KEY),
         (0x08, menu::CLEAR_KEY),
+        (0x20, menu::REBIND_SECONDARY),
     ];
     const BUTTONS: [(u32, u32); 8] = [
         (UP, menu::UP),

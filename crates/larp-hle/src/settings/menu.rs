@@ -31,6 +31,8 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub const RESET_KEY: u32 = 0x400;
 /// On `[Controls]`: Backspace clears the selected row's binding.
 pub const CLEAR_KEY: u32 = 0x800;
+/// On `[Controls]`: Space rebinds the Secondary slot (or cycles Category).
+pub const REBIND_SECONDARY: u32 = 0x1000;
 
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 
@@ -132,12 +134,16 @@ pub(super) struct Menu {
     cursor: [usize; 3],
     top: [usize; 3],
     /// While a value is being chosen: its index in the option's picks
-    /// (0 the default).
+    /// (0 the default), or on `[Controls]` the selected Category / Sensitivity index.
     edit: Option<usize>,
-    /// Row index in `mnk::CONTROL_BINDS` while capturing a new key/mouse bind.
-    capturing: Option<usize>,
+    /// Selected `[Controls]` category: `0` = Mouse & Camera, `1..=8` = keybind categories.
+    controls_cat: usize,
+    /// `(bind_index, is_secondary, action_label)` while capturing a new key/mouse bind.
+    capturing: Option<(usize, bool, &'static str)>,
     /// Virtual keys already held when capture started (ignored until released).
     capture_prev_vks: Vec<u8>,
+    /// Whether Shift was held on the current poll (for `Shift+Enter` / `Shift+Backspace`).
+    shift_held: bool,
     /// What was held at the last poll.
     held: u32,
     /// The direction repeating and when it repeats next.
@@ -151,9 +157,95 @@ pub(super) struct Menu {
 }
 
 const PAGES: [Page; 3] = [Page::Picture, Page::Controls, Page::Untested];
+const CONTROLS_CAT_MOUSE: usize = 0;
+const CONTROLS_CAT_COUNT: usize = 9;
 
-fn controls_list_len() -> usize {
-    mnk::CONTROL_BINDS.len() + 1
+#[derive(Clone, Copy)]
+enum ControlsRow {
+    Category,
+    MouseSensitivity,
+    MouseInvertY,
+    WheelInvert,
+    VehicleAutoCenter,
+    Keybind { label: &'static str, bind_index: usize },
+    ResetAll,
+}
+
+fn controls_list_len(cat: usize) -> usize {
+    if cat == CONTROLS_CAT_MOUSE {
+        6
+    } else {
+        mnk::CONTROL_CATEGORIES
+            .get(cat - 1)
+            .map_or(2, |c| c.rows.len() + 2)
+    }
+}
+
+fn controls_row(cat: usize, idx: usize) -> Option<ControlsRow> {
+    if idx == 0 {
+        return Some(ControlsRow::Category);
+    }
+    if cat == CONTROLS_CAT_MOUSE {
+        return match idx {
+            1 => Some(ControlsRow::MouseSensitivity),
+            2 => Some(ControlsRow::MouseInvertY),
+            3 => Some(ControlsRow::WheelInvert),
+            4 => Some(ControlsRow::VehicleAutoCenter),
+            5 => Some(ControlsRow::ResetAll),
+            _ => None,
+        };
+    }
+    let category = mnk::CONTROL_CATEGORIES.get(cat - 1)?;
+    let row_idx = idx - 1;
+    if let Some(action) = category.rows.get(row_idx) {
+        Some(ControlsRow::Keybind {
+            label: action.label,
+            bind_index: action.bind_index,
+        })
+    } else if row_idx == category.rows.len() {
+        Some(ControlsRow::ResetAll)
+    } else {
+        None
+    }
+}
+
+fn controls_cat_label(cat: usize) -> &'static str {
+    if cat == CONTROLS_CAT_MOUSE {
+        larp_core::i18n::text("menu.controls.cat.mouse")
+    } else if let Some(c) = mnk::CONTROL_CATEGORIES.get(cat - 1) {
+        larp_core::i18n::text(c.i18n_key)
+    } else {
+        ""
+    }
+}
+
+fn sensitivity_preset_index() -> usize {
+    let cur = mnk::mouse_sensitivity_setting();
+    if let Some(exact) = mnk::SENSITIVITY_PRESETS.iter().position(|&p| p == cur) {
+        return exact;
+    }
+    if let Ok(val) = cur.parse::<f32>()
+        && val.is_finite()
+    {
+        return mnk::SENSITIVITY_PRESETS
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.parse::<f32>().unwrap_or(1.0) - val).abs();
+                let db = (b.parse::<f32>().unwrap_or(1.0) - val).abs();
+                da.total_cmp(&db)
+            })
+            .map_or(3, |(i, _)| i);
+    }
+    3
+}
+
+fn bool_label(on: bool) -> &'static str {
+    if on {
+        larp_core::i18n::text("menu.choice.on")
+    } else {
+        larp_core::i18n::text("menu.choice.off")
+    }
 }
 
 fn cancel_capture(s: &mut State) {
@@ -162,17 +254,17 @@ fn cancel_capture(s: &mut State) {
     CAPTURING.store(false, Ordering::Relaxed);
 }
 
-fn apply_captured_vk(s: &mut State, row: usize, vk: u8) {
+fn apply_captured_vk(s: &mut State, bind_index: usize, secondary: bool, label: &'static str, vk: u8) {
     if matches!(vk, 0x79 | 0x1B) {
         s.menu.note = Some("F10 and Esc are reserved for menu navigation.".to_owned());
         cancel_capture(s);
         return;
     }
-    if mnk::set_control_primary(row, vk) {
+    if mnk::set_control_slot(bind_index, secondary, vk) {
+        let slot_name = if secondary { "Secondary" } else { "Primary" };
         s.menu.note = Some(format!(
-            "{}: {} (saved to controls.ini).",
-            mnk::CONTROL_BINDS[row].label,
-            mnk::control_display(row)
+            "{label} ({slot_name}): {} (saved to controls.ini).",
+            mnk::control_pair_display(bind_index)
         ));
     }
     cancel_capture(s);
@@ -215,6 +307,9 @@ pub(crate) fn input_with_keys(held: u32, keys: &[KeyState], anything: bool) -> b
     };
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    s.menu.shift_held = keys
+        .iter()
+        .any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1));
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -244,7 +339,7 @@ pub(crate) fn input_with_keys(held: u32, keys: &[KeyState], anything: bool) -> b
         s.menu.swallow = false;
         return false;
     }
-    if let Some(capture_row) = s.menu.capturing {
+    if let Some((bind_index, secondary, label)) = s.menu.capturing {
         let mut dirty = false;
         if pressed & BACK != 0 {
             cancel_capture(s);
@@ -260,7 +355,7 @@ pub(crate) fn input_with_keys(held: u32, keys: &[KeyState], anything: bool) -> b
                 .map(|k| k.virtual_key)
                 .find(|vk| !s.menu.capture_prev_vks.contains(vk))
             {
-                apply_captured_vk(s, capture_row, new_key);
+                apply_captured_vk(s, bind_index, secondary, label, new_key);
                 invalidate_mouse_layout();
                 dirty = true;
             }
@@ -318,8 +413,8 @@ fn drain_mouse(s: &mut State) -> bool {
         }
         match ev {
             MouseEvent::CaptureMouse(vk) => {
-                if let Some(row) = s.menu.capturing {
-                    apply_captured_vk(s, row, vk);
+                if let Some((bind_index, secondary, label)) = s.menu.capturing {
+                    apply_captured_vk(s, bind_index, secondary, label, vk);
                     invalidate_mouse_layout();
                     changed = true;
                 }
@@ -331,8 +426,8 @@ fn drain_mouse(s: &mut State) -> bool {
                 }
             }
             MouseEvent::RightClick => {
-                if let Some(row) = s.menu.capturing {
-                    apply_captured_vk(s, row, 0x02);
+                if let Some((bind_index, secondary, label)) = s.menu.capturing {
+                    apply_captured_vk(s, bind_index, secondary, label, 0x02);
                     invalidate_mouse_layout();
                     changed = true;
                 } else if in_subview(s) {
@@ -396,7 +491,7 @@ fn classic_hit_row_col(nx: f32, ny: f32) -> Option<(usize, i32)> {
 
 fn classic_list_len(s: &State, page: usize) -> usize {
     if PAGES[page] == Page::Controls {
-        controls_list_len()
+        controls_list_len(s.menu.controls_cat)
     } else {
         on_page(s, page).len()
     }
@@ -453,6 +548,20 @@ fn classic_mouse_click(s: &mut State, nx: f32, ny: f32) -> bool {
     let was_selected = s.menu.cursor[page] == target;
     s.menu.cursor[page] = target;
     if was_selected || col >= i32::from(VALUE_AT) {
+        if PAGES[page] == Page::Controls
+            && col >= i32::from(VALUE_AT)
+            && col < i32::from(WHEN_AT)
+            && let Some(ControlsRow::Keybind { bind_index, .. }) =
+                controls_row(s.menu.controls_cat, target)
+        {
+            let (p, _) = mnk::control_pair(bind_index);
+            let p_len = if p.is_empty() { 2 } else { p.chars().count().min(13) };
+            let split = i32::from(VALUE_AT) + p_len as i32 + 1;
+            if col >= split {
+                act_on(s, REBIND_SECONDARY);
+                return true;
+            }
+        }
         act_on(s, CONFIRM);
     } else {
         s.menu.note = None;
@@ -477,8 +586,51 @@ fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
     s.menu.note = None;
     if PAGES[page] == Page::Controls {
-        let len = controls_list_len();
+        let len = controls_list_len(s.menu.controls_cat);
         let at = s.menu.cursor[page].min(len.saturating_sub(1));
+        if let Some(e) = s.menu.edit {
+            match controls_row(s.menu.controls_cat, at) {
+                Some(ControlsRow::Category) => {
+                    let n = CONTROLS_CAT_COUNT;
+                    if act & (UP | LEFT) != 0 {
+                        s.menu.edit = Some((e + n - 1) % n);
+                    } else if act & (DOWN | RIGHT) != 0 {
+                        s.menu.edit = Some((e + 1) % n);
+                    } else if act & CONFIRM != 0 {
+                        s.menu.edit = None;
+                        if s.menu.controls_cat != e {
+                            s.menu.controls_cat = e;
+                            s.menu.cursor[page] = 0;
+                            s.menu.top[page] = 0;
+                        }
+                    } else if act & BACK != 0 {
+                        s.menu.edit = None;
+                    }
+                }
+                Some(ControlsRow::MouseSensitivity) => {
+                    let n = mnk::SENSITIVITY_PRESETS.len();
+                    if act & (UP | LEFT) != 0 {
+                        s.menu.edit = Some((e + n - 1) % n);
+                    } else if act & (DOWN | RIGHT) != 0 {
+                        s.menu.edit = Some((e + 1) % n);
+                    } else if act & CONFIRM != 0 {
+                        s.menu.edit = None;
+                        let val = mnk::SENSITIVITY_PRESETS[e];
+                        mnk::set_mouse_sensitivity_str(val);
+                        s.menu.note = Some(format!(
+                            "{}: {val} (saved to controls.ini).",
+                            larp_core::i18n::text("menu.controls.mouse.sensitivity")
+                        ));
+                    } else if act & BACK != 0 {
+                        s.menu.edit = None;
+                    }
+                }
+                _ => {
+                    s.menu.edit = None;
+                }
+            }
+            return;
+        }
         if act & UP != 0 {
             s.menu.cursor[page] = (at + len - 1) % len;
         } else if act & DOWN != 0 {
@@ -487,30 +639,125 @@ fn act_on(s: &mut State, act: u32) {
             s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
         } else if act & (RIGHT | NEXT_PAGE) != 0 {
             s.menu.page = (page + 1) % PAGES.len();
-        } else if act & CONFIRM != 0 {
-            if at < mnk::CONTROL_BINDS.len() {
-                s.menu.capturing = Some(at);
-                CAPTURING.store(true, Ordering::Relaxed);
-            } else {
-                mnk::reset_all_controls();
-                s.menu.note = Some("All controls reset to defaults (controls.ini).".to_owned());
+        } else if act & (CONFIRM | REBIND_SECONDARY) != 0 {
+            let is_sec = (act & REBIND_SECONDARY != 0) || s.menu.shift_held;
+            match controls_row(s.menu.controls_cat, at) {
+                Some(ControlsRow::Category) => {
+                    if act & REBIND_SECONDARY != 0 {
+                        s.menu.controls_cat = (s.menu.controls_cat + 1) % CONTROLS_CAT_COUNT;
+                        s.menu.cursor[page] = 0;
+                        s.menu.top[page] = 0;
+                    } else {
+                        s.menu.edit = Some(s.menu.controls_cat);
+                    }
+                }
+                Some(ControlsRow::MouseSensitivity) => {
+                    s.menu.edit = Some(sensitivity_preset_index());
+                }
+                Some(ControlsRow::MouseInvertY) => {
+                    let next = !mnk::mouse_invert_y_setting();
+                    mnk::set_mouse_invert_y(next);
+                    s.menu.note = Some(format!(
+                        "{}: {} (saved to controls.ini).",
+                        larp_core::i18n::text("menu.controls.mouse.invert_y"),
+                        bool_label(next)
+                    ));
+                }
+                Some(ControlsRow::WheelInvert) => {
+                    let next = !mnk::wheel_invert_setting();
+                    mnk::set_wheel_invert(next);
+                    s.menu.note = Some(format!(
+                        "{}: {} (saved to controls.ini).",
+                        larp_core::i18n::text("menu.controls.mouse.wheel_invert"),
+                        bool_label(next)
+                    ));
+                }
+                Some(ControlsRow::VehicleAutoCenter) => {
+                    let next = !mnk::vehicle_auto_center_setting();
+                    mnk::set_vehicle_auto_center(next);
+                    s.menu.note = Some(format!(
+                        "{}: {} (saved to controls.ini).",
+                        larp_core::i18n::text("menu.controls.mouse.auto_center"),
+                        bool_label(next)
+                    ));
+                }
+                Some(ControlsRow::Keybind { label, bind_index }) => {
+                    s.menu.capturing = Some((bind_index, is_sec, label));
+                    CAPTURING.store(true, Ordering::Relaxed);
+                }
+                Some(ControlsRow::ResetAll) => {
+                    if act & CONFIRM != 0 {
+                        mnk::reset_all_controls();
+                        s.menu.note = Some(
+                            "All controls & mouse settings reset to defaults (controls.ini)."
+                                .to_owned(),
+                        );
+                    }
+                }
+                None => {}
             }
-        } else if act & RESET_KEY != 0 && at < mnk::CONTROL_BINDS.len() {
-            mnk::reset_control_default(at);
-            s.menu.note = Some(format!(
-                "{}: reset to {} (controls.ini).",
-                mnk::CONTROL_BINDS[at].label,
-                mnk::control_display(at)
-            ));
-        } else if act & CLEAR_KEY != 0 && at < mnk::CONTROL_BINDS.len() {
-            mnk::clear_control(at);
-            s.menu.note = Some(format!("{}: cleared (controls.ini).", mnk::CONTROL_BINDS[at].label));
+        } else if act & RESET_KEY != 0 {
+            match controls_row(s.menu.controls_cat, at) {
+                Some(ControlsRow::MouseSensitivity) => {
+                    mnk::set_mouse_sensitivity_str("1.0");
+                    s.menu.note = Some(format!(
+                        "{}: reset to 1.0 (controls.ini).",
+                        larp_core::i18n::text("menu.controls.mouse.sensitivity")
+                    ));
+                }
+                Some(ControlsRow::MouseInvertY) => {
+                    mnk::set_mouse_invert_y(false);
+                    s.menu.note = Some(format!(
+                        "{}: reset to {} (controls.ini).",
+                        larp_core::i18n::text("menu.controls.mouse.invert_y"),
+                        bool_label(false)
+                    ));
+                }
+                Some(ControlsRow::WheelInvert) => {
+                    mnk::set_wheel_invert(false);
+                    s.menu.note = Some(format!(
+                        "{}: reset to {} (controls.ini).",
+                        larp_core::i18n::text("menu.controls.mouse.wheel_invert"),
+                        bool_label(false)
+                    ));
+                }
+                Some(ControlsRow::VehicleAutoCenter) => {
+                    mnk::set_vehicle_auto_center(true);
+                    s.menu.note = Some(format!(
+                        "{}: reset to {} (controls.ini).",
+                        larp_core::i18n::text("menu.controls.mouse.auto_center"),
+                        bool_label(true)
+                    ));
+                }
+                Some(ControlsRow::Keybind { label, bind_index }) => {
+                    mnk::reset_control_default(bind_index);
+                    s.menu.note = Some(format!(
+                        "{label}: reset to {} (controls.ini).",
+                        mnk::control_pair_display(bind_index)
+                    ));
+                }
+                _ => {}
+            }
+        } else if act & CLEAR_KEY != 0
+            && let Some(ControlsRow::Keybind { label, bind_index }) =
+                controls_row(s.menu.controls_cat, at)
+        {
+            if s.menu.shift_held {
+                mnk::clear_control_slot(bind_index, true);
+                s.menu.note = Some(format!(
+                    "{label}: secondary cleared (controls.ini)."
+                ));
+            } else {
+                mnk::clear_control(bind_index);
+                s.menu.note = Some(format!("{label}: cleared (controls.ini)."));
+            }
         } else if act & BACK != 0 {
             close(s);
             return;
         }
         let page = s.menu.page;
-        let at = s.menu.cursor[page];
+        let len = controls_list_len(s.menu.controls_cat);
+        let at = s.menu.cursor[page].min(len.saturating_sub(1));
         let top = &mut s.menu.top[page];
         if at < *top {
             *top = at;
@@ -769,7 +1016,11 @@ fn show(s: &State) {
     let page = s.menu.page;
     let is_controls = PAGES[page] == Page::Controls;
     let list = if is_controls { Vec::new() } else { on_page(s, page) };
-    let list_len = if is_controls { controls_list_len() } else { list.len() };
+    let list_len = if is_controls {
+        controls_list_len(s.menu.controls_cat)
+    } else {
+        list.len()
+    };
     let at = s.menu.cursor[page].min(list_len.saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
@@ -815,35 +1066,176 @@ fn show(s: &State) {
         let scroll_thumb = has_scroll && slot >= thumb_start && slot < thumb_start + thumb_len;
         if is_controls {
             let idx = top + slot;
-            if idx >= list_len {
+            let Some(ctrl_row) = controls_row(s.menu.controls_cat, idx) else {
                 rows.push(row(Band::Plain, Vec::new()));
                 continue;
-            }
+            };
             let selected = idx == at;
-            let capturing = selected && s.menu.capturing == Some(idx);
             let label_tone = if selected { Tone::Heading } else { Tone::Text };
             let mut spans = Vec::with_capacity(4);
             if selected {
                 spans.push(span(0, ">", Tone::Rgb(overlay::ACCENT)));
             }
-            if let Some(def) = mnk::CONTROL_BINDS.get(idx) {
-                spans.push(span(LABEL_AT, fit_ellipsis(def.label, LABEL_W), label_tone));
-                if capturing {
-                    spans.push(span(VALUE_AT, fit_ellipsis("< Press key/mouse >", VALUE_W), Tone::Heading));
-                    spans.push(span(WHEN_AT, fit_ellipsis("Esc cancel", WHEN_W), Tone::Later));
-                } else {
-                    spans.push(span(VALUE_AT, fit_ellipsis(&mnk::control_display(idx), VALUE_W), Tone::Value));
-                    spans.push(span(WHEN_AT, fit_ellipsis(larp_core::i18n::text("menu.when.now"), WHEN_W), Tone::Now));
+            let mut row_editing = false;
+            match ctrl_row {
+                ControlsRow::Category => {
+                    spans.push(span(
+                        LABEL_AT,
+                        fit_ellipsis(larp_core::i18n::text("menu.controls.category"), LABEL_W),
+                        label_tone,
+                    ));
+                    if let Some(e) = s.menu.edit.filter(|_| selected) {
+                        row_editing = true;
+                        let inner = fit_ellipsis(controls_cat_label(e), VALUE_W.saturating_sub(4));
+                        spans.push(span(VALUE_AT, format!("< {inner} >"), Tone::Heading));
+                    } else {
+                        spans.push(span(
+                            VALUE_AT,
+                            fit_ellipsis(controls_cat_label(s.menu.controls_cat), VALUE_W),
+                            Tone::Value,
+                        ));
+                    }
+                    let cat_count = format!("{}/{}", s.menu.controls_cat + 1, CONTROLS_CAT_COUNT);
+                    spans.push(span(WHEN_AT, fit_ellipsis(&cat_count, WHEN_W), Tone::Dim));
                 }
-            } else {
-                spans.push(span(LABEL_AT, fit_ellipsis("Reset all to defaults", LABEL_W), label_tone));
-                spans.push(span(VALUE_AT, fit_ellipsis("Press Enter", VALUE_W), Tone::Value));
-                spans.push(span(WHEN_AT, fit_ellipsis(larp_core::i18n::text("menu.when.now"), WHEN_W), Tone::Now));
+                ControlsRow::MouseSensitivity => {
+                    spans.push(span(
+                        LABEL_AT,
+                        fit_ellipsis(
+                            larp_core::i18n::text("menu.controls.mouse.sensitivity"),
+                            LABEL_W,
+                        ),
+                        label_tone,
+                    ));
+                    if let Some(e) = s.menu.edit.filter(|_| selected) {
+                        row_editing = true;
+                        let inner = fit_ellipsis(
+                            mnk::SENSITIVITY_PRESETS[e],
+                            VALUE_W.saturating_sub(4),
+                        );
+                        spans.push(span(VALUE_AT, format!("< {inner} >"), Tone::Heading));
+                    } else {
+                        spans.push(span(
+                            VALUE_AT,
+                            fit_ellipsis(&mnk::mouse_sensitivity_setting(), VALUE_W),
+                            Tone::Value,
+                        ));
+                    }
+                    spans.push(span(
+                        WHEN_AT,
+                        fit_ellipsis(larp_core::i18n::text("menu.when.now"), WHEN_W),
+                        Tone::Now,
+                    ));
+                }
+                ControlsRow::MouseInvertY => {
+                    spans.push(span(
+                        LABEL_AT,
+                        fit_ellipsis(
+                            larp_core::i18n::text("menu.controls.mouse.invert_y"),
+                            LABEL_W,
+                        ),
+                        label_tone,
+                    ));
+                    spans.push(span(
+                        VALUE_AT,
+                        fit_ellipsis(bool_label(mnk::mouse_invert_y_setting()), VALUE_W),
+                        Tone::Value,
+                    ));
+                    spans.push(span(
+                        WHEN_AT,
+                        fit_ellipsis(larp_core::i18n::text("menu.when.now"), WHEN_W),
+                        Tone::Now,
+                    ));
+                }
+                ControlsRow::WheelInvert => {
+                    spans.push(span(
+                        LABEL_AT,
+                        fit_ellipsis(
+                            larp_core::i18n::text("menu.controls.mouse.wheel_invert"),
+                            LABEL_W,
+                        ),
+                        label_tone,
+                    ));
+                    spans.push(span(
+                        VALUE_AT,
+                        fit_ellipsis(bool_label(mnk::wheel_invert_setting()), VALUE_W),
+                        Tone::Value,
+                    ));
+                    spans.push(span(
+                        WHEN_AT,
+                        fit_ellipsis(larp_core::i18n::text("menu.when.now"), WHEN_W),
+                        Tone::Now,
+                    ));
+                }
+                ControlsRow::VehicleAutoCenter => {
+                    spans.push(span(
+                        LABEL_AT,
+                        fit_ellipsis(
+                            larp_core::i18n::text("menu.controls.mouse.auto_center"),
+                            LABEL_W,
+                        ),
+                        label_tone,
+                    ));
+                    spans.push(span(
+                        VALUE_AT,
+                        fit_ellipsis(bool_label(mnk::vehicle_auto_center_setting()), VALUE_W),
+                        Tone::Value,
+                    ));
+                    spans.push(span(
+                        WHEN_AT,
+                        fit_ellipsis(larp_core::i18n::text("menu.when.now"), WHEN_W),
+                        Tone::Now,
+                    ));
+                }
+                ControlsRow::Keybind { label, bind_index } => {
+                    spans.push(span(LABEL_AT, fit_ellipsis(label, LABEL_W), label_tone));
+                    if let Some((_, is_sec, _)) = s.menu.capturing.filter(|_| selected) {
+                        row_editing = true;
+                        let (p, sec) = mnk::control_pair(bind_index);
+                        let p_disp = if p.is_empty() { "--" } else { p.as_str() };
+                        let s_disp = if sec.is_empty() { "--" } else { sec.as_str() };
+                        let cap_text = if is_sec {
+                            format!("{} | <Press key>", fit_ellipsis(p_disp, 12))
+                        } else {
+                            format!("<Press key> | {}", fit_ellipsis(s_disp, 12))
+                        };
+                        spans.push(span(
+                            VALUE_AT,
+                            fit_ellipsis(&cap_text, VALUE_W),
+                            Tone::Heading,
+                        ));
+                        spans.push(span(WHEN_AT, fit_ellipsis("Esc cancel", WHEN_W), Tone::Later));
+                    } else {
+                        spans.push(span(
+                            VALUE_AT,
+                            fit_ellipsis(&mnk::control_pair_display(bind_index), VALUE_W),
+                            Tone::Value,
+                        ));
+                        spans.push(span(
+                            WHEN_AT,
+                            fit_ellipsis(larp_core::i18n::text("menu.when.now"), WHEN_W),
+                            Tone::Now,
+                        ));
+                    }
+                }
+                ControlsRow::ResetAll => {
+                    spans.push(span(
+                        LABEL_AT,
+                        fit_ellipsis(larp_core::i18n::text("menu.controls.reset_all"), LABEL_W),
+                        label_tone,
+                    ));
+                    spans.push(span(VALUE_AT, fit_ellipsis("Press Enter", VALUE_W), Tone::Value));
+                    spans.push(span(
+                        WHEN_AT,
+                        fit_ellipsis(larp_core::i18n::text("menu.when.now"), WHEN_W),
+                        Tone::Now,
+                    ));
+                }
             }
             rows.push(row(
                 Band::Option {
                     selected,
-                    editing: capturing,
+                    editing: row_editing,
                     val_col: VALUE_AT,
                     val_end: WHEN_AT - 1,
                     scroll_track: has_scroll,
@@ -909,14 +1301,33 @@ fn show(s: &State) {
     }
     rows.push(rule());
     let (about_text, effect_str, effect_tone, state_line, show_no_hooks) = if is_controls {
-        let about = if let Some(def) = mnk::CONTROL_BINDS.get(at) {
-            format!(
-                "controls.ini: {} (default: {}). Enter rebinds primary key, Del resets row, Backspace clears.",
-                def.ini_key,
-                mnk::control_default_display(at)
-            )
-        } else {
-            "Restores all 21 keyboard & mouse bindings in controls.ini to default values immediately.".to_owned()
+        let about = match controls_row(s.menu.controls_cat, at) {
+            Some(ControlsRow::Category) => {
+                "Select Mouse & Camera or one of 8 keybind categories (Enter then Left/Right to choose, Space for next).".to_owned()
+            }
+            Some(ControlsRow::MouseSensitivity) => {
+                "Adjust how fast the camera turns (controls.ini: sensitivity, default: 1.0). Enter chooses, Del resets.".to_owned()
+            }
+            Some(ControlsRow::MouseInvertY) => {
+                "Flip up and down camera movement (controls.ini: invert_y, default: off). Enter toggles, Del resets.".to_owned()
+            }
+            Some(ControlsRow::WheelInvert) => {
+                "Reverse scroll direction in menus and weapon wheels (controls.ini: wheel_invert, default: off). Enter toggles, Del resets.".to_owned()
+            }
+            Some(ControlsRow::VehicleAutoCenter) => {
+                "Gently centers the camera behind you while driving (controls.ini: vehicle_auto_center, default: on). Enter toggles, Del resets.".to_owned()
+            }
+            Some(ControlsRow::Keybind { bind_index, .. }) => {
+                let def = &mnk::CONTROL_BINDS[bind_index];
+                format!(
+                    "controls.ini: {} (default: {}). Enter rebinds Primary, Space rebinds Secondary, Del resets, Bksp clears.",
+                    def.ini_key,
+                    mnk::control_default_pair_display(bind_index)
+                )
+            }
+            Some(ControlsRow::ResetAll) | None => {
+                "Restores all 21 keybinds and 4 mouse/camera settings in controls.ini to default values immediately.".to_owned()
+            }
         };
         (
             about,
@@ -986,10 +1397,10 @@ fn show(s: &State) {
     rows.push(rule());
     let hints = if s.menu.capturing.is_some() {
         larp_core::i18n::text("menu.hints.controls_capture")
-    } else if is_controls {
-        larp_core::i18n::text("menu.hints.controls")
     } else if s.menu.edit.is_some() {
         larp_core::i18n::text("menu.hints.edit")
+    } else if is_controls {
+        larp_core::i18n::text("menu.hints.controls")
     } else {
         larp_core::i18n::text("menu.hints.browse")
     };
@@ -1130,5 +1541,41 @@ mod mouse_tests {
         }
         let borderless = s.opts.iter().find(|o| o.def.key == "borderless").unwrap();
         assert_eq!(borderless.display_current(), "default (auto)");
+    }
+
+    #[test]
+    fn controls_categories_switch_and_left_right_keeps_tab_navigation() {
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut menu = Menu::default();
+        menu.open = true;
+        menu.page = 1; // Controls
+        let mut s = test_state(menu);
+
+        assert_eq!(controls_list_len(s.menu.controls_cat), 6);
+        assert_eq!(s.menu.controls_cat, CONTROLS_CAT_MOUSE);
+
+        // Right on Controls switches to Untested tab cleanly without getting stuck.
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.page, 2);
+        act_on(&mut s, LEFT);
+        assert_eq!(s.menu.page, 1);
+
+        // Enter on Category row opens inline selector; Right chooses On Foot; Enter applies.
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.edit, Some(0));
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.edit, Some(1));
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.edit, None);
+        assert_eq!(s.menu.controls_cat, 1);
+        assert_eq!(controls_list_len(s.menu.controls_cat), 23);
+
+        // Space on a Keybind row starts Secondary capture; F10/Esc are rejected safely.
+        act_on(&mut s, DOWN);
+        act_on(&mut s, REBIND_SECONDARY);
+        assert_eq!(s.menu.capturing, Some((0, true, "Move Forward")));
+        apply_captured_vk(&mut s, 0, true, "Move Forward", 0x79);
+        assert!(s.menu.capturing.is_none());
+        assert!(s.menu.note.as_deref().is_some_and(|n| n.contains("reserved")));
     }
 }

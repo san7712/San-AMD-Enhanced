@@ -26,8 +26,8 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("San AMD-Enhanced Launcher")]
 [assembly: System.Reflection.AssemblyProduct("San AMD-Enhanced")]
-[assembly: System.Reflection.AssemblyVersion("1.4.3.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.3.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.0.0")]
 
 public sealed class F10Option
 {
@@ -190,7 +190,7 @@ public class SanLauncherWindow : Window
                (physGb <= LowRamPagefileTriggerGb && pagefileGb < MinRecommendedPagefileGb);
     }
 
-    private const string DefaultAppVersion = "1.4.3";
+    private const string DefaultAppVersion = "1.5.0";
 
     private readonly string baseDir;
     private readonly string cfgPath;
@@ -561,9 +561,62 @@ public class SanLauncherWindow : Window
 
     // Auto-download DLL state
     private bool dllDownloadRunning = false;
+    private bool dllDeleteRunning = false;
     private bool d3dAutoRepairAttempted = false;
     private readonly object agilityCacheLock = new object();
     private AgilitySdkCacheEntry agilitySdkCache = null;
+
+    private const string XessSdkArchiveUrl = "https://github.com/intel/xess/archive/refs/tags/v3.0.2.zip";
+
+    private enum ManagedDllGroup
+    {
+        AgilitySdk,
+        Sdl3,
+        FidelityFx,
+        XeSs
+    }
+
+    private sealed class ManagedDllSpec
+    {
+        public readonly string Id;
+        public readonly string FileName;
+        public readonly string RoleLabel;
+        public readonly string SubDir;
+        public readonly ManagedDllGroup Group;
+        public readonly bool RequiredForLaunch;
+
+        public ManagedDllSpec(string id, string fileName, string roleLabel, string subDir, ManagedDllGroup group, bool requiredForLaunch)
+        {
+            Id = id;
+            FileName = fileName;
+            RoleLabel = roleLabel;
+            SubDir = subDir;
+            Group = group;
+            RequiredForLaunch = requiredForLaunch;
+        }
+    }
+
+    private sealed class ManagedDllRowUi
+    {
+        public ManagedDllSpec Spec;
+        public Border StatusPill;
+        public TextBlock StatusPillText;
+        public Button DownloadButton;
+        public Button DeleteButton;
+    }
+
+    private static readonly ManagedDllSpec[] ManagedDllSpecs = new ManagedDllSpec[]
+    {
+        new ManagedDllSpec("d3d12core", "D3D12Core.dll", "DirectX 12 Agility SDK 1.620.2 Core", "D3D12", ManagedDllGroup.AgilitySdk, true),
+        new ManagedDllSpec("d3d12sdklayers", "d3d12SDKLayers.dll", "DirectX 12 Agility SDK 1.620.2 SDK Layers", "D3D12", ManagedDllGroup.AgilitySdk, true),
+        new ManagedDllSpec("sdl3", "SDL3.dll", "SDL3 Controller & DualSense Input Runtime", "", ManagedDllGroup.Sdl3, false),
+        new ManagedDllSpec("fsr_loader", "amd_fidelityfx_loader_dx12.dll", "AMD FidelityFX DX12 Loader", "fsr", ManagedDllGroup.FidelityFx, false),
+        new ManagedDllSpec("fsr_upscaler", "amd_fidelityfx_upscaler_dx12.dll", "AMD FidelityFX Super Resolution (FSR 3.1 / 4)", "fsr", ManagedDllGroup.FidelityFx, false),
+        new ManagedDllSpec("fsr_fg", "amd_fidelityfx_framegeneration_dx12.dll", "AMD FidelityFX Frame Generation", "fsr", ManagedDllGroup.FidelityFx, false),
+        new ManagedDllSpec("xess_sr", "libxess.dll", "Intel XeSS 3.0.2 Super Resolution", "xess", ManagedDllGroup.XeSs, false),
+        new ManagedDllSpec("xess_fg", "libxess_fg.dll", "Intel XeSS 3.0.2 Frame Generation", "xess", ManagedDllGroup.XeSs, false),
+        new ManagedDllSpec("xell", "libxell.dll", "Intel XeLL 1.3.2 Low Latency", "xess", ManagedDllGroup.XeSs, false)
+    };
 
     private sealed class AgilitySdkCacheEntry
     {
@@ -571,6 +624,8 @@ public class SanLauncherWindow : Window
         public int ExpectedSdk;
         public bool Ok;
         public bool Mismatch;
+        public bool CoreOk;
+        public bool LayersOk;
         public string CheckLabel;
         public string VersionTag;
     }
@@ -646,6 +701,8 @@ public class SanLauncherWindow : Window
     private Button btnDownloadDlls;
     private ProgressBar pbDllDownload;
     private TextBlock lblDllDownloadStatus;
+    private StackPanel pnlManagedDlls;
+    private readonly List<ManagedDllRowUi> managedDllRows = new List<ManagedDllRowUi>();
     private TextBlock lblUpdateCurrentVer;
     private TextBlock lblUpdateStatus;
     private Button btnCheckUpdate;
@@ -1964,6 +2021,8 @@ public class SanLauncherWindow : Window
 
         bool ok;
         bool mismatch = false;
+        bool coreOk = false;
+        bool layersOk = false;
         string checkLabel;
         string versionTag = "missing";
 
@@ -2017,8 +2076,10 @@ public class SanLauncherWindow : Window
 
             bool fviOk = (maj == 1 && min == expectedSdk && bld >= 2);
             bool sdkOk = hasSdkExport && (coreSdkVer == (uint)expectedSdk);
+            coreOk = coreX64 && sdkOk && fviOk;
+            layersOk = layersPresent && layersX64;
 
-            if (!coreX64 || !sdkOk || !fviOk || !layersPresent || !layersX64)
+            if (!coreOk || !layersOk)
             {
                 ok = false;
                 mismatch = true;
@@ -2043,6 +2104,8 @@ public class SanLauncherWindow : Window
             ExpectedSdk = expectedSdk,
             Ok = ok,
             Mismatch = mismatch,
+            CoreOk = coreOk,
+            LayersOk = layersOk,
             CheckLabel = checkLabel,
             VersionTag = versionTag
         };
@@ -4025,12 +4088,16 @@ public class SanLauncherWindow : Window
 
         heroStack.Children.Add(heroActions);
 
-        // Subtle divider + Compact Bottom Toggles + Full-Width Active Preset Summary
+        // Subtle divider + Compact Bottom Toggles (Col 0) + Right-Aligned Active Preset Summary (Col 1)
         Border heroDiv = MakeDivider();
         heroDiv.Margin = new Thickness(0, 10, 0, 9);
         heroStack.Children.Add(heroDiv);
 
-        WrapPanel quickTogglesWrap = new WrapPanel
+        Grid bottomToggleGrid = new Grid();
+        bottomToggleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        bottomToggleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        StackPanel quickTogglesWrap = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             HorizontalAlignment = HorizontalAlignment.Left,
@@ -4099,7 +4166,7 @@ public class SanLauncherWindow : Window
             Orientation = Orientation.Horizontal,
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 16, 0),
+            Margin = new Thickness(0),
             ToolTip = "Enable Spotify integration in the in-game radio wheel (requires Spotify Desktop app). D-pad Left + X/B (or Square/Circle) skips tracks."
         };
         ToolTipService.SetInitialShowDelay(spotifyRadioRow, 150);
@@ -4139,19 +4206,23 @@ public class SanLauncherWindow : Window
         spotifyRadioRow.Children.Add(lblSpotifyRadio);
         quickTogglesWrap.Children.Add(spotifyRadioRow);
 
-        heroStack.Children.Add(quickTogglesWrap);
+        Grid.SetColumn(quickTogglesWrap, 0);
+        bottomToggleGrid.Children.Add(quickTogglesWrap);
 
         lblPlaySummary = new TextBlock
         {
             FontSize = 12,
-            Margin = new Thickness(0, 8, 0, 0),
+            Margin = new Thickness(18, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Left,
+            HorizontalAlignment = HorizontalAlignment.Right,
             TextWrapping = TextWrapping.Wrap,
-            TextAlignment = TextAlignment.Left
+            TextAlignment = TextAlignment.Right
         };
         lblPlaySummary.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
-        heroStack.Children.Add(lblPlaySummary);
+        Grid.SetColumn(lblPlaySummary, 1);
+        bottomToggleGrid.Children.Add(lblPlaySummary);
+
+        heroStack.Children.Add(bottomToggleGrid);
 
         Border heroCard = MakeCard(heroStack);
         heroCard.Padding = new Thickness(18, 13, 18, 12);
@@ -4445,19 +4516,37 @@ public class SanLauncherWindow : Window
         dirStack.Children.Add(lblResolvedExe);
         sp.Children.Add(MakeCard(dirStack));
 
-        // Dependency health + Auto-Download Missing DLLs card
+        // Dependency health + Managed Runtime DLLs card
         StackPanel depStack = new StackPanel();
-        depStack.Children.Add(MakeSectionLabel("RUNTIME DLL & SHADER HEALTH CHECK"));
+        depStack.Children.Add(MakeSectionLabel("RUNTIME & SHADER HEALTH CHECK"));
         pnlChecks = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
         depStack.Children.Add(pnlChecks);
 
-        StackPanel dlRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 0) };
-        btnDownloadDlls = MakeButton("Auto-Download Missing DLLs", "Accent", "AccentFg", 205, 34, 12.5, true);
+        Border dllDiv = MakeDivider();
+        dllDiv.Margin = new Thickness(0, 12, 0, 12);
+        depStack.Children.Add(dllDiv);
+
+        depStack.Children.Add(MakeSectionLabel("MANAGED RUNTIME DLLS"));
+
+        Grid dlRow = new Grid { Margin = new Thickness(0, 8, 0, 0) };
+        dlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        dlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        btnDownloadDlls = MakeButton("Auto-Download All DLLs", "Accent", "AccentFg", 188, 34, 12.5, true);
         btnDownloadDlls.Click += delegate { StartMissingDllDownload(); };
+        Grid.SetColumn(btnDownloadDlls, 0);
         dlRow.Children.Add(btnDownloadDlls);
 
-        lblDllDownloadStatus = new TextBlock { Text = "Checks bin\\D3D12, bin\\SDL3.dll, and bin\\fsr from official releases.", FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0), TextWrapping = TextWrapping.Wrap };
+        lblDllDownloadStatus = new TextBlock
+        {
+            Text = "Manages DirectX 12 Agility SDK 1.620.2, SDL3, AMD FidelityFX FSR, and Intel XeSS 3.0.2.",
+            FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(12, 0, 0, 0),
+            TextWrapping = TextWrapping.Wrap
+        };
         lblDllDownloadStatus.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+        Grid.SetColumn(lblDllDownloadStatus, 1);
         dlRow.Children.Add(lblDllDownloadStatus);
         depStack.Children.Add(dlRow);
 
@@ -4465,6 +4554,10 @@ public class SanLauncherWindow : Window
         pbDllDownload.Margin = new Thickness(0, 8, 0, 0);
         pbDllDownload.Visibility = Visibility.Collapsed;
         depStack.Children.Add(pbDllDownload);
+
+        pnlManagedDlls = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+        BuildManagedDllRows();
+        depStack.Children.Add(pnlManagedDlls);
 
         sp.Children.Add(MakeCard(depStack));
 
@@ -5600,20 +5693,14 @@ public class SanLauncherWindow : Window
         {
             bool exeOk = !string.IsNullOrEmpty(gameExe) && File.Exists(gameExe);
             bool larpOk = File.Exists(System.IO.Path.Combine(baseDir, "bin", "larp.exe"));
-            bool d3dOk;
-            bool d3dMismatch;
-            string d3dCheckLabel;
-            string d3dVerTag;
-            InspectAgilitySdk(out d3dOk, out d3dMismatch, out d3dCheckLabel, out d3dVerTag);
+            AgilitySdkCacheEntry agilityState = GetOrComputeAgilitySdkState();
+            bool d3dOk = agilityState.Ok;
+            bool d3dMismatch = agilityState.Mismatch;
+            string d3dCheckLabel = agilityState.CheckLabel;
             bool shadersOk = HasFiles(System.IO.Path.Combine(baseDir, "bin", "shader-replace"), "*.dxil");
-            bool fsrLoaderOk = File.Exists(System.IO.Path.Combine(baseDir, "bin", "fsr", "amd_fidelityfx_loader_dx12.dll"));
-            bool fsrUpscalerOk = File.Exists(System.IO.Path.Combine(baseDir, "bin", "fsr", "amd_fidelityfx_upscaler_dx12.dll"));
-            bool fsrFgOk = File.Exists(System.IO.Path.Combine(baseDir, "bin", "fsr", "amd_fidelityfx_framegeneration_dx12.dll"));
-            bool fsrOk = fsrLoaderOk && fsrUpscalerOk;
             bool xessSrOk = HasXeSsSrDll();
             bool xFgOk, xEllOk;
             bool xessFgOk = HasXeSsFgDlls(out xFgOk, out xEllOk);
-            bool sdlOk = File.Exists(System.IO.Path.Combine(baseDir, "bin", "SDL3.dll"));
 
             string fsrDetail;
             bool fsrReady;
@@ -5795,8 +5882,9 @@ public class SanLauncherWindow : Window
                     lblPlayXessNoticeText.Text = BuildMissingXessNotice(isXessUpscaler, string.Equals(quickFgChoice, "xess", StringComparison.OrdinalIgnoreCase), xessSrOk, xFgOk, xEllOk);
                     if (btnPlayDownloadXess != null)
                     {
-                        btnPlayDownloadXess.IsEnabled = !xessDownloadRunning;
-                        btnPlayDownloadXess.Content = xessDownloadRunning ? "Downloading..." : "Download XeSS";
+                        bool busy = IsDllBusy();
+                        btnPlayDownloadXess.IsEnabled = !busy;
+                        btnPlayDownloadXess.Content = busy ? "Downloading..." : "Download XeSS";
                     }
                     cardPlayXessNotice.Visibility = Visibility.Visible;
                 }
@@ -5884,21 +5972,18 @@ public class SanLauncherWindow : Window
                 AddCheckRow("Runtime executable (bin\\larp.exe)", larpOk, true);
                 AddCheckRow(d3dCheckLabel, d3dOk, true, d3dMismatch ? "[MISMATCH]" : null);
                 AddCheckRow("Optimized HLSL Shaders (bin\\shader-replace\\*.dxil)", shadersOk, true);
-                AddCheckRow("AMD FidelityFX Upscaler (" + fsrLabel + ")", fsrOk, false);
-                AddCheckRow("AMD FSR Frame Generation (bin\\fsr\\amd_fidelityfx_framegeneration_dx12.dll)", fsrFgOk, false);
-                AddCheckRow("Intel XeSS Super Resolution (bin\\xess\\libxess.dll)", xessSrOk, false);
-                AddCheckRow("Intel XeSS Frame Generation (bin\\xess\\libxess_fg.dll + libxell.dll)", xessFgOk, false);
-                AddCheckRow("SDL3 Controller Support (bin\\SDL3.dll)", sdlOk, false);
                 AddInfoRow(
                     detectedReBarState == "on" ? "[OK]" : (detectedReBarState == "off" ? "[TIP]" : "[INFO]"),
                     detectedReBarStatus,
                     detectedReBarState == "on" ? "OkGreen" : (detectedReBarState == "off" ? "WarnAmber" : "FgMuted"));
             }
 
-            if (btnDownloadDlls != null)
-                btnDownloadDlls.IsEnabled = !dllDownloadRunning;
+            RefreshManagedDllRowsUi(agilityState);
 
-            if (d3dMismatch && !d3dAutoRepairAttempted && !dllDownloadRunning)
+            if (btnDownloadDlls != null)
+                btnDownloadDlls.IsEnabled = !IsDllBusy();
+
+            if (d3dMismatch && !d3dAutoRepairAttempted && !IsDllBusy())
             {
                 d3dAutoRepairAttempted = true;
                 Dispatcher.BeginInvoke(new Action(delegate { StartMissingDllDownload(); }));
@@ -6107,43 +6192,756 @@ public class SanLauncherWindow : Window
         SetStatusText(lblPlayFeedback, "Advanced engine tuning reset to hardware-aware recommended defaults.", "OkGreen");
     }
 
-    // ==================== AUTO-DOWNLOAD MISSING DLLS ====================
-    private void StartMissingDllDownload()
+    // ==================== MANAGED DLLS & AUTO-DOWNLOAD ====================
+    private bool IsDllBusy()
     {
-        if (dllDownloadRunning) return;
+        return dllDownloadRunning || dllDeleteRunning || xessDownloadRunning;
+    }
 
-        string binDir = System.IO.Path.Combine(baseDir, "bin");
-        string d3dDir = System.IO.Path.Combine(binDir, "D3D12");
-        string fsrDir = System.IO.Path.Combine(binDir, "fsr");
-        string licDir = System.IO.Path.Combine(baseDir, "licenses");
+    private string GetManagedDllPrimaryPath(ManagedDllSpec spec)
+    {
+        return GetManagedDllPrimaryPath(baseDir, spec);
+    }
 
-        bool d3dOk;
-        bool d3dMismatch;
-        string d3dCheckLabel;
-        string d3dVerTag;
-        InspectAgilitySdk(out d3dOk, out d3dMismatch, out d3dCheckLabel, out d3dVerTag);
+    private static string GetManagedDllPrimaryPath(string rootDir, ManagedDllSpec spec)
+    {
+        string binDir = System.IO.Path.Combine(rootDir, "bin");
+        if (string.IsNullOrEmpty(spec.SubDir))
+            return System.IO.Path.Combine(binDir, spec.FileName);
+        return System.IO.Path.Combine(binDir, spec.SubDir, spec.FileName);
+    }
 
-        bool needD3D = !d3dOk;
-        bool needSdl = !File.Exists(System.IO.Path.Combine(binDir, "SDL3.dll"));
-        bool needFsr = !File.Exists(System.IO.Path.Combine(fsrDir, "amd_fidelityfx_loader_dx12.dll")) ||
-                       !File.Exists(System.IO.Path.Combine(fsrDir, "amd_fidelityfx_upscaler_dx12.dll")) ||
-                       !File.Exists(System.IO.Path.Combine(fsrDir, "amd_fidelityfx_framegeneration_dx12.dll"));
+    private string GetManagedDllDisplayRelPath(ManagedDllSpec spec)
+    {
+        if (string.IsNullOrEmpty(spec.SubDir))
+            return "bin\\" + spec.FileName;
+        return "bin\\" + spec.SubDir + "\\" + spec.FileName;
+    }
 
-        if (!needD3D && !needSdl && !needFsr)
+    private bool TryGetExistingManagedDllPath(ManagedDllSpec spec, out string existingPath)
+    {
+        string primary = GetManagedDllPrimaryPath(spec);
+        if (File.Exists(primary))
         {
-            SetStatusText(lblDllDownloadStatus, "All runtime DLLs (Agility SDK 1.620.2, SDL3, FidelityFX FSR) are verified and up to date.", "OkGreen");
-            if (pbDllDownload != null) pbDllDownload.Visibility = Visibility.Collapsed;
+            existingPath = primary;
+            return true;
+        }
+        if (spec.Group == ManagedDllGroup.XeSs)
+        {
+            string alt = System.IO.Path.Combine(baseDir, "bin", spec.FileName);
+            if (File.Exists(alt))
+            {
+                existingPath = alt;
+                return true;
+            }
+        }
+        existingPath = primary;
+        return false;
+    }
+
+    private static string FormatBytesShort(long bytes)
+    {
+        if (bytes >= 1024L * 1024L)
+            return (bytes / (1024.0 * 1024.0)).ToString("0.0", CultureInfo.InvariantCulture) + " MB";
+        if (bytes >= 1024L)
+            return Math.Max(1L, bytes / 1024L).ToString(CultureInfo.InvariantCulture) + " KB";
+        return bytes.ToString(CultureInfo.InvariantCulture) + " B";
+    }
+
+    private void BuildManagedDllRows()
+    {
+        if (pnlManagedDlls == null) return;
+        pnlManagedDlls.Children.Clear();
+        managedDllRows.Clear();
+
+        for (int i = 0; i < ManagedDllSpecs.Length; i++)
+        {
+            ManagedDllSpec spec = ManagedDllSpecs[i];
+            bool isLast = (i == ManagedDllSpecs.Length - 1);
+
+            Border rowBorder = new Border
+            {
+                BorderThickness = new Thickness(0, 0, 0, isLast ? 0 : 1),
+                Padding = new Thickness(0, 8, 0, 8)
+            };
+            rowBorder.SetResourceReference(Border.BorderBrushProperty, "BorderSub");
+
+            Grid rowGrid = new Grid();
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel infoCol = new StackPanel
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 12, 0)
+            };
+            TextBlock lblTitle = new TextBlock
+            {
+                Text = spec.FileName + " \u2014 " + spec.RoleLabel,
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap
+            };
+            lblTitle.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+            infoCol.Children.Add(lblTitle);
+
+            TextBlock lblPath = new TextBlock
+            {
+                Text = GetManagedDllDisplayRelPath(spec),
+                FontSize = 11,
+                Margin = new Thickness(0, 1, 0, 0)
+            };
+            lblPath.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+            infoCol.Children.Add(lblPath);
+
+            Grid.SetColumn(infoCol, 0);
+            rowGrid.Children.Add(infoCol);
+
+            Border statusPill = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(9, 3, 9, 3),
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            TextBlock statusText = new TextBlock
+            {
+                Text = "Missing",
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold
+            };
+            statusPill.Child = statusText;
+            Grid.SetColumn(statusPill, 1);
+            rowGrid.Children.Add(statusPill);
+
+            ManagedDllSpec capturedSpec = spec;
+
+            Button btnDl = MakeButton("Download", "BgInput", "FgPrimary", 84, 28, 11.5, true);
+            btnDl.Margin = new Thickness(0, 0, 6, 0);
+            btnDl.VerticalAlignment = VerticalAlignment.Center;
+            btnDl.ToolTip = "Download and install " + spec.FileName + " into " + GetManagedDllDisplayRelPath(spec);
+            btnDl.Click += delegate { StartSingleDllDownload(capturedSpec); };
+            Grid.SetColumn(btnDl, 2);
+            rowGrid.Children.Add(btnDl);
+
+            Button btnDel = MakeButton("Delete", "BgInput", "FgPrimary", 68, 28, 11.5, false);
+            btnDel.VerticalAlignment = VerticalAlignment.Center;
+            btnDel.ToolTip = "Remove " + spec.FileName + " from disk";
+            btnDel.Click += delegate { DeleteManagedDll(capturedSpec); };
+            Grid.SetColumn(btnDel, 3);
+            rowGrid.Children.Add(btnDel);
+
+            rowBorder.Child = rowGrid;
+            pnlManagedDlls.Children.Add(rowBorder);
+
+            managedDllRows.Add(new ManagedDllRowUi
+            {
+                Spec = spec,
+                StatusPill = statusPill,
+                StatusPillText = statusText,
+                DownloadButton = btnDl,
+                DeleteButton = btnDel
+            });
+        }
+    }
+
+    private void RefreshManagedDllRowsUi(AgilitySdkCacheEntry agilityState)
+    {
+        if (managedDllRows.Count == 0) return;
+
+        bool busy = IsDllBusy();
+        for (int i = 0; i < managedDllRows.Count; i++)
+        {
+            ManagedDllRowUi row = managedDllRows[i];
+            ManagedDllSpec spec = row.Spec;
+            string existingPath;
+            bool exists = TryGetExistingManagedDllPath(spec, out existingPath);
+            bool agilityMismatch = false;
+            if (exists && spec.Group == ManagedDllGroup.AgilitySdk && agilityState != null)
+            {
+                if (string.Equals(spec.FileName, "D3D12Core.dll", StringComparison.OrdinalIgnoreCase))
+                    agilityMismatch = !agilityState.CoreOk;
+                else if (string.Equals(spec.FileName, "d3d12SDKLayers.dll", StringComparison.OrdinalIgnoreCase))
+                    agilityMismatch = !agilityState.LayersOk;
+            }
+
+            string sizeText = "";
+            if (exists)
+            {
+                try
+                {
+                    FileInfo fi = new FileInfo(existingPath);
+                    if (fi.Exists)
+                        sizeText = FormatBytesShort(fi.Length);
+                }
+                catch { }
+            }
+
+            if (exists && !agilityMismatch)
+            {
+                row.StatusPillText.Text = string.IsNullOrEmpty(sizeText) ? "Installed" : ("Installed (" + sizeText + ")");
+                row.StatusPill.SetResourceReference(Border.BackgroundProperty, "OkSoft");
+                row.StatusPill.SetResourceReference(Border.BorderBrushProperty, "OkGreen");
+                row.StatusPillText.SetResourceReference(TextBlock.ForegroundProperty, "OkGreen");
+                row.StatusPill.ToolTip = "Installed at " + existingPath;
+            }
+            else if (exists && agilityMismatch)
+            {
+                row.StatusPillText.Text = string.IsNullOrEmpty(sizeText) ? "Mismatch" : ("Mismatch (" + sizeText + ")");
+                row.StatusPill.SetResourceReference(Border.BackgroundProperty, "WarnSoft");
+                row.StatusPill.SetResourceReference(Border.BorderBrushProperty, "WarnAmber");
+                row.StatusPillText.SetResourceReference(TextBlock.ForegroundProperty, "WarnAmber");
+                row.StatusPill.ToolTip = (agilityState != null && !string.IsNullOrEmpty(agilityState.CheckLabel))
+                    ? agilityState.CheckLabel
+                    : "Version or architecture mismatch detected.";
+            }
+            else
+            {
+                row.StatusPillText.Text = "Missing";
+                row.StatusPill.SetResourceReference(Border.BackgroundProperty, spec.RequiredForLaunch ? "WarnSoft" : "BgPill");
+                row.StatusPill.SetResourceReference(Border.BorderBrushProperty, spec.RequiredForLaunch ? "WarnAmber" : "BorderSub");
+                row.StatusPillText.SetResourceReference(TextBlock.ForegroundProperty, spec.RequiredForLaunch ? "WarnAmber" : "FgMuted");
+                row.StatusPill.ToolTip = GetManagedDllDisplayRelPath(spec) + " is not installed.";
+            }
+
+            row.DownloadButton.IsEnabled = !busy;
+            row.DeleteButton.IsEnabled = !busy && exists;
+        }
+    }
+
+    private List<ManagedDllSpec> GetMissingOrMismatchedDllSpecs()
+    {
+        AgilitySdkCacheEntry agilityState = GetOrComputeAgilitySdkState();
+        List<ManagedDllSpec> missing = new List<ManagedDllSpec>();
+        for (int i = 0; i < ManagedDllSpecs.Length; i++)
+        {
+            ManagedDllSpec spec = ManagedDllSpecs[i];
+            string existingPath;
+            bool exists = TryGetExistingManagedDllPath(spec, out existingPath);
+            bool needRepair = false;
+            if (exists && spec.Group == ManagedDllGroup.AgilitySdk)
+            {
+                if (string.Equals(spec.FileName, "D3D12Core.dll", StringComparison.OrdinalIgnoreCase))
+                    needRepair = !agilityState.CoreOk;
+                else if (string.Equals(spec.FileName, "d3d12SDKLayers.dll", StringComparison.OrdinalIgnoreCase))
+                    needRepair = !agilityState.LayersOk;
+            }
+            if (!exists || needRepair)
+                missing.Add(spec);
+        }
+        return missing;
+    }
+
+    private void DeleteManagedDll(ManagedDllSpec spec)
+    {
+        if (spec == null || IsDllBusy()) return;
+
+        List<string> pathsToDelete = new List<string>();
+        string primaryPath = GetManagedDllPrimaryPath(spec);
+        if (File.Exists(primaryPath))
+            pathsToDelete.Add(primaryPath);
+        if (spec.Group == ManagedDllGroup.XeSs)
+        {
+            string altPath = System.IO.Path.Combine(baseDir, "bin", spec.FileName);
+            if (File.Exists(altPath) && !string.Equals(altPath, primaryPath, StringComparison.OrdinalIgnoreCase))
+                pathsToDelete.Add(altPath);
+        }
+
+        if (pathsToDelete.Count == 0)
+        {
+            RefreshAll();
             return;
         }
 
+        dllDeleteRunning = true;
+        try
+        {
+            for (int i = 0; i < pathsToDelete.Count; i++)
+            {
+                string p = pathsToDelete[i];
+                try
+                {
+                    FileAttributes attr = File.GetAttributes(p);
+                    if ((attr & FileAttributes.ReadOnly) != 0)
+                        File.SetAttributes(p, attr & ~FileAttributes.ReadOnly);
+                }
+                catch { }
+                File.Delete(p);
+            }
+
+            if (spec.Group == ManagedDllGroup.AgilitySdk)
+            {
+                d3dAutoRepairAttempted = true;
+                InvalidateAgilitySdkCache();
+            }
+
+            SetStatusText(lblDllDownloadStatus, "Deleted " + spec.FileName + ".", "OkGreen");
+        }
+        catch (Exception ex)
+        {
+            string msg = "Could not delete " + spec.FileName + " because it may be locked by a running game or another process. Close the game and try again.\n\n" + ex.Message;
+            SetStatusText(lblDllDownloadStatus, "Delete failed (" + spec.FileName + "): file may be in use by a running game.", "ErrRed");
+            MessageBox.Show(msg, "Cannot Delete DLL", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            dllDeleteRunning = false;
+            RefreshAll();
+        }
+    }
+
+    private static void ValidateDownloadedDll(string filePath, string expectedFileName)
+    {
+        FileInfo fi = new FileInfo(filePath);
+        if (!fi.Exists || fi.Length <= 4096)
+            throw new IOException(expectedFileName + " download/extraction was invalid or too small (" + (fi.Exists ? fi.Length.ToString(CultureInfo.InvariantCulture) : "0") + " bytes).");
+
+        using (FileStream fs = File.OpenRead(filePath))
+        {
+            byte[] mz = new byte[64];
+            if (fs.Read(mz, 0, 64) < 64 || mz[0] != 0x4D || mz[1] != 0x5A)
+                throw new IOException(expectedFileName + " failed PE MZ header validation.");
+
+            int peOff = BitConverter.ToInt32(mz, 0x3C);
+            if (peOff < 0 || peOff + 6 > fi.Length)
+                throw new IOException(expectedFileName + " has an invalid PE header offset.");
+
+            fs.Seek(peOff, SeekOrigin.Begin);
+            byte[] peHdr = new byte[6];
+            if (fs.Read(peHdr, 0, 6) < 6 || BitConverter.ToUInt32(peHdr, 0) != 0x00004550)
+                throw new IOException(expectedFileName + " failed PE signature validation.");
+
+            ushort machine = BitConverter.ToUInt16(peHdr, 4);
+            if (machine != 0x8664)
+                throw new IOException(expectedFileName + " is not an x64 DLL (machine 0x" + machine.ToString("X4", CultureInfo.InvariantCulture) + ").");
+        }
+    }
+
+    private static ZipArchiveEntry FindArchiveEntry(ZipArchive zip, string fileName, string requiredPathToken, bool preferX64Release)
+    {
+        ZipArchiveEntry fallback = null;
+        string normRequired = string.IsNullOrEmpty(requiredPathToken)
+            ? null
+            : requiredPathToken.Replace('\\', '/');
+
+        for (int i = 0; i < zip.Entries.Count; i++)
+        {
+            ZipArchiveEntry entry = zip.Entries[i];
+            if (entry == null || string.IsNullOrEmpty(entry.Name)) continue;
+            if (!string.Equals(entry.Name, fileName, StringComparison.OrdinalIgnoreCase)) continue;
+
+            string normFull = entry.FullName.Replace('\\', '/');
+            if (!string.IsNullOrEmpty(normRequired) &&
+                normFull.IndexOf(normRequired, StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                if (fallback == null) fallback = entry;
+                continue;
+            }
+
+            if (preferX64Release)
+            {
+                if (normFull.IndexOf("x86", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    normFull.IndexOf("arm64", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    normFull.IndexOf("Debug", StringComparison.OrdinalIgnoreCase) < 0)
+                    return entry;
+                if (fallback == null) fallback = entry;
+            }
+            else
+            {
+                return entry;
+            }
+        }
+        return fallback;
+    }
+
+    private static void ExtractZipEntryToTempAndInstall(ZipArchive zip, string fileName, string requiredPathToken, bool preferX64Release, string destPath, string tempWork)
+    {
+        ZipArchiveEntry entry = FindArchiveEntry(zip, fileName, requiredPathToken, preferX64Release);
+        if (entry == null)
+            throw new FileNotFoundException("Expected file missing inside archive: " + fileName);
+
+        string tempFile = System.IO.Path.Combine(tempWork, Guid.NewGuid().ToString("N") + "_" + fileName);
+        using (Stream srcStream = entry.Open())
+        using (FileStream dstStream = new FileStream(tempFile, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            srcStream.CopyTo(dstStream);
+        }
+
+        ValidateDownloadedDll(tempFile, fileName);
+
+        string destDir = System.IO.Path.GetDirectoryName(destPath);
+        if (!string.IsNullOrEmpty(destDir))
+            Directory.CreateDirectory(destDir);
+        CopyRequiredFile(tempFile, destPath);
+    }
+
+    private static void TryExtractZipLicense(ZipArchive zip, string entryName, string destPath)
+    {
+        try
+        {
+            ZipArchiveEntry entry = FindArchiveEntry(zip, entryName, null, false);
+            if (entry == null) return;
+            string destDir = System.IO.Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(destDir))
+                Directory.CreateDirectory(destDir);
+            using (Stream srcStream = entry.Open())
+            using (FileStream dstStream = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                srcStream.CopyTo(dstStream);
+            }
+        }
+        catch { }
+    }
+
+    private void InstallAgilitySdkDllsFromArchive(string targetBaseDir, List<ManagedDllSpec> specsToInstall, string tempWork, Action<string, int> reportProgress)
+    {
+        string d3dDir = System.IO.Path.Combine(targetBaseDir, "bin", "D3D12");
+        string licDir = System.IO.Path.Combine(targetBaseDir, "licenses");
+        Directory.CreateDirectory(d3dDir);
+        Directory.CreateDirectory(licDir);
+
+        if (reportProgress != null)
+            reportProgress("Downloading DirectX 12 Agility SDK " + ExpectedAgilityPackageVersion + "...", 0);
+
+        string d3dZip = System.IO.Path.Combine(tempWork, "d3d12.zip");
+        DownloadFileWithProgress("https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/" + ExpectedAgilityPackageVersion, d3dZip,
+            delegate(int pct)
+            {
+                if (reportProgress != null)
+                    reportProgress("Downloading DirectX 12 Agility SDK... " + pct + "%", Math.Min(90, pct));
+            });
+
+        if (reportProgress != null)
+            reportProgress("Extracting DirectX 12 Agility SDK...", 95);
+
+        using (ZipArchive zip = ZipFile.OpenRead(d3dZip))
+        {
+            for (int i = 0; i < specsToInstall.Count; i++)
+            {
+                ManagedDllSpec spec = specsToInstall[i];
+                string destPath = GetManagedDllPrimaryPath(targetBaseDir, spec);
+                ExtractZipEntryToTempAndInstall(zip, spec.FileName, "build/native/bin/x64/", true, destPath, tempWork);
+            }
+            TryExtractZipLicense(zip, "LICENSE.txt", System.IO.Path.Combine(d3dDir, "microsoft-d3d12-license.txt"));
+            TryExtractZipLicense(zip, "LICENSE.txt", System.IO.Path.Combine(licDir, "microsoft-d3d12-license.txt"));
+        }
+
+        InvalidateAgilitySdkCache();
+        if (File.Exists(System.IO.Path.Combine(d3dDir, "D3D12Core.dll")) &&
+            File.Exists(System.IO.Path.Combine(d3dDir, "d3d12SDKLayers.dll")))
+        {
+            bool verifiedOk, verifiedMismatch;
+            string verifiedLabel, verifiedTag;
+            InspectAgilitySdk(out verifiedOk, out verifiedMismatch, out verifiedLabel, out verifiedTag);
+            if (!verifiedOk)
+                throw new Exception("Agility SDK verification failed after extraction: " + verifiedLabel);
+        }
+    }
+
+    private void InstallSdl3DllFromArchive(string targetBaseDir, List<ManagedDllSpec> specsToInstall, string tempWork, Action<string, int> reportProgress)
+    {
+        string binDir = System.IO.Path.Combine(targetBaseDir, "bin");
+        string licDir = System.IO.Path.Combine(targetBaseDir, "licenses");
+        Directory.CreateDirectory(binDir);
+        Directory.CreateDirectory(licDir);
+
+        if (reportProgress != null)
+            reportProgress("Querying official SDL3 release...", 0);
+
+        string sdlUrl = FindLatestGitHubAsset("https://api.github.com/repos/libsdl-org/SDL/releases?per_page=15", @"^release-3\.", @"^SDL3-.*-win32-x64\.zip$");
+        if (string.IsNullOrEmpty(sdlUrl))
+            throw new Exception("Could not locate an official SDL3 win32-x64 release package.");
+
+        string sdlZip = System.IO.Path.Combine(tempWork, "sdl3.zip");
+        DownloadFileWithProgress(sdlUrl, sdlZip,
+            delegate(int pct)
+            {
+                if (reportProgress != null)
+                    reportProgress("Downloading SDL3... " + pct + "%", Math.Min(90, pct));
+            });
+
+        if (reportProgress != null)
+            reportProgress("Extracting SDL3...", 95);
+
+        using (ZipArchive zip = ZipFile.OpenRead(sdlZip))
+        {
+            for (int i = 0; i < specsToInstall.Count; i++)
+            {
+                ManagedDllSpec spec = specsToInstall[i];
+                ExtractZipEntryToTempAndInstall(zip, spec.FileName, null, true, GetManagedDllPrimaryPath(targetBaseDir, spec), tempWork);
+            }
+            TryExtractZipLicense(zip, "LICENSE.txt", System.IO.Path.Combine(licDir, "SDL3-LICENSE.txt"));
+        }
+    }
+
+    private void InstallFidelityFxDlls(string targetBaseDir, List<ManagedDllSpec> specsToInstall, string tempWork, Action<string, int> reportProgress)
+    {
+        string fsrDir = System.IO.Path.Combine(targetBaseDir, "bin", "fsr");
+        string licDir = System.IO.Path.Combine(targetBaseDir, "licenses");
+        Directory.CreateDirectory(fsrDir);
+        Directory.CreateDirectory(licDir);
+
+        if (reportProgress != null)
+            reportProgress("Querying official AMD FidelityFX SDK release...", 0);
+
+        string ffxExt = System.IO.Path.Combine(tempWork, "ffx");
+        Directory.CreateDirectory(ffxExt);
+
+        string ffxTag = null;
+        List<string> ffxUrls = new List<string>();
+        FindFidelityFxReleaseInfo("https://api.github.com/repos/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases?per_page=10", out ffxTag, ffxUrls);
+        if (string.IsNullOrEmpty(ffxTag) && ffxUrls.Count == 0)
+            throw new Exception("Could not locate an official AMD FidelityFX SDK release.");
+
+        bool gotSignedBinDirect = false;
+        if (!string.IsNullOrEmpty(ffxTag))
+        {
+            try
+            {
+                string rawBase = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/" + ffxTag + "/Kits/FidelityFX";
+                for (int m = 0; m < specsToInstall.Count; m++)
+                {
+                    ManagedDllSpec spec = specsToInstall[m];
+                    int fileIdx = m;
+                    int fileCount = specsToInstall.Count;
+                    string dstTemp = System.IO.Path.Combine(ffxExt, spec.FileName);
+                    DownloadFileWithProgress(rawBase + "/signedbin/" + spec.FileName, dstTemp,
+                        delegate(int pct)
+                        {
+                            if (reportProgress != null)
+                            {
+                                int stepPct = ((fileIdx * 100) + pct) / fileCount;
+                                reportProgress("Downloading AMD FSR (" + spec.FileName + ")... " + pct + "%", stepPct);
+                            }
+                        });
+                    ValidateDownloadedDll(dstTemp, spec.FileName);
+                }
+
+                string dstLicMd = System.IO.Path.Combine(ffxExt, "license.md");
+                try
+                {
+                    DownloadFileWithProgress(rawBase + "/docs/license.md", dstLicMd, delegate(int pct) { });
+                    if (File.Exists(dstLicMd))
+                        File.Copy(dstLicMd, System.IO.Path.Combine(licDir, "FidelityFX-LICENSE.md"), true);
+                }
+                catch { }
+
+                for (int m = 0; m < specsToInstall.Count; m++)
+                {
+                    ManagedDllSpec spec = specsToInstall[m];
+                    CopyRequiredFile(System.IO.Path.Combine(ffxExt, spec.FileName), GetManagedDllPrimaryPath(targetBaseDir, spec));
+                }
+                gotSignedBinDirect = true;
+            }
+            catch
+            {
+                gotSignedBinDirect = false;
+            }
+        }
+
+        if (!gotSignedBinDirect)
+        {
+            if (ffxUrls.Count == 0)
+                throw new Exception("Could not locate an official AMD FidelityFX SDK release package.");
+
+            bool extractedAll = false;
+            for (int u = 0; u < ffxUrls.Count; u++)
+            {
+                string ffxZip = System.IO.Path.Combine(tempWork, "ffx_" + u + ".zip");
+                DownloadFileWithProgress(ffxUrls[u], ffxZip,
+                    delegate(int pct)
+                    {
+                        if (reportProgress != null)
+                            reportProgress("Downloading AMD FidelityFX SDK... " + pct + "%", Math.Min(90, pct));
+                    });
+
+                if (reportProgress != null)
+                    reportProgress("Extracting AMD FidelityFX SDK...", 95);
+
+                using (ZipArchive zip = ZipFile.OpenRead(ffxZip))
+                {
+                    bool allPresent = true;
+                    for (int d = 0; d < specsToInstall.Count; d++)
+                    {
+                        if (FindArchiveEntry(zip, specsToInstall[d].FileName, null, true) == null)
+                        {
+                            allPresent = false;
+                            break;
+                        }
+                    }
+                    if (!allPresent) continue;
+
+                    for (int d = 0; d < specsToInstall.Count; d++)
+                    {
+                        ManagedDllSpec spec = specsToInstall[d];
+                        ExtractZipEntryToTempAndInstall(zip, spec.FileName, null, true, GetManagedDllPrimaryPath(targetBaseDir, spec), ffxExt);
+                    }
+
+                    TryExtractZipLicense(zip, "license.md", System.IO.Path.Combine(licDir, "FidelityFX-LICENSE.md"));
+                    TryExtractZipLicense(zip, "LICENSE.txt", System.IO.Path.Combine(licDir, "FidelityFX-LICENSE.txt"));
+                    extractedAll = true;
+                    break;
+                }
+            }
+
+            if (!extractedAll)
+                throw new Exception("Downloaded FidelityFX package did not contain the requested DLL(s).");
+        }
+    }
+
+    private void InstallXeSsDllsFromArchive(string targetBaseDir, List<ManagedDllSpec> specsToInstall, string tempWork, Action<string, int> reportProgress)
+    {
+        string xessDir = System.IO.Path.Combine(targetBaseDir, "bin", "xess");
+        string licDir = System.IO.Path.Combine(targetBaseDir, "licenses");
+        Directory.CreateDirectory(xessDir);
+        Directory.CreateDirectory(licDir);
+
+        if (reportProgress != null)
+            reportProgress("Downloading Intel XeSS v3.0.2 SDK archive...", 0);
+
+        string xessZip = System.IO.Path.Combine(tempWork, "xess_v3.0.2.zip");
+        DownloadFileWithProgress(XessSdkArchiveUrl, xessZip,
+            delegate(int pct)
+            {
+                if (reportProgress != null)
+                    reportProgress("Downloading Intel XeSS v3.0.2 SDK... " + pct + "%", Math.Min(90, pct));
+            });
+
+        List<string> fileNames = new List<string>();
+        for (int i = 0; i < specsToInstall.Count; i++)
+            fileNames.Add(specsToInstall[i].FileName);
+
+        if (reportProgress != null)
+            reportProgress("Extracting " + string.Join(", ", fileNames.ToArray()) + " from XeSS v3.0.2 SDK...", 94);
+
+        using (ZipArchive zip = ZipFile.OpenRead(xessZip))
+        {
+            for (int i = 0; i < specsToInstall.Count; i++)
+            {
+                ManagedDllSpec spec = specsToInstall[i];
+                string destPath = GetManagedDllPrimaryPath(targetBaseDir, spec);
+                ExtractZipEntryToTempAndInstall(zip, spec.FileName, "/bin/", true, destPath, tempWork);
+            }
+            TryExtractZipLicense(zip, "LICENSE.txt", System.IO.Path.Combine(licDir, "Intel-XeSS-LICENSE.txt"));
+            TryExtractZipLicense(zip, "LICENSE.pdf", System.IO.Path.Combine(licDir, "Intel-XeSS-LICENSE.pdf"));
+        }
+    }
+
+    private void StartSingleDllDownload(ManagedDllSpec spec)
+    {
+        if (spec == null || IsDllBusy()) return;
+
         dllDownloadRunning = true;
-        if (btnDownloadDlls != null) btnDownloadDlls.IsEnabled = false;
+        if (spec.Group == ManagedDllGroup.XeSs)
+            xessDownloadRunning = true;
+
+        RefreshAll();
         if (pbDllDownload != null)
         {
             pbDllDownload.Value = 0;
             pbDllDownload.Visibility = Visibility.Visible;
         }
-        SetStatusText(lblDllDownloadStatus, "Preparing downloads...", "WarnAmber");
+        SetStatusText(lblDllDownloadStatus, "Downloading " + spec.FileName + "...", "WarnAmber");
+
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            string tempWork = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "SanAmdDllSingle_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)3072;
+                Directory.CreateDirectory(tempWork);
+
+                List<ManagedDllSpec> singleList = new List<ManagedDllSpec>();
+                singleList.Add(spec);
+
+                Action<string, int> report = delegate(string msg, int pct) { ReportDllProgress(msg, pct); };
+
+                switch (spec.Group)
+                {
+                    case ManagedDllGroup.AgilitySdk:
+                        InstallAgilitySdkDllsFromArchive(baseDir, singleList, tempWork, report);
+                        break;
+                    case ManagedDllGroup.Sdl3:
+                        InstallSdl3DllFromArchive(baseDir, singleList, tempWork, report);
+                        break;
+                    case ManagedDllGroup.FidelityFx:
+                        InstallFidelityFxDlls(baseDir, singleList, tempWork, report);
+                        break;
+                    case ManagedDllGroup.XeSs:
+                        InstallXeSsDllsFromArchive(baseDir, singleList, tempWork, report);
+                        break;
+                }
+
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    dllDownloadRunning = false;
+                    xessDownloadRunning = false;
+                    if (pbDllDownload != null) pbDllDownload.Value = 100;
+                    SetStatusText(lblDllDownloadStatus, "Installed " + spec.FileName + " to " + GetManagedDllDisplayRelPath(spec) + ".", "OkGreen");
+                    RefreshAll();
+                }));
+            }
+            catch (Exception ex)
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    dllDownloadRunning = false;
+                    xessDownloadRunning = false;
+                    if (pbDllDownload != null) pbDllDownload.Visibility = Visibility.Collapsed;
+                    SetStatusText(lblDllDownloadStatus, "Download failed (" + spec.FileName + "): " + ex.Message, "ErrRed");
+                    RefreshAll();
+                }));
+            }
+            finally
+            {
+                try { if (Directory.Exists(tempWork)) Directory.Delete(tempWork, true); } catch { }
+            }
+        });
+    }
+
+    private void StartMissingDllDownload()
+    {
+        if (IsDllBusy()) return;
+
+        List<ManagedDllSpec> missing = GetMissingOrMismatchedDllSpecs();
+        if (missing.Count == 0)
+        {
+            SetStatusText(lblDllDownloadStatus, "All DLLs are already installed.", "OkGreen");
+            if (pbDllDownload != null) pbDllDownload.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        List<ManagedDllSpec> agilitySpecs = new List<ManagedDllSpec>();
+        List<ManagedDllSpec> sdlSpecs = new List<ManagedDllSpec>();
+        List<ManagedDllSpec> ffxSpecs = new List<ManagedDllSpec>();
+        List<ManagedDllSpec> xessSpecs = new List<ManagedDllSpec>();
+
+        for (int i = 0; i < missing.Count; i++)
+        {
+            ManagedDllSpec spec = missing[i];
+            switch (spec.Group)
+            {
+                case ManagedDllGroup.AgilitySdk: agilitySpecs.Add(spec); break;
+                case ManagedDllGroup.Sdl3: sdlSpecs.Add(spec); break;
+                case ManagedDllGroup.FidelityFx: ffxSpecs.Add(spec); break;
+                case ManagedDllGroup.XeSs: xessSpecs.Add(spec); break;
+            }
+        }
+
+        dllDownloadRunning = true;
+        if (xessSpecs.Count > 0)
+            xessDownloadRunning = true;
+
+        RefreshAll();
+        if (pbDllDownload != null)
+        {
+            pbDllDownload.Value = 0;
+            pbDllDownload.Visibility = Visibility.Visible;
+        }
+        SetStatusText(lblDllDownloadStatus, "Preparing downloads (" + missing.Count + " DLL" + (missing.Count == 1 ? "" : "s") + ")...", "WarnAmber");
 
         ThreadPool.QueueUserWorkItem(delegate
         {
@@ -6152,170 +6950,70 @@ public class SanLauncherWindow : Window
             {
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)3072;
                 Directory.CreateDirectory(tempWork);
-                Directory.CreateDirectory(binDir);
-                Directory.CreateDirectory(d3dDir);
-                Directory.CreateDirectory(fsrDir);
-                Directory.CreateDirectory(licDir);
 
                 List<string> installed = new List<string>();
-                int totalTasks = (needD3D ? 1 : 0) + (needSdl ? 1 : 0) + (needFsr ? 1 : 0);
+                int totalTasks = (agilitySpecs.Count > 0 ? 1 : 0)
+                    + (sdlSpecs.Count > 0 ? 1 : 0)
+                    + (ffxSpecs.Count > 0 ? 1 : 0)
+                    + (xessSpecs.Count > 0 ? 1 : 0);
                 int doneTasks = 0;
 
-                if (needD3D)
+                if (agilitySpecs.Count > 0)
                 {
                     int idx = doneTasks;
-                    ReportDllProgress("Downloading DirectX 12 Agility SDK 1.620.2...", (idx * 100) / totalTasks);
-                    string d3dZip = System.IO.Path.Combine(tempWork, "d3d12.zip");
-                    string d3dExt = System.IO.Path.Combine(tempWork, "d3d12");
-                    DownloadFileWithProgress("https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.620.2", d3dZip,
-                        delegate(int pct) { ReportDllProgress("Downloading DirectX 12 Agility SDK... " + pct + "%", ((idx * 100) + pct) / totalTasks); });
-
-                    ReportDllProgress("Extracting DirectX 12 Agility SDK...", ((idx * 100) + 95) / totalTasks);
-                    ZipFile.ExtractToDirectory(d3dZip, d3dExt);
-                    CopyRequiredFile(System.IO.Path.Combine(d3dExt, "build", "native", "bin", "x64", "D3D12Core.dll"), System.IO.Path.Combine(d3dDir, "D3D12Core.dll"));
-                    CopyRequiredFile(System.IO.Path.Combine(d3dExt, "build", "native", "bin", "x64", "d3d12SDKLayers.dll"), System.IO.Path.Combine(d3dDir, "d3d12SDKLayers.dll"));
-                    InvalidateAgilitySdkCache();
-                    string d3dLic = System.IO.Path.Combine(d3dExt, "LICENSE.txt");
-                    if (File.Exists(d3dLic))
-                    {
-                        File.Copy(d3dLic, System.IO.Path.Combine(d3dDir, "microsoft-d3d12-license.txt"), true);
-                        File.Copy(d3dLic, System.IO.Path.Combine(licDir, "microsoft-d3d12-license.txt"), true);
-                    }
-                    bool verifiedOk, verifiedMismatch;
-                    string verifiedLabel, verifiedTag;
-                    InspectAgilitySdk(out verifiedOk, out verifiedMismatch, out verifiedLabel, out verifiedTag);
-                    if (!verifiedOk)
-                        throw new Exception("Agility SDK verification failed after extraction: " + verifiedLabel);
-                    installed.Add("D3D12 Agility SDK 1.620.2");
+                    InstallAgilitySdkDllsFromArchive(baseDir, agilitySpecs, tempWork,
+                        delegate(string msg, int stepPct)
+                        {
+                            ReportDllProgress(msg, ((idx * 100) + stepPct) / totalTasks);
+                        });
+                    for (int k = 0; k < agilitySpecs.Count; k++)
+                        installed.Add(agilitySpecs[k].FileName);
                     doneTasks++;
                 }
 
-                if (needSdl)
+                if (sdlSpecs.Count > 0)
                 {
                     int idx = doneTasks;
-                    ReportDllProgress("Querying official SDL3 release...", (idx * 100) / totalTasks);
-                    string sdlUrl = FindLatestGitHubAsset("https://api.github.com/repos/libsdl-org/SDL/releases?per_page=15", @"^release-3\.", @"^SDL3-.*-win32-x64\.zip$");
-                    if (string.IsNullOrEmpty(sdlUrl))
-                        throw new Exception("Could not locate an official SDL3 win32-x64 release package.");
-
-                    string sdlZip = System.IO.Path.Combine(tempWork, "sdl3.zip");
-                    string sdlExt = System.IO.Path.Combine(tempWork, "sdl3");
-                    DownloadFileWithProgress(sdlUrl, sdlZip,
-                        delegate(int pct) { ReportDllProgress("Downloading SDL3... " + pct + "%", ((idx * 100) + pct) / totalTasks); });
-
-                    ReportDllProgress("Extracting SDL3...", ((idx * 100) + 95) / totalTasks);
-                    ZipFile.ExtractToDirectory(sdlZip, sdlExt);
-                    string sdlDll = FindFileRecursive(sdlExt, "SDL3.dll", false);
-                    if (string.IsNullOrEmpty(sdlDll))
-                        throw new Exception("SDL3.dll was not found inside the downloaded archive.");
-                    File.Copy(sdlDll, System.IO.Path.Combine(binDir, "SDL3.dll"), true);
-                    string sdlLic = FindFileRecursive(sdlExt, "LICENSE.txt", false);
-                    if (!string.IsNullOrEmpty(sdlLic))
-                        File.Copy(sdlLic, System.IO.Path.Combine(licDir, "SDL3-LICENSE.txt"), true);
-
-                    installed.Add("SDL3");
+                    InstallSdl3DllFromArchive(baseDir, sdlSpecs, tempWork,
+                        delegate(string msg, int stepPct)
+                        {
+                            ReportDllProgress(msg, ((idx * 100) + stepPct) / totalTasks);
+                        });
+                    for (int k = 0; k < sdlSpecs.Count; k++)
+                        installed.Add(sdlSpecs[k].FileName);
                     doneTasks++;
                 }
 
-                if (needFsr)
+                if (ffxSpecs.Count > 0)
                 {
                     int idx = doneTasks;
-                    ReportDllProgress("Querying official AMD FidelityFX SDK release...", (idx * 100) / totalTasks);
-                    string ffxExt = System.IO.Path.Combine(tempWork, "ffx");
-                    Directory.CreateDirectory(ffxExt);
-
-                    List<string> missingFsr = new List<string>();
-                    if (!File.Exists(System.IO.Path.Combine(fsrDir, "amd_fidelityfx_loader_dx12.dll")))
-                        missingFsr.Add("amd_fidelityfx_loader_dx12.dll");
-                    if (!File.Exists(System.IO.Path.Combine(fsrDir, "amd_fidelityfx_upscaler_dx12.dll")))
-                        missingFsr.Add("amd_fidelityfx_upscaler_dx12.dll");
-                    if (!File.Exists(System.IO.Path.Combine(fsrDir, "amd_fidelityfx_framegeneration_dx12.dll")))
-                        missingFsr.Add("amd_fidelityfx_framegeneration_dx12.dll");
-
-                    string ffxTag = null;
-                    List<string> ffxUrls = new List<string>();
-                    FindFidelityFxReleaseInfo("https://api.github.com/repos/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases?per_page=10", out ffxTag, ffxUrls);
-                    if (string.IsNullOrEmpty(ffxTag) && ffxUrls.Count == 0)
-                        throw new Exception("Could not locate an official AMD FidelityFX SDK release.");
-
-                    bool gotSignedBinDirect = false;
-                    if (!string.IsNullOrEmpty(ffxTag))
-                    {
-                        try
+                    InstallFidelityFxDlls(baseDir, ffxSpecs, tempWork,
+                        delegate(string msg, int stepPct)
                         {
-                            string rawBase = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/" + ffxTag + "/Kits/FidelityFX";
-                            for (int m = 0; m < missingFsr.Count; m++)
-                            {
-                                string dllName = missingFsr[m];
-                                int fileIdx = m;
-                                int fileCount = missingFsr.Count;
-                                string dstTemp = System.IO.Path.Combine(ffxExt, dllName);
-                                DownloadFileWithProgress(rawBase + "/signedbin/" + dllName, dstTemp,
-                                    delegate(int pct)
-                                    {
-                                        int stepPct = ((fileIdx * 100) + pct) / fileCount;
-                                        ReportDllProgress("Downloading AMD FSR (" + dllName + ")... " + pct + "%", ((idx * 100) + stepPct) / totalTasks);
-                                    });
-                            }
-                            string dstLicMd = System.IO.Path.Combine(ffxExt, "license.md");
-                            try
-                            {
-                                DownloadFileWithProgress(rawBase + "/docs/license.md", dstLicMd, delegate(int pct) { });
-                                if (File.Exists(dstLicMd))
-                                    File.Copy(dstLicMd, System.IO.Path.Combine(licDir, "FidelityFX-LICENSE.md"), true);
-                            }
-                            catch { }
-                            for (int m = 0; m < missingFsr.Count; m++)
-                                CopyRequiredFile(System.IO.Path.Combine(ffxExt, missingFsr[m]), System.IO.Path.Combine(fsrDir, missingFsr[m]));
-                            gotSignedBinDirect = true;
-                        }
-                        catch
-                        {
-                            gotSignedBinDirect = false;
-                        }
-                    }
+                            ReportDllProgress(msg, ((idx * 100) + stepPct) / totalTasks);
+                        });
+                    for (int k = 0; k < ffxSpecs.Count; k++)
+                        installed.Add(ffxSpecs[k].FileName);
+                    doneTasks++;
+                }
 
-                    if (!gotSignedBinDirect)
-                    {
-                        if (ffxUrls.Count == 0)
-                            throw new Exception("Could not locate an official AMD FidelityFX SDK release package.");
-
-                        for (int u = 0; u < ffxUrls.Count; u++)
+                if (xessSpecs.Count > 0)
+                {
+                    int idx = doneTasks;
+                    InstallXeSsDllsFromArchive(baseDir, xessSpecs, tempWork,
+                        delegate(string msg, int stepPct)
                         {
-                            string ffxZip = System.IO.Path.Combine(tempWork, "ffx_" + u + ".zip");
-                            string partExt = System.IO.Path.Combine(ffxExt, "part_" + u);
-                            DownloadFileWithProgress(ffxUrls[u], ffxZip,
-                                delegate(int pct) { ReportDllProgress("Downloading AMD FidelityFX SDK... " + pct + "%", ((idx * 100) + pct) / totalTasks); });
-                            ReportDllProgress("Extracting AMD FidelityFX SDK...", ((idx * 100) + 95) / totalTasks);
-                            ZipFile.ExtractToDirectory(ffxZip, partExt);
-                            if (!string.IsNullOrEmpty(FindFileRecursive(partExt, "amd_fidelityfx_loader_dx12.dll", true)))
-                                break;
-                        }
-
-                        for (int d = 0; d < missingFsr.Count; d++)
-                        {
-                            string found = FindFileRecursive(ffxExt, missingFsr[d], true);
-                            if (string.IsNullOrEmpty(found))
-                                found = FindFileRecursive(ffxExt, missingFsr[d], false);
-                            if (string.IsNullOrEmpty(found))
-                                throw new Exception("Downloaded FidelityFX package did not contain " + missingFsr[d]);
-                            File.Copy(found, System.IO.Path.Combine(fsrDir, missingFsr[d]), true);
-                        }
-                        string ffxLic = FindFileRecursive(ffxExt, "license.md", false) ?? FindFileRecursive(ffxExt, "LICENSE.txt", false) ?? FindFileRecursive(ffxExt, "LICENSE", false);
-                        if (!string.IsNullOrEmpty(ffxLic))
-                        {
-                            string licDst = ffxLic.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ? "FidelityFX-LICENSE.md" : "FidelityFX-LICENSE.txt";
-                            File.Copy(ffxLic, System.IO.Path.Combine(licDir, licDst), true);
-                        }
-                    }
-
-                    installed.Add("AMD FidelityFX FSR");
+                            ReportDllProgress(msg, ((idx * 100) + stepPct) / totalTasks);
+                        });
+                    for (int k = 0; k < xessSpecs.Count; k++)
+                        installed.Add(xessSpecs[k].FileName);
                     doneTasks++;
                 }
 
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     dllDownloadRunning = false;
+                    xessDownloadRunning = false;
                     if (pbDllDownload != null) pbDllDownload.Value = 100;
                     SetStatusText(lblDllDownloadStatus, "Installed: " + string.Join(", ", installed.ToArray()) + ". Licenses saved to licenses\\.", "OkGreen");
                     RefreshAll();
@@ -6326,6 +7024,7 @@ public class SanLauncherWindow : Window
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     dllDownloadRunning = false;
+                    xessDownloadRunning = false;
                     if (pbDllDownload != null) pbDllDownload.Visibility = Visibility.Collapsed;
                     SetStatusText(lblDllDownloadStatus, "Download failed: " + ex.Message, "ErrRed");
                     RefreshAll();
@@ -6369,7 +7068,18 @@ public class SanLauncherWindow : Window
             }
         }
         catch { }
-        File.Copy(src, dst, true);
+        try
+        {
+            File.Copy(src, dst, true);
+        }
+        catch (IOException ex)
+        {
+            throw new IOException("Cannot overwrite " + System.IO.Path.GetFileName(dst) + " (file may be locked by a running game). Close the game and try again. " + ex.Message, ex);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            throw new UnauthorizedAccessException("Cannot overwrite " + System.IO.Path.GetFileName(dst) + " (file may be locked by a running game). Close the game and try again. " + ex.Message, ex);
+        }
     }
 
     private static string FindFileRecursive(string root, string fileName, bool preferX64Release)
@@ -7517,82 +8227,46 @@ public class SanLauncherWindow : Window
 
     private async Task<Tuple<bool, string>> DownloadXessDllsAsync(string targetBaseDir)
     {
-        if (xessDownloadRunning)
-            return Tuple.Create(false, "XeSS download already in progress.");
+        if (IsDllBusy())
+            return Tuple.Create(false, "Another DLL download is already in progress.");
 
         xessDownloadRunning = true;
-        string currentTmp = null;
+        dllDownloadRunning = true;
+        RefreshAll();
+        string tempWork = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "SanAmdXess_" + Guid.NewGuid().ToString("N"));
         try
         {
-            string xessDir = System.IO.Path.Combine(targetBaseDir, "bin", "xess");
-            Directory.CreateDirectory(xessDir);
-
-            try
+            List<ManagedDllSpec> xessSpecs = new List<ManagedDllSpec>();
+            for (int i = 0; i < ManagedDllSpecs.Length; i++)
             {
-                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12 | (SecurityProtocolType)12288;
-            }
-            catch
-            {
-                try { ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12; } catch { }
+                if (ManagedDllSpecs[i].Group == ManagedDllGroup.XeSs)
+                    xessSpecs.Add(ManagedDllSpecs[i]);
             }
 
-            string[,] files = new string[,]
+            await Task.Run(new Action(delegate
             {
-                { "https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxess.dll", "libxess.dll" },
-                { "https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxess_fg.dll", "libxess_fg.dll" },
-                { "https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxell.dll", "libxell.dll" }
-            };
-
-            for (int i = 0; i < files.GetLength(0); i++)
-            {
-                string url = files[i, 0];
-                string fileName = files[i, 1];
-                string destPath = System.IO.Path.Combine(xessDir, fileName);
-                currentTmp = destPath + ".tmp";
-
-                if (File.Exists(currentTmp)) File.Delete(currentTmp);
-
-                using (WebClient wc = new WebClient())
-                {
-                    wc.Headers.Add("User-Agent", "SanLauncher");
-                    await wc.DownloadFileTaskAsync(new Uri(url), currentTmp);
-                }
-
-                FileInfo fi = new FileInfo(currentTmp);
-                if (!fi.Exists || fi.Length <= 16 * 1024)
-                    throw new IOException(fileName + " download was too small (" + (fi.Exists ? fi.Length.ToString(CultureInfo.InvariantCulture) : "0") + " bytes).");
-
-                byte[] hdr = new byte[2];
-                using (FileStream fs = File.OpenRead(currentTmp))
-                {
-                    if (fs.Read(hdr, 0, 2) < 2 || hdr[0] != 0x4D || hdr[1] != 0x5A)
-                        throw new IOException(fileName + " failed PE header validation.");
-                }
-
-                if (File.Exists(destPath)) File.Delete(destPath);
-                File.Move(currentTmp, destPath);
-                currentTmp = null;
-            }
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)3072;
+                Directory.CreateDirectory(tempWork);
+                InstallXeSsDllsFromArchive(targetBaseDir, xessSpecs, tempWork, null);
+            }));
 
             return Tuple.Create(true, (string)null);
         }
         catch (Exception ex)
         {
-            if (!string.IsNullOrEmpty(currentTmp))
-            {
-                try { if (File.Exists(currentTmp)) File.Delete(currentTmp); } catch { }
-            }
             return Tuple.Create(false, ex.Message);
         }
         finally
         {
+            try { if (Directory.Exists(tempWork)) Directory.Delete(tempWork, true); } catch { }
             xessDownloadRunning = false;
+            dllDownloadRunning = false;
         }
     }
 
     private async Task RunXessDownloadFromUiAsync(bool launchAfter)
     {
-        if (xessDownloadRunning) return;
+        if (IsDllBusy()) return;
 
         if (btnPlayDownloadXess != null)
         {

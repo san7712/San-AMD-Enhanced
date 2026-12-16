@@ -79,12 +79,30 @@ static ON: LazyLock<std::sync::atomic::AtomicBool> =
     LazyLock::new(|| std::sync::atomic::AtomicBool::new(var_is("LARP_MNK", "1")));
 /// The mouse may turn the camera while mouse and keyboard is on (`LARP_NATIVE_MOUSE=0` never).
 static NATIVE_MOUSE_ALLOWED: LazyLock<bool> = LazyLock::new(|| !var_is("LARP_NATIVE_MOUSE", "0"));
-static MOUSE_INVERT_Y: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MOUSE_INVERT_Y", "1"));
-static WHEEL_SCROLL_INVERT: LazyLock<bool> = LazyLock::new(|| {
-    if let Ok(v) = std::env::var("LARP_WHEEL_SCROLL_INVERT") {
-        v.trim() == "1"
+static MOUSE_INVERT_Y: LazyLock<AtomicBool> = LazyLock::new(|| {
+    if let Ok(v) = std::env::var("LARP_MOUSE_INVERT_Y").or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y")) {
+        AtomicBool::new(v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
     } else {
-        controls_ini_bool("wheel_invert").unwrap_or(false)
+        AtomicBool::new(controls_ini_bool("invert_y").unwrap_or(false))
+    }
+});
+static WHEEL_SCROLL_INVERT: LazyLock<AtomicBool> = LazyLock::new(|| {
+    if let Ok(v) = std::env::var("LARP_WHEEL_SCROLL_INVERT")
+        .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
+    {
+        AtomicBool::new(v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+    } else {
+        AtomicBool::new(controls_ini_bool("wheel_invert").unwrap_or(false))
+    }
+});
+static VEHICLE_AUTO_CENTER: LazyLock<AtomicBool> = LazyLock::new(|| {
+    if let Ok(v) = std::env::var("LARP_VEHICLE_AUTO_CENTER")
+        .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
+    {
+        let t = v.trim();
+        AtomicBool::new(!(t == "0" || t.eq_ignore_ascii_case("false")))
+    } else {
+        AtomicBool::new(controls_ini_auto_center().unwrap_or(true))
     }
 });
 static BINDINGS_ONLY: LazyLock<bool> = LazyLock::new(|| var_is("LARP_BINDINGS_ONLY", "1"));
@@ -142,6 +160,11 @@ fn controls_ini_bool(key: &str) -> Option<bool> {
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+fn controls_ini_auto_center() -> Option<bool> {
+    controls_ini_value(&["vehicle_auto_center"])
+        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+}
+
 static MOUSE_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
     let sens = var_f32("LARP_MOUSE_SENS")
         .filter(|&v| v > 0.0)
@@ -190,7 +213,7 @@ pub fn mouse_sensitivity() -> f32 {
 }
 
 pub fn mouse_invert_y() -> bool {
-    *MOUSE_INVERT_Y
+    MOUSE_INVERT_Y.load(Ordering::Relaxed)
 }
 
 /// Sensitivity times `factor` (`[`, `]`), within its bounds; logged.
@@ -642,6 +665,220 @@ pub(crate) const CONTROL_BINDS: &[ControlBindDef] = &[
     ControlBindDef { alias_key: "Menu", ini_key: "menu", label: "Pause", default_primary: "Esc", default_secondary: "P" },
 ];
 
+pub(crate) const SENSITIVITY_PRESETS: &[&str] = &[
+    "0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0",
+];
+
+pub(crate) struct ControlActionRow {
+    pub(crate) label: &'static str,
+    pub(crate) bind_index: usize,
+}
+
+pub(crate) struct ControlCategoryDef {
+    pub(crate) i18n_key: &'static str,
+    pub(crate) name: &'static str,
+    pub(crate) rows: &'static [ControlActionRow],
+}
+
+const BIND_MOVE_UP: usize = 0;
+const BIND_MOVE_DOWN: usize = 1;
+const BIND_MOVE_LEFT: usize = 2;
+const BIND_MOVE_RIGHT: usize = 3;
+const BIND_LS: usize = 4;
+const BIND_A: usize = 5;
+const BIND_B: usize = 6;
+const BIND_X: usize = 7;
+const BIND_Y: usize = 8;
+const BIND_LT: usize = 9;
+const BIND_RT: usize = 10;
+const BIND_LB: usize = 11;
+const BIND_RB: usize = 12;
+const BIND_RS: usize = 13;
+const BIND_FOCUS: usize = 14;
+const BIND_DPAD_UP: usize = 15;
+const BIND_DPAD_DOWN: usize = 16;
+const BIND_DPAD_LEFT: usize = 17;
+const BIND_DPAD_RIGHT: usize = 18;
+const BIND_VIEW: usize = 19;
+const BIND_MENU: usize = 20;
+
+const ON_FOOT_ROWS: &[ControlActionRow] = &[
+    ControlActionRow { label: "Move Forward", bind_index: BIND_MOVE_UP },
+    ControlActionRow { label: "Move Backward", bind_index: BIND_MOVE_DOWN },
+    ControlActionRow { label: "Move Left", bind_index: BIND_MOVE_LEFT },
+    ControlActionRow { label: "Move Right", bind_index: BIND_MOVE_RIGHT },
+    ControlActionRow { label: "Run", bind_index: BIND_LS },
+    ControlActionRow { label: "Jump / Climb", bind_index: BIND_A },
+    ControlActionRow { label: "Crouch", bind_index: BIND_B },
+    ControlActionRow { label: "Melee", bind_index: BIND_X },
+    ControlActionRow { label: "Interact", bind_index: BIND_Y },
+    ControlActionRow { label: "Aim / Interact", bind_index: BIND_LT },
+    ControlActionRow { label: "Shoot", bind_index: BIND_RT },
+    ControlActionRow { label: "Holster", bind_index: BIND_LB },
+    ControlActionRow { label: "Cover", bind_index: BIND_RB },
+    ControlActionRow { label: "Look Behind", bind_index: BIND_RS },
+    ControlActionRow { label: "Focus (L3 + R3)", bind_index: BIND_FOCUS },
+    ControlActionRow { label: "Cellphone", bind_index: BIND_DPAD_UP },
+    ControlActionRow { label: "Radio Controls", bind_index: BIND_DPAD_LEFT },
+    ControlActionRow { label: "Objective / Minimap", bind_index: BIND_DPAD_DOWN },
+    ControlActionRow { label: "Detonate Explosives", bind_index: BIND_DPAD_RIGHT },
+    ControlActionRow { label: "Map", bind_index: BIND_VIEW },
+    ControlActionRow { label: "Pause", bind_index: BIND_MENU },
+];
+
+const AIMING_ROWS: &[ControlActionRow] = &[
+    ControlActionRow { label: "Aim / Interact", bind_index: BIND_LT },
+    ControlActionRow { label: "Shoot", bind_index: BIND_RT },
+    ControlActionRow { label: "Holster", bind_index: BIND_LB },
+    ControlActionRow { label: "Cover", bind_index: BIND_RB },
+    ControlActionRow { label: "Quick Swap Weapon", bind_index: BIND_Y },
+    ControlActionRow { label: "Melee", bind_index: BIND_X },
+    ControlActionRow { label: "Crouch", bind_index: BIND_B },
+    ControlActionRow { label: "Run", bind_index: BIND_LS },
+    ControlActionRow { label: "Zoom / Throw Path", bind_index: BIND_RS },
+    ControlActionRow { label: "Focus (L3 + R3)", bind_index: BIND_FOCUS },
+    ControlActionRow { label: "Zoom Scope In", bind_index: BIND_DPAD_UP },
+    ControlActionRow { label: "Switch Shoulder", bind_index: BIND_DPAD_LEFT },
+    ControlActionRow { label: "Zoom Scope Out", bind_index: BIND_DPAD_DOWN },
+    ControlActionRow { label: "Detonate Explosives", bind_index: BIND_DPAD_RIGHT },
+    ControlActionRow { label: "Map", bind_index: BIND_VIEW },
+    ControlActionRow { label: "Pause", bind_index: BIND_MENU },
+];
+
+const MELEE_ROWS: &[ControlActionRow] = &[
+    ControlActionRow { label: "Move Forward", bind_index: BIND_MOVE_UP },
+    ControlActionRow { label: "Move Backward", bind_index: BIND_MOVE_DOWN },
+    ControlActionRow { label: "Move Left", bind_index: BIND_MOVE_LEFT },
+    ControlActionRow { label: "Move Right", bind_index: BIND_MOVE_RIGHT },
+    ControlActionRow { label: "Lock-On / Strafe", bind_index: BIND_LT },
+    ControlActionRow { label: "Grapple", bind_index: BIND_RT },
+    ControlActionRow { label: "Punch / Kick", bind_index: BIND_X },
+    ControlActionRow { label: "Block / Dodge", bind_index: BIND_A },
+    ControlActionRow { label: "Map", bind_index: BIND_VIEW },
+    ControlActionRow { label: "Pause", bind_index: BIND_MENU },
+];
+
+const VEHICLES_ROWS: &[ControlActionRow] = &[
+    ControlActionRow { label: "Turn Left", bind_index: BIND_MOVE_LEFT },
+    ControlActionRow { label: "Turn Right", bind_index: BIND_MOVE_RIGHT },
+    ControlActionRow { label: "Pitch / Lean Forward", bind_index: BIND_MOVE_UP },
+    ControlActionRow { label: "Pitch / Lean Back", bind_index: BIND_MOVE_DOWN },
+    ControlActionRow { label: "Accelerate", bind_index: BIND_RT },
+    ControlActionRow { label: "Brake / Reverse", bind_index: BIND_LT },
+    ControlActionRow { label: "Handbrake", bind_index: BIND_A },
+    ControlActionRow { label: "Exit Vehicle", bind_index: BIND_Y },
+    ControlActionRow { label: "Shoot", bind_index: BIND_RB },
+    ControlActionRow { label: "Holster", bind_index: BIND_LB },
+    ControlActionRow { label: "Melee", bind_index: BIND_X },
+    ControlActionRow { label: "Headlights", bind_index: BIND_B },
+    ControlActionRow { label: "Horn / Nitrous", bind_index: BIND_LS },
+    ControlActionRow { label: "Look Behind", bind_index: BIND_RS },
+    ControlActionRow { label: "Focus (L3 + R3)", bind_index: BIND_FOCUS },
+    ControlActionRow { label: "Cellphone", bind_index: BIND_DPAD_UP },
+    ControlActionRow { label: "Indicate Left", bind_index: BIND_DPAD_LEFT },
+    ControlActionRow { label: "Objective / Minimap", bind_index: BIND_DPAD_DOWN },
+    ControlActionRow { label: "Indicate Right", bind_index: BIND_DPAD_RIGHT },
+    ControlActionRow { label: "Map", bind_index: BIND_VIEW },
+    ControlActionRow { label: "Pause", bind_index: BIND_MENU },
+];
+
+const AIRCRAFT_ROWS: &[ControlActionRow] = &[
+    ControlActionRow { label: "Pitch Down", bind_index: BIND_MOVE_UP },
+    ControlActionRow { label: "Pitch Up", bind_index: BIND_MOVE_DOWN },
+    ControlActionRow { label: "Roll Left", bind_index: BIND_MOVE_LEFT },
+    ControlActionRow { label: "Roll Right", bind_index: BIND_MOVE_RIGHT },
+    ControlActionRow { label: "Throttle Up", bind_index: BIND_RT },
+    ControlActionRow { label: "Throttle Down", bind_index: BIND_LT },
+    ControlActionRow { label: "Yaw Left", bind_index: BIND_X },
+    ControlActionRow { label: "Yaw Right", bind_index: BIND_B },
+    ControlActionRow { label: "Exit Vehicle", bind_index: BIND_Y },
+    ControlActionRow { label: "Shoot", bind_index: BIND_RB },
+    ControlActionRow { label: "Holster", bind_index: BIND_LB },
+    ControlActionRow { label: "Undercarriage", bind_index: BIND_LS },
+    ControlActionRow { label: "Look Behind", bind_index: BIND_RS },
+    ControlActionRow { label: "Focus (L3 + R3)", bind_index: BIND_FOCUS },
+    ControlActionRow { label: "Cellphone", bind_index: BIND_DPAD_UP },
+    ControlActionRow { label: "Radio Controls", bind_index: BIND_DPAD_LEFT },
+    ControlActionRow { label: "Objective / Minimap", bind_index: BIND_DPAD_DOWN },
+    ControlActionRow { label: "Partner Menu", bind_index: BIND_DPAD_RIGHT },
+    ControlActionRow { label: "Map", bind_index: BIND_VIEW },
+    ControlActionRow { label: "Pause", bind_index: BIND_MENU },
+];
+
+const BICYCLE_ROWS: &[ControlActionRow] = &[
+    ControlActionRow { label: "Lean Forward", bind_index: BIND_MOVE_UP },
+    ControlActionRow { label: "Lean Back", bind_index: BIND_MOVE_DOWN },
+    ControlActionRow { label: "Turn Left", bind_index: BIND_MOVE_LEFT },
+    ControlActionRow { label: "Turn Right", bind_index: BIND_MOVE_RIGHT },
+    ControlActionRow { label: "Pedal / Move Forward", bind_index: BIND_RT },
+    ControlActionRow { label: "Brake / Reverse", bind_index: BIND_LT },
+    ControlActionRow { label: "Sprint", bind_index: BIND_A },
+    ControlActionRow { label: "Bunnyhop", bind_index: BIND_B },
+    ControlActionRow { label: "Dismount", bind_index: BIND_Y },
+    ControlActionRow { label: "Shoot", bind_index: BIND_RB },
+    ControlActionRow { label: "Holster", bind_index: BIND_LB },
+    ControlActionRow { label: "Melee", bind_index: BIND_X },
+    ControlActionRow { label: "Bell", bind_index: BIND_LS },
+    ControlActionRow { label: "Look Behind", bind_index: BIND_RS },
+    ControlActionRow { label: "Focus (L3 + R3)", bind_index: BIND_FOCUS },
+    ControlActionRow { label: "Cellphone", bind_index: BIND_DPAD_UP },
+    ControlActionRow { label: "Objective / Minimap", bind_index: BIND_DPAD_DOWN },
+    ControlActionRow { label: "Partner Menu", bind_index: BIND_DPAD_RIGHT },
+    ControlActionRow { label: "Map", bind_index: BIND_VIEW },
+    ControlActionRow { label: "Pause", bind_index: BIND_MENU },
+];
+
+const SWIMMING_ROWS: &[ControlActionRow] = &[
+    ControlActionRow { label: "Swim Forward", bind_index: BIND_MOVE_UP },
+    ControlActionRow { label: "Swim Backward", bind_index: BIND_MOVE_DOWN },
+    ControlActionRow { label: "Swim Left", bind_index: BIND_MOVE_LEFT },
+    ControlActionRow { label: "Swim Right", bind_index: BIND_MOVE_RIGHT },
+    ControlActionRow { label: "Swim Faster", bind_index: BIND_LS },
+    ControlActionRow { label: "Dive", bind_index: BIND_RB },
+    ControlActionRow { label: "Surface", bind_index: BIND_A },
+    ControlActionRow { label: "Aim / Strafe", bind_index: BIND_LT },
+    ControlActionRow { label: "Shoot", bind_index: BIND_RT },
+    ControlActionRow { label: "Holster", bind_index: BIND_LB },
+    ControlActionRow { label: "Melee", bind_index: BIND_X },
+    ControlActionRow { label: "Look Behind", bind_index: BIND_RS },
+    ControlActionRow { label: "Radio Controls", bind_index: BIND_DPAD_LEFT },
+    ControlActionRow { label: "Objective / Minimap", bind_index: BIND_DPAD_DOWN },
+    ControlActionRow { label: "Partner Menu", bind_index: BIND_DPAD_RIGHT },
+    ControlActionRow { label: "Map", bind_index: BIND_VIEW },
+    ControlActionRow { label: "Pause", bind_index: BIND_MENU },
+];
+
+const PARACHUTE_ROWS: &[ControlActionRow] = &[
+    ControlActionRow { label: "Dive / Pitch Forward", bind_index: BIND_MOVE_UP },
+    ControlActionRow { label: "Pull Back / Glide", bind_index: BIND_MOVE_DOWN },
+    ControlActionRow { label: "Turn Left", bind_index: BIND_MOVE_LEFT },
+    ControlActionRow { label: "Turn Right", bind_index: BIND_MOVE_RIGHT },
+    ControlActionRow { label: "Open Parachute", bind_index: BIND_A },
+    ControlActionRow { label: "Detach Parachute", bind_index: BIND_Y },
+    ControlActionRow { label: "Brake Left", bind_index: BIND_LT },
+    ControlActionRow { label: "Brake Right", bind_index: BIND_RT },
+    ControlActionRow { label: "Shoot", bind_index: BIND_RB },
+    ControlActionRow { label: "Loadout", bind_index: BIND_LB },
+    ControlActionRow { label: "Look Behind", bind_index: BIND_RS },
+    ControlActionRow { label: "Waink App", bind_index: BIND_DPAD_UP },
+    ControlActionRow { label: "Radio Menu", bind_index: BIND_DPAD_LEFT },
+    ControlActionRow { label: "Quick Navigation", bind_index: BIND_DPAD_DOWN },
+    ControlActionRow { label: "Partner Menu", bind_index: BIND_DPAD_RIGHT },
+    ControlActionRow { label: "Map", bind_index: BIND_VIEW },
+    ControlActionRow { label: "Pause", bind_index: BIND_MENU },
+];
+
+pub(crate) const CONTROL_CATEGORIES: &[ControlCategoryDef] = &[
+    ControlCategoryDef { i18n_key: "menu.controls.cat.on_foot", name: "On Foot", rows: ON_FOOT_ROWS },
+    ControlCategoryDef { i18n_key: "menu.controls.cat.aiming", name: "Aiming", rows: AIMING_ROWS },
+    ControlCategoryDef { i18n_key: "menu.controls.cat.melee", name: "Melee", rows: MELEE_ROWS },
+    ControlCategoryDef { i18n_key: "menu.controls.cat.vehicles", name: "Vehicles", rows: VEHICLES_ROWS },
+    ControlCategoryDef { i18n_key: "menu.controls.cat.aircraft", name: "Aircraft", rows: AIRCRAFT_ROWS },
+    ControlCategoryDef { i18n_key: "menu.controls.cat.bicycle", name: "Bicycle", rows: BICYCLE_ROWS },
+    ControlCategoryDef { i18n_key: "menu.controls.cat.swimming", name: "Swimming", rows: SWIMMING_ROWS },
+    ControlCategoryDef { i18n_key: "menu.controls.cat.parachute", name: "Parachute", rows: PARACHUTE_ROWS },
+];
+
 fn controls_ini_target_path() -> Option<std::path::PathBuf> {
     if let Some(p) = std::env::var_os("LARP_MNK_BINDINGS").filter(|p| !p.is_empty()) {
         return Some(std::path::PathBuf::from(p));
@@ -781,8 +1018,24 @@ fn write_controls_ini_lines(path: &std::path::Path, lines: &[String]) {
     }
 }
 
+fn reload_mouse_settings_from_ini() {
+    if let Some(sens) = controls_ini_sensitivity().map(resolve_mouse_sens) {
+        MOUSE_SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
+    }
+    if let Some(inv_y) = controls_ini_bool("invert_y") {
+        MOUSE_INVERT_Y.store(inv_y, Ordering::Relaxed);
+    }
+    if let Some(wheel_inv) = controls_ini_bool("wheel_invert") {
+        WHEEL_SCROLL_INVERT.store(wheel_inv, Ordering::Relaxed);
+    }
+    if let Some(auto_center) = controls_ini_auto_center() {
+        VEHICLE_AUTO_CENTER.store(auto_center, Ordering::Relaxed);
+    }
+}
+
 fn reload_bindings_live() {
     *BINDINGS.write().unwrap_or_else(PoisonError::into_inner) = load_bindings_from_disk();
+    reload_mouse_settings_from_ini();
     super::mouse::reload_config();
     larp_game::prompts::use_bound_keys(resolved_prompt_keys());
 }
@@ -845,34 +1098,34 @@ pub(crate) fn vk_to_ini_token(vk: u8) -> Option<String> {
     )
 }
 
-pub(crate) fn control_display(index: usize) -> String {
+pub(crate) fn control_pair(index: usize) -> (String, String) {
+    let Some(def) = CONTROL_BINDS.get(index) else {
+        return (String::new(), String::new());
+    };
+    read_bind_tokens(def)
+}
+
+pub(crate) fn format_slot_pair(primary: &str, secondary: &str) -> String {
+    let p = primary.trim();
+    let s = secondary.trim();
+    let p_disp = if p.is_empty() { "--" } else { p };
+    let s_disp = if s.is_empty() { "--" } else { s };
+    format!("{p_disp} | {s_disp}")
+}
+
+pub(crate) fn control_pair_display(index: usize) -> String {
+    let (p, s) = control_pair(index);
+    format_slot_pair(&p, &s)
+}
+
+pub(crate) fn control_default_pair_display(index: usize) -> String {
     let Some(def) = CONTROL_BINDS.get(index) else {
         return String::new();
     };
-    let formatted = {
-        let (p, s) = read_bind_tokens(def);
-        format_bind_pair(&p, &s)
-    };
-    if formatted.is_empty() {
-        "<none>".to_owned()
-    } else {
-        formatted
-    }
+    format_slot_pair(def.default_primary, def.default_secondary)
 }
 
-pub(crate) fn control_default_display(index: usize) -> String {
-    let Some(def) = CONTROL_BINDS.get(index) else {
-        return String::new();
-    };
-    let formatted = format_bind_pair(def.default_primary, def.default_secondary);
-    if formatted.is_empty() {
-        "<none>".to_owned()
-    } else {
-        formatted
-    }
-}
-
-pub(crate) fn set_control_primary(index: usize, vk: u8) -> bool {
+pub(crate) fn set_control_slot(index: usize, secondary: bool, vk: u8) -> bool {
     let Some(def) = CONTROL_BINDS.get(index) else {
         return false;
     };
@@ -882,8 +1135,13 @@ pub(crate) fn set_control_primary(index: usize, vk: u8) -> bool {
     let Some(path) = controls_ini_target_path() else {
         return false;
     };
-    let (_, secondary) = read_bind_tokens(def);
-    let combined = format_bind_pair(&token, &secondary);
+    let (mut primary, mut sec) = read_bind_tokens(def);
+    if secondary {
+        sec = token;
+    } else {
+        primary = token;
+    }
+    let combined = format_bind_pair(&primary, &sec);
     let mut lines = read_controls_ini_lines(&path);
     if !def.alias_key.eq_ignore_ascii_case(def.ini_key) {
         remove_flat_ini_line(&mut lines, def.alias_key);
@@ -892,6 +1150,29 @@ pub(crate) fn set_control_primary(index: usize, vk: u8) -> bool {
     write_controls_ini_lines(&path, &lines);
     reload_bindings_live();
     true
+}
+
+pub(crate) fn clear_control_slot(index: usize, secondary: bool) {
+    let Some(def) = CONTROL_BINDS.get(index) else {
+        return;
+    };
+    let Some(path) = controls_ini_target_path() else {
+        return;
+    };
+    let (mut primary, mut sec) = read_bind_tokens(def);
+    if secondary {
+        sec.clear();
+    } else {
+        primary.clear();
+    }
+    let combined = format_bind_pair(&primary, &sec);
+    let mut lines = read_controls_ini_lines(&path);
+    if !def.alias_key.eq_ignore_ascii_case(def.ini_key) {
+        remove_flat_ini_line(&mut lines, def.alias_key);
+    }
+    set_flat_ini_line(&mut lines, def.ini_key, &combined);
+    write_controls_ini_lines(&path, &lines);
+    reload_bindings_live();
 }
 
 pub(crate) fn reset_control_default(index: usize) {
@@ -927,11 +1208,72 @@ pub(crate) fn clear_control(index: usize) {
     reload_bindings_live();
 }
 
+pub(crate) fn mouse_sensitivity_setting() -> String {
+    if let Some(v) = controls_ini_value(&["sensitivity", "mouse_sensitivity"]) {
+        return v;
+    }
+    if let Some(v) = var_f32("LARP_MOUSE_SENS").filter(|&v| v > 0.0) {
+        let formatted = format!("{v:.2}");
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    "1.0".to_owned()
+}
+
+pub(crate) fn mouse_invert_y_setting() -> bool {
+    controls_ini_bool("invert_y").unwrap_or_else(mouse_invert_y)
+}
+
+pub(crate) fn wheel_invert_setting() -> bool {
+    controls_ini_bool("wheel_invert").unwrap_or_else(|| WHEEL_SCROLL_INVERT.load(Ordering::Relaxed))
+}
+
+pub(crate) fn vehicle_auto_center_setting() -> bool {
+    controls_ini_auto_center().unwrap_or_else(|| VEHICLE_AUTO_CENTER.load(Ordering::Relaxed))
+}
+
+fn set_controls_ini_scalar(key: &str, alias_to_remove: Option<&str>, val: &str) {
+    let Some(path) = controls_ini_target_path() else {
+        return;
+    };
+    let mut lines = read_controls_ini_lines(&path);
+    if let Some(alias) = alias_to_remove {
+        remove_flat_ini_line(&mut lines, alias);
+    }
+    set_flat_ini_line(&mut lines, key, val);
+    write_controls_ini_lines(&path, &lines);
+    reload_bindings_live();
+}
+
+pub(crate) fn set_mouse_sensitivity_str(val: &str) {
+    set_controls_ini_scalar("sensitivity", Some("mouse_sensitivity"), val);
+}
+
+pub(crate) fn set_mouse_invert_y(on: bool) {
+    set_controls_ini_scalar("invert_y", Some("mouse_invert_y"), if on { "1" } else { "0" });
+}
+
+pub(crate) fn set_wheel_invert(on: bool) {
+    set_controls_ini_scalar("wheel_invert", None, if on { "1" } else { "0" });
+}
+
+pub(crate) fn set_vehicle_auto_center(on: bool) {
+    set_controls_ini_scalar("vehicle_auto_center", None, if on { "1" } else { "0" });
+}
+
 pub(crate) fn reset_all_controls() {
     let Some(path) = controls_ini_target_path() else {
         return;
     };
     let mut lines = read_controls_ini_lines(&path);
+    remove_flat_ini_line(&mut lines, "mouse_sensitivity");
+    remove_flat_ini_line(&mut lines, "mouse_invert_y");
+    set_flat_ini_line(&mut lines, "sensitivity", "1.0");
+    set_flat_ini_line(&mut lines, "invert_y", "0");
+    set_flat_ini_line(&mut lines, "wheel_invert", "0");
+    set_flat_ini_line(&mut lines, "vehicle_auto_center", "1");
     for def in CONTROL_BINDS {
         if !def.alias_key.eq_ignore_ascii_case(def.ini_key) {
             remove_flat_ini_line(&mut lines, def.alias_key);
@@ -1408,7 +1750,7 @@ pub(crate) fn on_wheel(wparam: usize) {
         return;
     }
     let delta = ((wparam >> 16) as u16) as i16;
-    let signed = if *WHEEL_SCROLL_INVERT {
+    let signed = if WHEEL_SCROLL_INVERT.load(Ordering::Relaxed) {
         -i32::from(delta)
     } else {
         i32::from(delta)
@@ -1714,5 +2056,23 @@ focus = Tab
             candidates[1],
             std::path::PathBuf::from(r"C:\Games\Llama-Runtime\data\7952987A\controls.ini")
         );
+    }
+
+    #[test]
+    fn control_categories_match_launcher_counts_and_valid_indices() {
+        let expected_counts = [21usize, 16, 10, 21, 20, 20, 17, 17];
+        assert_eq!(CONTROL_CATEGORIES.len(), expected_counts.len());
+        for (cat, expected) in CONTROL_CATEGORIES.iter().zip(expected_counts) {
+            assert_eq!(cat.rows.len(), expected, "row count mismatch for {}", cat.name);
+            for row in cat.rows {
+                assert!(
+                    row.bind_index < CONTROL_BINDS.len(),
+                    "invalid bind_index {} in {}::{}",
+                    row.bind_index,
+                    cat.name,
+                    row.label
+                );
+            }
+        }
     }
 }
