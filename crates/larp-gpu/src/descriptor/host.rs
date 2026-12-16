@@ -1383,6 +1383,9 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
+        if index >= self.count {
+            return false;
+        }
         let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
             .0
             .lock()
@@ -1405,6 +1408,44 @@ impl HostHeap {
         }
         self.unmake(index);
         true
+    }
+
+    /// Clears published title slots whose object view has expired and whose linger is over.
+    #[allow(dead_code)]
+    pub(super) fn unmake_reset_views(&self, start: u64, step: u64, keys: &std::collections::HashSet<u64>) -> u32 {
+        let mut cleared = 0;
+        let limit = (self.count as usize).min(self.made.len());
+        for i in 0..limit {
+            let key = self.made[i].load(std::sync::atomic::Ordering::Acquire);
+            if key == 0 || !keys.contains(&key) {
+                continue;
+            }
+            let index = i as u32;
+            let _stripe = self.made_locks[i & (MADE_STRIPES - 1)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.made[i].load(std::sync::atomic::Ordering::Relaxed) == key
+                && view_at(key as u32, (key >> 32) as u32).is_none()
+                && crate::texevents::linger_over(start + step * u64::from(index))
+                && self.keeps(index)
+            {
+                self.clear_stale(index);
+                cleared += 1;
+            }
+        }
+        cleared
+    }
+
+    /// Invalidates the draw fast path and resets slot `index` to null.
+    fn clear_stale(&self, index: u32) {
+        self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+        self.null_kind[index as usize].store(
+            if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.make_null(index);
+        self.note_buffer(index, None);
     }
 
     /// Makes null every title slot that shows one of the resources at `gone` (host copies of textures the
@@ -2077,17 +2118,12 @@ impl HostHeap {
                         });
                     }
                 }
-                self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
-                self.null_kind[index as usize].store(
-                    if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                self.make_null(index);
-                self.note_buffer(index, None);
+                self.clear_stale(index);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
-                // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                // Left for later and stale since: clear `made` and null the slot so freed views cannot linger via t252.
+                self.clear_stale(index);
+                crate::texevents::not_shown(handle);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)

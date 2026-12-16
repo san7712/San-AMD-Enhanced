@@ -193,6 +193,9 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
     }
+}
+
+fn flush_manifest() {
     match super::manifest::flush() {
         Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
@@ -776,13 +779,13 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
         encoded,
         replace,
     }) {
-        forget_batch(&[(name.to_owned(), Arc::from([]), Arc::from([]), replace)]);
+        let _ = forget_batch(&[(name.to_owned(), Arc::from([]), Arc::from([]), replace)]);
     }
 }
 
 /// Removes a batch of completed jobs' blobs from `QUEUED` and notifies `FLUSH`
-/// when the queue drains.
-fn forget_batch(batch: &[(String, Arc<[u8]>, Arc<[u8]>, bool)]) {
+/// when the queue drains. Returns `true` when the queue drained to zero.
+fn forget_batch(batch: &[(String, Arc<[u8]>, Arc<[u8]>, bool)]) -> bool {
     if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         for (name, blob, _, _) in batch {
             if queued.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob) || blob.is_empty()) {
@@ -795,6 +798,9 @@ fn forget_batch(batch: &[(String, Arc<[u8]>, Arc<[u8]>, bool)]) {
         let (lock, done) = &FLUSH;
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
+        true
+    } else {
+        false
     }
 }
 
@@ -836,10 +842,15 @@ fn send(job: Job) -> bool {
                             }
                         }
                         write_batch(&pack, &batch, &mut bufs);
-                        forget_batch(&batch);
+                        if forget_batch(&batch) {
+                            flush_manifest();
+                        }
                     }
                     Job::Created => {
                         save_created();
+                        if COUNTS.queue.load(Acquire) == 0 {
+                            flush_manifest();
+                        }
                         say("a save of the list");
                     }
                 }
@@ -925,6 +936,8 @@ pub(crate) fn end() {
         })
         .unwrap_or_else(|e| e.into_inner()),
     );
+    save_created();
+    flush_manifest();
     say("the end");
 }
 

@@ -628,6 +628,7 @@ public class SanLauncherWindow : Window
     private CheckBox chkPlaySpotifyRadio;
     private long? cachedCacheMb = null;
     private bool cacheScanRunning = false;
+    private bool startupDiscoveryPending = true;
 
     // Setup page controls
     private TextBox txtGameDir;
@@ -855,8 +856,6 @@ public class SanLauncherWindow : Window
         LoadLauncherConfig();
         ApplyViseRuntimeState(System.IO.Path.Combine(baseDir, "bin"), false);
         ApplySpotifyRadioRuntimeState(baseDir, false);
-        DetectGpuHardware();
-        AutoValidateOrLocateGameExe();
         LoadSettingsIni();
         ApplySilentDefaultsIfUnset();
         LoadControlsIni();
@@ -877,6 +876,7 @@ public class SanLauncherWindow : Window
         SetResourceReference(BackgroundProperty, "BgApp");
         SetResourceReference(ForegroundProperty, "FgPrimary");
         SourceInitialized += delegate { ApplyTitleBarTheme(); };
+        Loaded += delegate { StartStartupDiscovery(); };
         Activated += delegate { ReloadSettingsIniIfChanged(); };
         PreviewKeyDown += OnWindowPreviewKeyDownForBind;
         PreviewMouseDown += OnWindowPreviewMouseDownForBind;
@@ -908,10 +908,6 @@ public class SanLauncherWindow : Window
         Content = root;
 
         pages["Play"] = BuildPlayPage();
-        pages["Input"] = BuildInputPage();
-        pages["Setup"] = BuildSetupPage();
-        pages["Saves"] = BuildSavesPage();
-        pages["Settings"] = BuildSettingsPage();
 
         SwitchTab("Play");
         TriggerCacheSizeScan();
@@ -1070,8 +1066,13 @@ public class SanLauncherWindow : Window
 
     private void DetectResizableBarStatus(RegistryKey adapterKey, int ven)
     {
-        detectedReBarState = "tip";
-        detectedReBarStatus = "Resizable BAR: Unverified (ensure Above 4G Decoding & ReBAR / SAM is enabled in BIOS)";
+        ReadResizableBarStatus(adapterKey, ven, out detectedReBarState, out detectedReBarStatus);
+    }
+
+    private static void ReadResizableBarStatus(RegistryKey adapterKey, int ven, out string state, out string status)
+    {
+        state = "tip";
+        status = "Resizable BAR: Unverified (ensure Above 4G Decoding & ReBAR / SAM is enabled in BIOS)";
         if (adapterKey == null) return;
         try
         {
@@ -1080,16 +1081,16 @@ public class SanLauncherWindow : Window
             {
                 if (val == 1)
                 {
-                    detectedReBarState = "on";
-                    detectedReBarStatus = (ven == 0x1002 || ven == 0)
+                    state = "on";
+                    status = (ven == 0x1002 || ven == 0)
                         ? "Resizable BAR (AMD SAM): Enabled"
                         : "Resizable BAR: Enabled";
                     return;
                 }
                 if (val == 0)
                 {
-                    detectedReBarState = "off";
-                    detectedReBarStatus = "Resizable BAR: Disabled in driver (enable Above 4G Decoding & ReBAR / SAM in BIOS)";
+                    state = "off";
+                    status = "Resizable BAR: Disabled in driver (enable Above 4G Decoding & ReBAR / SAM in BIOS)";
                     return;
                 }
             }
@@ -1098,13 +1099,13 @@ public class SanLauncherWindow : Window
             {
                 if (val != 0)
                 {
-                    detectedReBarState = "on";
-                    detectedReBarStatus = "Resizable BAR: Enabled";
+                    state = "on";
+                    status = "Resizable BAR: Enabled";
                 }
                 else
                 {
-                    detectedReBarState = "off";
-                    detectedReBarStatus = "Resizable BAR: Disabled (check BIOS Above 4G Decoding & ReBAR)";
+                    state = "off";
+                    status = "Resizable BAR: Disabled (check BIOS Above 4G Decoding & ReBAR)";
                 }
             }
         }
@@ -1224,9 +1225,20 @@ public class SanLauncherWindow : Window
         }
     }
 
-    private void EnumerateDxgiAdapters()
+    private sealed class GpuProbeSnapshot
     {
-        detectedAdapters.Clear();
+        public readonly List<DxgiAdapterInfo> Adapters = new List<DxgiAdapterInfo>();
+        public string GpuName = "DirectX 12 GPU";
+        public int VendorId;
+        public int DeviceId;
+        public ulong VramMb;
+        public string ReBarState = "tip";
+        public string ReBarStatus = "Resizable BAR: Unverified (ensure Above 4G Decoding & ReBAR / SAM is enabled in BIOS)";
+    }
+
+    private static void EnumerateDxgiAdaptersInto(List<DxgiAdapterInfo> target)
+    {
+        target.Clear();
         HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         Guid iidFactory6 = new Guid("c1b6694f-ff09-44a9-b03c-77900a0a1d17");
@@ -1259,7 +1271,7 @@ public class SanLauncherWindow : Window
                             string luidKey = info.LuidHigh.ToString("x8", CultureInfo.InvariantCulture) + ":" +
                                              info.LuidLow.ToString("x8", CultureInfo.InvariantCulture);
                             if (seen.Add(luidKey))
-                                detectedAdapters.Add(info);
+                                target.Add(info);
                         }
                     }
                     finally
@@ -1280,7 +1292,7 @@ public class SanLauncherWindow : Window
         }
 
         // Fallback to IDXGIFactory1::EnumAdapters1 if IDXGIFactory6 yielded no hardware adapters
-        if (detectedAdapters.Count == 0)
+        if (target.Count == 0)
         {
             IntPtr factory1Ptr = IntPtr.Zero;
             try
@@ -1308,7 +1320,7 @@ public class SanLauncherWindow : Window
                                 string luidKey = info.LuidHigh.ToString("x8", CultureInfo.InvariantCulture) + ":" +
                                                  info.LuidLow.ToString("x8", CultureInfo.InvariantCulture);
                                 if (seen.Add(luidKey))
-                                    detectedAdapters.Add(info);
+                                    target.Add(info);
                             }
                         }
                         finally
@@ -1330,10 +1342,10 @@ public class SanLauncherWindow : Window
         }
     }
 
-    private void DetectResizableBarForAdapter(int ven, int dev)
+    private static void ReadResizableBarForAdapter(int ven, int dev, out string state, out string status)
     {
-        detectedReBarState = "tip";
-        detectedReBarStatus = "Resizable BAR: Unverified (ensure Above 4G Decoding & ReBAR / SAM is enabled in BIOS)";
+        state = "tip";
+        status = "Resizable BAR: Unverified (ensure Above 4G Decoding & ReBAR / SAM is enabled in BIOS)";
         try
         {
             using (RegistryKey root = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
@@ -1351,7 +1363,7 @@ public class SanLauncherWindow : Window
                         ParsePciIds(matchId, out rVen, out rDev);
                         if (rVen == ven && rDev == dev)
                         {
-                            DetectResizableBarStatus(k, ven);
+                            ReadResizableBarStatus(k, ven, out state, out status);
                             return;
                         }
                     }
@@ -1361,31 +1373,36 @@ public class SanLauncherWindow : Window
         catch { }
     }
 
-    private void ApplySelectedGpuMetadata()
+    private void DetectResizableBarForAdapter(int ven, int dev)
     {
-        if (detectedAdapters.Count == 0)
-            return;
+        ReadResizableBarForAdapter(ven, dev, out detectedReBarState, out detectedReBarStatus);
+    }
 
-        DxgiAdapterInfo chosen = null;
-        if (!string.IsNullOrEmpty(selectedAdapter) && !string.Equals(selectedAdapter, "Auto", StringComparison.OrdinalIgnoreCase))
+    private static DxgiAdapterInfo ResolveSelectedAdapter(List<DxgiAdapterInfo> adapters, string adapterPref)
+    {
+        if (adapters.Count == 0)
+            return null;
+
+        if (!string.IsNullOrEmpty(adapterPref) && !string.Equals(adapterPref, "Auto", StringComparison.OrdinalIgnoreCase))
         {
-            for (int i = 0; i < detectedAdapters.Count; i++)
+            for (int i = 0; i < adapters.Count; i++)
             {
-                if (string.Equals(detectedAdapters[i].OverrideId, selectedAdapter, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(detectedAdapters[i].Name, selectedAdapter, StringComparison.OrdinalIgnoreCase))
-                {
-                    chosen = detectedAdapters[i];
-                    break;
-                }
+                if (string.Equals(adapters[i].OverrideId, adapterPref, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(adapters[i].Name, adapterPref, StringComparison.OrdinalIgnoreCase))
+                    return adapters[i];
             }
         }
 
+        List<DxgiAdapterInfo> ranked = new List<DxgiAdapterInfo>(adapters);
+        ranked.Sort(CompareAdaptersForAutoSelect);
+        return ranked[0];
+    }
+
+    private void ApplySelectedGpuMetadata()
+    {
+        DxgiAdapterInfo chosen = ResolveSelectedAdapter(detectedAdapters, selectedAdapter);
         if (chosen == null)
-        {
-            List<DxgiAdapterInfo> ranked = new List<DxgiAdapterInfo>(detectedAdapters);
-            ranked.Sort(CompareAdaptersForAutoSelect);
-            chosen = ranked[0];
-        }
+            return;
 
         detectedGpuName = chosen.Name;
         detectedVendorId = chosen.VendorId;
@@ -1441,13 +1458,22 @@ public class SanLauncherWindow : Window
         catch { }
     }
 
-    private void DetectGpuHardware()
+    private static GpuProbeSnapshot ProbeGpuHardware(string adapterPref)
     {
-        EnumerateDxgiAdapters();
-        if (detectedAdapters.Count > 0)
+        GpuProbeSnapshot snap = new GpuProbeSnapshot();
+        EnumerateDxgiAdaptersInto(snap.Adapters);
+        if (snap.Adapters.Count > 0)
         {
-            ApplySelectedGpuMetadata();
-            return;
+            DxgiAdapterInfo chosen = ResolveSelectedAdapter(snap.Adapters, adapterPref);
+            if (chosen != null)
+            {
+                snap.GpuName = chosen.Name;
+                snap.VendorId = chosen.VendorId;
+                snap.DeviceId = chosen.DeviceId;
+                snap.VramMb = chosen.VramMb;
+                ReadResizableBarForAdapter(chosen.VendorId, chosen.DeviceId, out snap.ReBarState, out snap.ReBarStatus);
+            }
+            return snap;
         }
 
         // Last-resort registry fallback only if DXGI returned zero hardware adapters
@@ -1455,7 +1481,7 @@ public class SanLauncherWindow : Window
         {
             using (RegistryKey root = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
             {
-                if (root == null) return;
+                if (root == null) return snap;
                 string bestName = "DirectX 12 GPU";
                 int bestVen = 0, bestDev = 0;
                 ulong bestVram = 0;
@@ -1495,24 +1521,80 @@ public class SanLauncherWindow : Window
                         }
                     }
                 }
-                detectedGpuName = bestName;
-                detectedVendorId = bestVen;
-                detectedDeviceId = bestDev;
-                detectedVramMb = bestVram;
+                snap.GpuName = bestName;
+                snap.VendorId = bestVen;
+                snap.DeviceId = bestDev;
+                snap.VramMb = bestVram;
                 if (bestSub != null)
                 {
                     using (RegistryKey fk = root.OpenSubKey(bestSub))
                     {
-                        DetectResizableBarStatus(fk, bestVen);
+                        ReadResizableBarStatus(fk, bestVen, out snap.ReBarState, out snap.ReBarStatus);
                     }
                 }
                 else
                 {
-                    DetectResizableBarStatus(null, bestVen);
+                    ReadResizableBarStatus(null, bestVen, out snap.ReBarState, out snap.ReBarStatus);
                 }
             }
         }
         catch { }
+        return snap;
+    }
+
+    private void ApplyGpuProbeSnapshot(GpuProbeSnapshot snap)
+    {
+        if (snap == null) return;
+        detectedAdapters.Clear();
+        detectedAdapters.AddRange(snap.Adapters);
+        detectedGpuName = snap.GpuName;
+        detectedVendorId = snap.VendorId;
+        detectedDeviceId = snap.DeviceId;
+        detectedVramMb = snap.VramMb;
+        detectedReBarState = snap.ReBarState;
+        detectedReBarStatus = snap.ReBarStatus;
+    }
+
+    private void DetectGpuHardware()
+    {
+        ApplyGpuProbeSnapshot(ProbeGpuHardware(selectedAdapter));
+    }
+
+    private void StartStartupDiscovery()
+    {
+        string curExe = gameExe;
+        string curDir = gameDir;
+        string appBase = baseDir;
+        string curAdapter = selectedAdapter;
+
+        Task.Run(delegate
+        {
+            GpuProbeSnapshot gpu = ProbeGpuHardware(curAdapter);
+            string foundExe, foundDir;
+            bool saveNeeded;
+            ProbeGameExe(curExe, curDir, appBase, out foundExe, out foundDir, out saveNeeded);
+
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    ApplyGpuProbeSnapshot(gpu);
+                    if (string.IsNullOrEmpty(gameExe) || !File.Exists(gameExe))
+                    {
+                        gameExe = foundExe;
+                        gameDir = foundDir;
+                        if (saveNeeded)
+                            SaveLauncherConfig();
+                    }
+                    startupDiscoveryPending = false;
+                    RefreshAll();
+                }));
+            }
+            catch
+            {
+                startupDiscoveryPending = false;
+            }
+        });
     }
 
     private static void ParsePciIds(string idStr, out int ven, out int dev)
@@ -1662,11 +1744,13 @@ public class SanLauncherWindow : Window
         {
             psi.EnvironmentVariables["LARP_HEAP_FIRST_LANE"] = "1";
             psi.EnvironmentVariables["LARP_COMPILER_GUARD"] = "1";
+            psi.EnvironmentVariables["LARP_AMD_GLASS_PREPASS"] = "0";
         }
         else
         {
             psi.EnvironmentVariables.Remove("LARP_HEAP_FIRST_LANE");
             psi.EnvironmentVariables.Remove("LARP_COMPILER_GUARD");
+            psi.EnvironmentVariables.Remove("LARP_AMD_GLASS_PREPASS");
         }
 
         if (IsIntelGpu())
@@ -2702,6 +2786,24 @@ public class SanLauncherWindow : Window
         return side;
     }
 
+    private UIElement GetOrBuildPage(string name)
+    {
+        UIElement page;
+        if (pages.TryGetValue(name, out page) && page != null)
+            return page;
+        switch (name)
+        {
+            case "Play": page = BuildPlayPage(); break;
+            case "Input": page = BuildInputPage(); break;
+            case "Setup": page = BuildSetupPage(); break;
+            case "Saves": page = BuildSavesPage(); break;
+            case "Settings": page = BuildSettingsPage(); break;
+            default: return null;
+        }
+        pages[name] = page;
+        return page;
+    }
+
     private void SwitchTab(string name)
     {
         CancelKeybindCapture();
@@ -2722,7 +2824,7 @@ public class SanLauncherWindow : Window
             }
         }
         ReloadSettingsIniIfChanged();
-        pageHost.Content = pages[name];
+        pageHost.Content = GetOrBuildPage(name);
         if (name == "Input")
             RefreshInputModePanel();
         if (name == "Settings")
@@ -3885,7 +3987,7 @@ public class SanLauncherWindow : Window
         btnPlayPrimary.Margin = new Thickness(0, 0, 10, 0);
         btnPlayPrimary.Click += delegate
         {
-            if (isLaunchingGame) return;
+            if (startupDiscoveryPending || isLaunchingGame) return;
             if (string.IsNullOrEmpty(gameExe) || !File.Exists(gameExe))
             {
                 SwitchTab("Setup");
@@ -5523,7 +5625,13 @@ public class SanLauncherWindow : Window
 
             if (btnPlayPrimary != null)
             {
-                if (isLaunchingGame)
+                if (startupDiscoveryPending)
+                {
+                    btnPlayPrimary.IsEnabled = false;
+                    btnPlayPrimary.Content = "Detecting...";
+                    btnPlayPrimary.ToolTip = "Detecting GPU hardware and game installation...";
+                }
+                else if (isLaunchingGame)
                 {
                     btnPlayPrimary.IsEnabled = false;
                     btnPlayPrimary.Content = "Launching...";
@@ -7623,6 +7731,13 @@ public class SanLauncherWindow : Window
     private void RestorePlayButtonUi()
     {
         if (btnPlayPrimary == null) return;
+        if (startupDiscoveryPending)
+        {
+            btnPlayPrimary.IsEnabled = false;
+            btnPlayPrimary.Content = "Detecting...";
+            btnPlayPrimary.ToolTip = "Detecting GPU hardware and game installation...";
+            return;
+        }
         bool exeOk = !string.IsNullOrEmpty(gameExe) && File.Exists(gameExe);
         btnPlayPrimary.IsEnabled = true;
         btnPlayPrimary.Content = exeOk ? "Play GTA VI" : "Select Game Folder";
@@ -7724,7 +7839,7 @@ public class SanLauncherWindow : Window
 
     private void LaunchGame()
     {
-        if (isLaunchingGame) return;
+        if (startupDiscoveryPending || isLaunchingGame) return;
         if (updateInstallRunning)
         {
             SetStatusText(lblPlayFeedback, "An update is currently being installed. Please wait until it finishes.", "WarnAmber");
@@ -7986,10 +8101,11 @@ public class SanLauncherWindow : Window
         psi.EnvironmentVariables["LARP_EVEN_PACING"] = evenPacing ? "1" : "0";
         psi.EnvironmentVariables["LARP_COMPILE_ASYNC"] = asyncCompile ? "1" : "0";
         psi.EnvironmentVariables["LARP_SKIP_EMPTY_LISTS"] = skipEmpty ? "1" : "0";
+        bool constrainedMem = (detectedVramMb > 0 && detectedVramMb <= 8192) || (detectedRamMb > 0 && detectedRamMb <= 16896);
         if (!psi.EnvironmentVariables.ContainsKey("LARP_SWAP_BUFFERS"))
-            psi.EnvironmentVariables["LARP_SWAP_BUFFERS"] = "3";
+            psi.EnvironmentVariables["LARP_SWAP_BUFFERS"] = constrainedMem ? "2" : "3";
         if (!psi.EnvironmentVariables.ContainsKey("LARP_SUBRENDER_WORKERS"))
-            psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = "6";
+            psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = constrainedMem ? "3" : "6";
         if (string.Equals(dynamicVram, "On", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_DYNAMIC_VRAM"] = "1";
         else if (string.Equals(dynamicVram, "Off", StringComparison.OrdinalIgnoreCase))
@@ -8584,28 +8700,31 @@ public class SanLauncherWindow : Window
         RefreshAll();
     }
 
-    private void AutoValidateOrLocateGameExe()
+    private static void ProbeGameExe(string curExe, string curDir, string appBase, out string outExe, out string outDir, out bool shouldSave)
     {
-        if (!string.IsNullOrEmpty(gameExe) && File.Exists(gameExe))
+        outExe = curExe ?? "";
+        outDir = curDir ?? "";
+        shouldSave = false;
+        if (!string.IsNullOrEmpty(outExe) && File.Exists(outExe))
         {
-            if (string.IsNullOrEmpty(gameDir))
-                gameDir = System.IO.Path.GetDirectoryName(gameExe);
+            if (string.IsNullOrEmpty(outDir))
+                outDir = System.IO.Path.GetDirectoryName(outExe);
             return;
         }
-        if (!string.IsNullOrEmpty(gameDir) && Directory.Exists(gameDir))
+        if (!string.IsNullOrEmpty(outDir) && Directory.Exists(outDir))
         {
-            string found = FindExeRecursive(gameDir, 3);
+            string found = FindExeRecursive(outDir, 3);
             if (!string.IsNullOrEmpty(found))
             {
-                gameExe = found;
-                gameDir = System.IO.Path.GetDirectoryName(found);
+                outExe = found;
+                outDir = System.IO.Path.GetDirectoryName(found);
                 return;
             }
         }
         string[] commonDirs = new string[]
         {
-            baseDir,
-            System.IO.Path.Combine(baseDir, "game"),
+            appBase,
+            System.IO.Path.Combine(appBase, "game"),
             @"C:\Games\Grand Theft Auto VI",
             @"C:\Games\GTA VI",
             @"C:\Games\GTAVI",
@@ -8619,12 +8738,23 @@ public class SanLauncherWindow : Window
             string hit = FindExeRecursive(commonDirs[i], 2);
             if (!string.IsNullOrEmpty(hit))
             {
-                gameExe = hit;
-                gameDir = System.IO.Path.GetDirectoryName(hit);
-                SaveLauncherConfig();
+                outExe = hit;
+                outDir = System.IO.Path.GetDirectoryName(hit);
+                shouldSave = true;
                 return;
             }
         }
+    }
+
+    private void AutoValidateOrLocateGameExe()
+    {
+        string foundExe, foundDir;
+        bool shouldSave;
+        ProbeGameExe(gameExe, gameDir, baseDir, out foundExe, out foundDir, out shouldSave);
+        gameExe = foundExe;
+        gameDir = foundDir;
+        if (shouldSave)
+            SaveLauncherConfig();
     }
 
     private static string FindExeRecursive(string dir, int maxDepth)
@@ -10799,18 +10929,9 @@ public class SanLauncherWindow : Window
             if (lblSetupCacheSize != null)
                 lblSetupCacheSize.Text = mb > 0 ? ("Cache: Warm (" + mb + " MB)") : "Cache: Cold (0 MB)";
         }
-        else
+        else if (lblSetupCacheSize != null)
         {
-            string cacheDir = System.IO.Path.Combine(baseDir, "cache");
-            bool cold = !Directory.Exists(cacheDir) || !HasAnyFile(cacheDir);
-            if (cold)
-            {
-                if (lblSetupCacheSize != null) lblSetupCacheSize.Text = "Cache: Cold (0 MB)";
-            }
-            else
-            {
-                if (lblSetupCacheSize != null) lblSetupCacheSize.Text = "Cache: Warm (measuring...)";
-            }
+            lblSetupCacheSize.Text = cacheScanRunning ? "Cache: Scanning..." : "Cache: Cold (0 MB)";
         }
     }
 
@@ -10818,16 +10939,11 @@ public class SanLauncherWindow : Window
     {
         if (cacheScanRunning) return;
         string cacheDir = System.IO.Path.Combine(baseDir, "cache");
-        if (!Directory.Exists(cacheDir) || !HasAnyFile(cacheDir))
-        {
-            cachedCacheMb = 0;
-            UpdateCacheLabels();
-            return;
-        }
         cacheScanRunning = true;
+        UpdateCacheLabels();
         ThreadPool.QueueUserWorkItem(delegate
         {
-            long mb = GetDirSizeMb(cacheDir);
+            long mb = (!Directory.Exists(cacheDir) || !HasAnyFile(cacheDir)) ? 0 : GetDirSizeMb(cacheDir);
             try
             {
                 Dispatcher.BeginInvoke(new Action(delegate

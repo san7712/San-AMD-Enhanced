@@ -224,6 +224,9 @@ impl Pending {
         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
         if passed_over {
             super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+            if self.first.load(Ordering::Relaxed) {
+                FIRST_PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if skipped {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -447,17 +450,30 @@ static KEPT_DRAWN: AtomicU64 = AtomicU64::new(0);
 /// Maximum previously-used graphics host PSOs kept resident during warmup
 /// (bounded to prevent RAM bloat across thousands of unused PSOs).
 const USED_RESIDENT_CAP: u64 = 5120;
+/// Lower resident PSO cap for `<= 16 GiB` system RAM hosts so warmup doesn't
+/// exhaust small pagefiles.
+const USED_RESIDENT_CAP_SMALL_RAM: u64 = 2560;
 /// Raised resident PSO cap for cards with `>= 12 GiB` reported local VRAM
 /// budget so long sessions avoid late pipeline churn/drops.
 const USED_RESIDENT_CAP_HIGH_VRAM: u64 = 8192;
 const HIGH_VRAM_BUDGET_BYTES: u64 = 12 << 30;
+const SMALL_RAM_TOTAL_BYTES: u64 = 16 << 30;
 /// Minimum available physical RAM (2 GiB) required before keeping extra
 /// previously-used graphics PSOs resident during warmup.
 const USED_MIN_AVAILABLE_RAM: u64 = 2 << 30;
 static DRAWN_VRAM_LOW: AtomicBool = AtomicBool::new(false);
 
-fn default_used_resident_cap(vram_budget: Option<u64>) -> u64 {
-    if vram_budget.is_some_and(|b| b >= HIGH_VRAM_BUDGET_BYTES) {
+fn small_ram_system() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| {
+        crate::host::total_physical_ram().is_some_and(|r| r <= SMALL_RAM_TOTAL_BYTES)
+    })
+}
+
+fn default_used_resident_cap(vram_budget: Option<u64>, total_ram: Option<u64>) -> u64 {
+    if total_ram.is_some_and(|r| r <= SMALL_RAM_TOTAL_BYTES) {
+        USED_RESIDENT_CAP_SMALL_RAM
+    } else if vram_budget.is_some_and(|b| b >= HIGH_VRAM_BUDGET_BYTES) {
         USED_RESIDENT_CAP_HIGH_VRAM
     } else {
         USED_RESIDENT_CAP
@@ -498,7 +514,7 @@ fn used_resident_cap() -> u64 {
         return limit;
     }
     let budget = crate::cardmem::figures().filter(|f| f.budget != 0).map(|f| f.budget);
-    default_used_resident_cap(budget)
+    default_used_resident_cap(budget, crate::host::total_physical_ram())
 }
 
 fn can_keep_used_resident() -> bool {
@@ -507,7 +523,8 @@ fn can_keep_used_resident() -> bool {
     if kept >= cap {
         return false;
     }
-    if kept.is_multiple_of(64) {
+    let check_interval = if small_ram_system() { 16 } else { 64 };
+    if kept.is_multiple_of(check_interval) {
         if let Some(f) = crate::cardmem::figures().filter(|f| f.budget != 0) {
             let was_low = DRAWN_VRAM_LOW.load(Ordering::Relaxed);
             let now_low = if !was_low {
@@ -1598,6 +1615,7 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 /// made yet; and of [`FINISHED`], those of the first lane.
 static FIRST_WAITING: AtomicU64 = AtomicU64::new(0);
 static FIRST_FINISHED: AtomicU64 = AtomicU64::new(0);
+static FIRST_PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
 /// `p` left the queue made.
 fn finished(p: &Pending) {
@@ -1633,10 +1651,15 @@ fn progress() {
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
     let drawn = hold_drawn();
-    let (counted, done) = if drawn { (&FIRST_WAITING, &FIRST_FINISHED) } else { (&WAITING, &FINISHED) };
+    let (counted, done, passed) = if drawn {
+        (&FIRST_WAITING, &FIRST_FINISHED, &FIRST_PASSED_OVER)
+    } else {
+        (&WAITING, &FINISHED, &super::blobs::PASSED_OVER)
+    };
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = done.load(Ordering::Relaxed);
+        let mut skipped_from = passed.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
         // After a `drawn` hold: when it ended, and all that was finished then.
@@ -1696,7 +1719,8 @@ fn progress() {
                 );
             }
             let waiting = counted.load(Ordering::Relaxed);
-            let made = done.load(Ordering::Relaxed).saturating_sub(batch_from);
+            let skipped_batch = passed.load(Ordering::Relaxed).saturating_sub(skipped_from);
+            let made = done.load(Ordering::Relaxed).saturating_sub(batch_from).saturating_sub(skipped_batch);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
@@ -1732,6 +1756,7 @@ fn progress() {
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = done.load(Ordering::Relaxed);
+                    skipped_from = passed.load(Ordering::Relaxed);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -1760,7 +1785,11 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
     const HINT: &str = "You can continue once the pipelines are compiled.";
     let count = format!("{made} / {of}");
     let count_w = larp_core::i18n::display_width(&count) as u16;
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
+    let filled = if of == 0 {
+        u16::MAX
+    } else {
+        ((made.min(of) * u64::from(u16::MAX)) / of) as u16
+    };
     Panel {
         columns: COLUMNS,
         rows: vec![
@@ -2041,8 +2070,8 @@ fn worker_count() -> usize {
         Some("medium" | "med") => (logical / 2).max(2),
         Some("high") => (logical * 3 / 4).clamp(2, 24),
         Some("max" | "full") => logical.clamp(2, 32),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 6)),
-        None => (logical * 3 / 4).clamp(2, 6),
+        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
+        None => (logical * 3 / 4).clamp(2, 24),
     };
     // On non-RDNA 4 AMD GPUs the default is at most 8: the driver's compiler (amdxc64) crashes
     // under heavy parallel load on older RDNA generations (larp #208); RDNA 4 (RX 9000) keeps
@@ -2772,7 +2801,11 @@ fn amd_glass_skip(asked: Option<&str>, adapter: Option<(u32, u32)>) -> bool {
     match asked.map(str::trim) {
         Some("1") => false,
         Some("0") => true,
-        _ => adapter.is_some_and(|(vendor, device)| vendor == 0x1002 && amd_rx9000(device)),
+        _ => adapter.is_some_and(|(vendor, device)| {
+            vendor == 0x1002
+                && (amd_rx9000(device)
+                    || matches!(crate::amdgen::generation(device), Some(crate::amdgen::AmdGen::Rdna2)))
+        }),
     }
 }
 
@@ -2940,8 +2973,8 @@ mod tests {
     }
 
     #[test]
-    fn should_skip_amd_glass_prepass_only_on_rdna4_unless_asked() {
-        for device in [0x7550u32, 0x7590] {
+    fn should_skip_amd_glass_prepass_on_rdna4_and_rdna2_unless_asked() {
+        for device in [0x7550u32, 0x7590, 0x73bf, 0x73df] {
             assert!(amd_glass_skip(None, Some((0x1002, device))));
             assert!(!amd_glass_skip(Some("1"), Some((0x1002, device))));
         }
@@ -3094,10 +3127,12 @@ mod tests {
 
     #[test]
     fn default_used_resident_cap_scales_with_vram_budget() {
-        assert_eq!(default_used_resident_cap(None), USED_RESIDENT_CAP);
-        assert_eq!(default_used_resident_cap(Some(8 << 30)), USED_RESIDENT_CAP);
-        assert_eq!(default_used_resident_cap(Some((12 << 30) - 1)), USED_RESIDENT_CAP);
-        assert_eq!(default_used_resident_cap(Some(12 << 30)), USED_RESIDENT_CAP_HIGH_VRAM);
-        assert_eq!(default_used_resident_cap(Some(15 << 30)), USED_RESIDENT_CAP_HIGH_VRAM);
+        assert_eq!(default_used_resident_cap(None, None), USED_RESIDENT_CAP);
+        assert_eq!(default_used_resident_cap(Some(8 << 30), Some(32 << 30)), USED_RESIDENT_CAP);
+        assert_eq!(default_used_resident_cap(Some((12 << 30) - 1), Some(32 << 30)), USED_RESIDENT_CAP);
+        assert_eq!(default_used_resident_cap(Some(12 << 30), Some(32 << 30)), USED_RESIDENT_CAP_HIGH_VRAM);
+        assert_eq!(default_used_resident_cap(Some(15 << 30), Some(32 << 30)), USED_RESIDENT_CAP_HIGH_VRAM);
+        assert_eq!(default_used_resident_cap(Some(16 << 30), Some(16 << 30)), USED_RESIDENT_CAP_SMALL_RAM);
+        assert_eq!(default_used_resident_cap(None, Some(16 << 30)), USED_RESIDENT_CAP_SMALL_RAM);
     }
 }

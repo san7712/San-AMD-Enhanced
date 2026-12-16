@@ -1060,7 +1060,11 @@ pub unsafe fn asking(manager: usize) {
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
             if o.def.key == "frame_rate" {
-                live_frame_rate = Some(Some(v.round() as u32));
+                live_frame_rate = Some(if pick.is_some() {
+                    Some(v.round() as u32)
+                } else {
+                    None
+                });
             }
         } else if o.def.key == "frame_rate" {
             live_frame_rate = Some(None);
@@ -1068,11 +1072,11 @@ pub unsafe fn asking(manager: usize) {
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
-    if given.is_empty() {
-        return;
-    }
     if let Some(fps) = live_frame_rate {
         larp_gpu::frame::apply_live_fps(fps);
+    }
+    if given.is_empty() {
+        return;
     }
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does

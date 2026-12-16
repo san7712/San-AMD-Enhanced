@@ -305,9 +305,27 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
         return false;
     };
     match heap.host.get() {
-        Some(Some(host)) => host.unmake_shown(index, handle, texture),
+        Some(Some(host)) if index < host.count() => host.unmake_shown(index, handle, texture),
         _ => false,
     }
+}
+
+/// Clears stale object views across all shader-visible view heaps after a pool reset.
+#[allow(dead_code)]
+pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(step) = increment(VIEWS_KIND).map(u64::from) else {
+        return 0;
+    };
+    heaps
+        .iter()
+        .filter_map(|&(start, _, at)| {
+            // SAFETY: registered heaps remain live while `SHADER_HEAPS` read lock is held.
+            let heap = unsafe { &*(at as *const Heap) };
+            let host = heap.host.get()?.as_ref()?;
+            (!heap.samplers()).then(|| host.unmake_reset_views(start, step, keys))
+        })
+        .sum()
 }
 
 /// The host textures of title textures the title released, until the host slots that still show them are

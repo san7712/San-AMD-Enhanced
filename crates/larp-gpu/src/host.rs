@@ -949,15 +949,23 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m)
+}
+
+/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    memory_status().map(|m| m.ullAvailPhys)
+}
+
+/// Total physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn total_physical_ram() -> Option<u64> {
+    memory_status().map(|m| m.ullTotalPhys)
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
@@ -4898,16 +4906,27 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// frame, so 256 blocked frame N+1 on frame N; 512 allows ~2.4 frames in flight
 /// for full CPU-GPU overlap while keeping dynamic slots/upload arenas bounded.
 const LATE_MOST_DEFAULT: usize = 512;
+const LATE_MOST_SMALL_VRAM: usize = 256;
+const SMALL_VRAM_LIMIT_BYTES: u64 = 8 << 30;
+
+fn default_late_most(dedicated_vram: u64) -> usize {
+    if dedicated_vram > 0 && dedicated_vram <= SMALL_VRAM_LIMIT_BYTES {
+        LATE_MOST_SMALL_VRAM
+    } else {
+        LATE_MOST_DEFAULT
+    }
+}
 
 #[inline]
 fn late_most() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
+        let default = default_late_most(host().map_or(0, |h| h.dedicated_video_memory()));
         let v = std::env::var("LARP_LATE_MOST")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&n| n >= 64)
-            .unwrap_or(LATE_MOST_DEFAULT);
+            .unwrap_or(default);
         tracing::info!(lists = v, "in-flight host list cap (LARP_LATE_MOST)");
         v
     })
@@ -15623,10 +15642,7 @@ impl Host {
                 {
                     let _zone = larp_tracy::zone!("swap chain Present");
                     crate::frame::before_present();
-                    let non_fg = !crate::dlssfg::active_or_asked() && !crate::xefg::presents();
-                    if non_fg {
-                        crate::frame::pace_before_present();
-                    }
+                    crate::frame::pace_before_present();
                     crate::xefg::before_present();
                     if !crate::xefg::presents() {
                         #[cfg(windows)]
@@ -15636,9 +15652,7 @@ impl Host {
                         }
                     }
                     presented(p.swap_chain.Present(0, present_flags()));
-                    if non_fg {
-                        crate::frame::note_presented();
-                    }
+                    crate::frame::note_presented();
                     crate::xefg::after_present();
                 }
                 let hwnd = p.hwnd;
@@ -15781,10 +15795,7 @@ impl Host {
                 // `LARP_PRESENT_PACING=1`: presents one interval apart (before the
                 // present's own time is taken, which the hitch counts as the layer's).
                 crate::frame::before_present();
-                let non_fg = !crate::dlssfg::active_or_asked() && !crate::xefg::presents();
-                if non_fg {
-                    crate::frame::pace_before_present();
-                }
+                crate::frame::pace_before_present();
                 let called = std::time::Instant::now();
                 crate::xefg::before_present();
                 if !crate::xefg::presents() {
@@ -15798,9 +15809,7 @@ impl Host {
                     self.present_copy(&target, &back);
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
-                if non_fg {
-                    crate::frame::note_presented();
-                }
+                crate::frame::note_presented();
                 crate::xefg::after_present();
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());

@@ -2426,16 +2426,16 @@ fn refresh_root_srv(
     refreshes.refresh(list, shadow, address, len, Ask::sizeless(Who::RootSrv));
 }
 
-/// Binds host address `gpu` as the root SRV at `param`, or with none the
-/// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
+/// Binds host address `gpu` as the root view (`arg`) at `param`, or with none
+/// the buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
 /// if there is nothing to bind.
-fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
+fn root_view_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, arg: Arg, compute: bool) -> bool {
     let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
         return false;
     };
     // SAFETY: an open list; the address is in a buffer the list holds, or
     // in the buffer of zeros, which lives as long as the process.
-    unsafe { sent.set(list, compute, param, Arg::Srv, gpu) };
+    unsafe { sent.set(list, compute, param, arg, gpu) };
     true
 }
 
@@ -3827,6 +3827,7 @@ impl State {
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
                     values[u.index as usize] = match listed {
                         Some(&(_, offset)) => offset,
+                        None if u.root == RootType::Table => 0,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
@@ -3899,7 +3900,8 @@ impl State {
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        let arg = if srv { Arg::Srv } else { Arg::Cbv };
+                        if !root_view_at(&mut self.sent, list, None, param, arg, compute) {
                             return false;
                         }
                         continue;
@@ -3909,7 +3911,7 @@ impl State {
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_view_at(&mut self.sent, list, gpu, param, Arg::Srv, compute) {
                             return false;
                         }
                         #[cfg(feature = "diagnostics")]
@@ -3922,11 +3924,10 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, gpu)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, &mut self.refreshes, address, size)) else {
-                        continue;
-                    };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    let gpu = block.or_else(|| root_view(list, &mut self.memo, &mut self.refreshes, address, size));
+                    if !root_view_at(&mut self.sent, list, gpu, param, Arg::Cbv, compute) {
+                        return false;
+                    }
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -5737,6 +5738,9 @@ impl State {
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                let start = words.len();
+                words.push(host.title_null());
+                starts.push(Placed { slot, source: Source::Own(start), len: 1, chunk: 0, offset: 0 });
                 continue;
             };
             // A table of another heap (samplers): as without lists, its

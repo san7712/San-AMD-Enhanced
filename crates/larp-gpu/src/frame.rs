@@ -68,6 +68,8 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 /// Current active frame-pacing interval in microseconds (0 before any interval
 /// is set or ticked), updated lock-free alongside [`CLOCK`].
 static INTERVAL_US: AtomicU64 = AtomicU64::new(0);
+/// Last frame interval explicitly requested by the title via [`set_interval`], in microseconds.
+static TITLE_INTERVAL_US: AtomicU64 = AtomicU64::new(0);
 /// Per event kind (origin, vblank, flip), when the last blocking wait for it
 /// ended, for even pacing ([`even_pacing`]).
 static LAST_BEGIN: [Mutex<Option<Instant>>; 3] = [const { Mutex::new(None) }; 3];
@@ -105,6 +107,12 @@ pub fn apply_live_fps(fps: Option<u32>) {
     let Some(fps) = fps.filter(|&f| f > 0) else {
         LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
         LIVE_OVERRIDE_UNTIL.store(0, Ordering::Relaxed);
+        let title_us = TITLE_INTERVAL_US.load(Ordering::Relaxed);
+        if title_us > 0 {
+            let interval = Duration::from_micros(title_us);
+            tracing::info!(?interval, "frame interval: restored title target after clearing live frame_rate");
+            set_clock_interval(interval);
+        }
         return;
     };
     let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
@@ -160,6 +168,11 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
+    let title_interval = match length {
+        0 => SIXTIETH,
+        us => Duration::from_micros(u64::from(us)),
+    };
+    TITLE_INTERVAL_US.store(title_interval.as_micros().max(1) as u64, Ordering::Relaxed);
     let interval = effective_interval_us(length);
     tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
     set_clock_interval(interval);
@@ -190,10 +203,15 @@ fn next_present_anchor(last: Option<Instant>, now: Instant, interval: Duration) 
     }
 }
 
-/// Enforces at least `clock_interval()` since the last non-FG `Present` when even pacing is on.
+fn cap_active() -> bool {
+    INTERVAL_US.load(Ordering::Relaxed) > 0 && !clock_interval().is_zero()
+}
+
+/// Enforces at least `clock_interval()` since the last `Present` when even pacing
+/// or an active FPS cap (`INTERVAL_US > 0`) is in effect.
 /// Skipped when `LARP_PRESENT_PACING=1` is active (`before_present` handles present pacing).
 pub(crate) fn pace_before_present() {
-    if present_pacing() || !even_pacing() {
+    if present_pacing() || (!even_pacing() && !cap_active()) {
         return;
     }
     let interval = clock_interval();
@@ -207,18 +225,25 @@ pub(crate) fn pace_before_present() {
     sleep_then_spin(wait);
 }
 
-/// Records completion of a non-FG `Present` for [`pace_before_present`].
+/// Records completion of `Present` for [`pace_before_present`].
+/// Uses even-pacing anchor smoothing only when even pacing is enabled and FG is inactive;
+/// otherwise anchors to `now` for hard FPS cap enforcement.
 pub(crate) fn note_presented() {
-    if present_pacing() || !even_pacing() {
+    if present_pacing() || (!even_pacing() && !cap_active()) {
         return;
     }
     let interval = clock_interval();
     if interval.is_zero() {
         return;
     }
+    let fg = crate::dlssfg::active_or_asked() || crate::xefg::presents();
     let now = Instant::now();
     let mut last = LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
-    *last = Some(next_present_anchor(*last, now, interval));
+    *last = Some(if even_pacing() && !fg {
+        next_present_anchor(*last, now, interval)
+    } else {
+        now
+    });
 }
 
 /// Device method: events are scheduled at every tick.
