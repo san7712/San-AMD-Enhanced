@@ -4,7 +4,7 @@
 use super::*;
 use crate::barriers::{
     ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE,
-    LAYOUT_UNORDERED_ACCESS, SYNC_ALL, SYNC_COMPUTE_SHADING, Texture, WHOLE, record_textures7,
+    LAYOUT_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, Texture, WHOLE, record_textures7,
     texture_barrier,
 };
 use windows::core::s;
@@ -115,7 +115,7 @@ fn texture(
 }
 
 fn barrier(texture: &ID3D12Resource, writing: bool) -> Texture {
-    let read = (SYNC_ALL, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE);
+    let read = (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE);
     let write = (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS);
     let (a, b) = if writing { (read, write) } else { (write, read) };
     texture_barrier([a.0, b.0], [a.1, b.1], [a.2, b.2], texture.as_raw(), WHOLE)

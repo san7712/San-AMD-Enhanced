@@ -61,13 +61,15 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
 }
 
 /// Hybrid sleep + tighter `spin_margin()` spin tail wait for sub-millisecond frame pacing.
-fn sleep_then_spin(wait: Duration) {
+/// Never busy-spins if `deadline` is already in the past.
+fn sleep_until(deadline: Instant) {
+    let now = Instant::now();
+    let Some(wait) = deadline.checked_duration_since(now) else {
+        return;
+    };
     if wait.is_zero() {
         return;
     }
-    let Some(deadline) = Instant::now().checked_add(wait) else {
-        return;
-    };
     let (coarse, _) = sleep_spin_split(wait);
     if !coarse.is_zero() {
         std::thread::sleep(coarse);
@@ -75,6 +77,16 @@ fn sleep_then_spin(wait: Duration) {
     while Instant::now() < deadline {
         std::hint::spin_loop();
     }
+}
+
+fn sleep_then_spin(wait: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    let Some(deadline) = Instant::now().checked_add(wait) else {
+        return;
+    };
+    sleep_until(deadline);
 }
 
 struct Clock {
@@ -239,11 +251,13 @@ pub(crate) fn pace_before_present() {
     if interval.is_zero() {
         return;
     }
-    let wait = {
+    let deadline = {
         let last = *LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
-        present_wait_from(last, Instant::now(), interval)
+        last.map(|prev| prev + interval)
     };
-    sleep_then_spin(wait);
+    if let Some(deadline) = deadline {
+        sleep_until(deadline);
+    }
 }
 
 /// Records completion of `Present` for [`pace_before_present`].
@@ -358,7 +372,7 @@ pub(crate) extern "system" fn wait(
         let begun = *last_begin.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         wait = begun.map_or(Duration::ZERO, |b| (b + interval).saturating_duration_since(now));
-    } else if limit >= wait
+    } else if (limit >= wait || !limit.is_zero())
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
         tick -= 1;
@@ -445,7 +459,7 @@ pub(crate) fn before_present() {
     let mut last = LAST_PACED_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
     let target = last.map(|l| l + interval);
     if let Some(target) = target {
-        sleep_then_spin(target.saturating_duration_since(Instant::now()));
+        sleep_until(target);
     }
     let now = Instant::now();
     *last = Some(match target {
@@ -518,5 +532,18 @@ mod tests {
         let (coarse, spin) = sleep_spin_split_with(Duration::from_millis(10), Duration::from_micros(1_500));
         assert_eq!(coarse, Duration::from_micros(8_500));
         assert_eq!(spin, Duration::from_micros(1_500));
+    }
+
+    #[test]
+    fn past_deadline_never_waits_or_spins() {
+        // Running at 35 FPS (~28.5 ms) under a 240 FPS cap (4.167 ms interval):
+        let interval = Duration::from_micros(4_167);
+        let now = Instant::now();
+        let past_last = now.checked_sub(Duration::from_millis(28)).unwrap_or(now);
+        assert_eq!(present_wait_from(Some(past_last), now, interval), Duration::ZERO);
+        // `sleep_until` on an already-elapsed deadline returns without spinning.
+        let t0 = Instant::now();
+        sleep_until(past_last + interval);
+        assert!(t0.elapsed() < Duration::from_millis(2));
     }
 }

@@ -227,6 +227,9 @@ pub(crate) fn streams() -> &'static Pool {
 
 /// Periodic diagnostic summary of worker priority boosts.
 pub(crate) fn log(frames: f64) {
+    if RAISES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let raises = RAISES.swap(0, Ordering::Relaxed);
     if raises == 0 {
         return;

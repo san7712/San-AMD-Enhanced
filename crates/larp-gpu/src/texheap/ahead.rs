@@ -13,6 +13,15 @@ const EVERY: Duration = Duration::from_millis(50);
 const LEAST_FREE: u64 = 48 << 20;
 const WINDOW: Duration = Duration::from_secs(2);
 const POOLS: [usize; 4] = [0, 2, 3, 4];
+const PAUSE_USAGE_PCT: u64 = 80;
+const MAX_SPARE_BYTES: u64 = 512 << 20;
+
+fn should_pause(used: u64, budget: u64, spare_bytes: u64) -> bool {
+    spare_bytes > MAX_SPARE_BYTES
+        || (budget > 0
+            && u128::from(used).saturating_mul(100)
+                > u128::from(budget).saturating_mul(u128::from(PAUSE_USAGE_PCT)))
+}
 
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -151,6 +160,13 @@ fn run() {
     loop {
         std::thread::sleep(EVERY);
         let pressed = crate::cardmem::ahead_pressed();
+        let mut spare_bytes = crate::texheap::refresh_spare_heap_bytes();
+        let paused = pressed
+            || spare_bytes > MAX_SPARE_BYTES
+            || crate::cardmem::figures().is_some_and(|f| should_pause(f.used, f.budget, spare_bytes));
+        if paused {
+            crate::texheap::keep_spares(crate::cardmem::SPARES_TIGHT);
+        }
         for at in POOLS {
             let Some(pool) = figures(at) else { continue };
             let (grew, placed) = history[at].push(
@@ -161,19 +177,38 @@ fn run() {
             if pool.block == 0 {
                 continue;
             }
-            if pressed {
+            if paused {
                 if pool.ahead && drop_ahead(at) {
                     DROPPED_AHEAD.fetch_add(1, Relaxed);
+                    spare_bytes = spare_bytes.saturating_sub(pool.block);
                 }
                 continue;
             }
             if !pool.ahead
                 && (placed || pool.free() < LEAST_FREE.max(grew))
                 && crate::cardmem::may_grow(pool.block)
+                && spare_bytes.saturating_add(pool.block) <= MAX_SPARE_BYTES
                 && make(at)
             {
                 MADE_AHEAD.fetch_add(1, Relaxed);
+                spare_bytes = spare_bytes.saturating_add(pool.block);
             }
         }
+        crate::texheap::refresh_spare_heap_bytes();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_SPARE_BYTES, should_pause};
+
+    #[test]
+    fn pauses_when_usage_exceeds_80_pct_or_spares_exceed_512_mib() {
+        let gib = |n: u64| n << 30;
+        let budget = gib(15);
+        assert!(!should_pause(gib(12), budget, 256 << 20));
+        assert!(should_pause(gib(12) + 100, budget, 256 << 20));
+        assert!(!should_pause(gib(8), budget, MAX_SPARE_BYTES));
+        assert!(should_pause(gib(8), budget, MAX_SPARE_BYTES + 1));
     }
 }

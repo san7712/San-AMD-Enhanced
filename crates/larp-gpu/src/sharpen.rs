@@ -55,7 +55,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
+use crate::barriers::{
+    ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON,
+    LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE, LAYOUT_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, SYNC_COPY,
+    record_textures7, texture_barrier,
+};
 use crate::host::HostList;
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
@@ -704,8 +708,36 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
     };
-    let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
-    let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
+    let out_raw = output.as_raw();
+    let copy_raw = copy.as_raw();
+    let output_there = texture_barrier(
+        [SYNC_COMPUTE_SHADING, SYNC_COPY],
+        [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        [LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_SOURCE],
+        out_raw,
+        FIRST,
+    );
+    let output_back = texture_barrier(
+        [SYNC_COPY, SYNC_COMPUTE_SHADING],
+        [ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS],
+        [LAYOUT_COPY_SOURCE, LAYOUT_UNORDERED_ACCESS],
+        out_raw,
+        FIRST,
+    );
+    let copy_there = texture_barrier(
+        [SYNC_COMPUTE_SHADING, SYNC_COPY],
+        [ACCESS_COMMON, ACCESS_COPY_DEST],
+        [LAYOUT_COMMON, LAYOUT_COPY_DEST],
+        copy_raw,
+        FIRST,
+    );
+    let copy_back = texture_barrier(
+        [SYNC_COPY, SYNC_COMPUTE_SHADING],
+        [ACCESS_COPY_DEST, ACCESS_COMMON],
+        [LAYOUT_COPY_DEST, LAYOUT_COMMON],
+        copy_raw,
+        FIRST,
+    );
     crate::cardzones::own(
         list,
         match sharpener {
@@ -724,9 +756,9 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         crate::shows::wrote(cpu(0), Some(&copy), "as the sharpener's view of its copy of the upscaled picture");
         host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
         crate::shows::wrote(cpu(1), Some(output), "as the sharpener's view of the upscaled picture");
-        crate::barriers::record_textures(l, &[output_there, copy_there]);
+        record_textures7(&list.list7, &[output_there, copy_there]);
         l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
-        crate::barriers::record_textures(l, &[output_back, copy_back]);
+        record_textures7(&list.list7, &[output_back, copy_back]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);

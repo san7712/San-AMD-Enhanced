@@ -1862,37 +1862,29 @@ public class SanLauncherWindow : Window
         psi.EnvironmentVariables.Remove("LARP_NORT_INTERIOR_FIX");
         psi.EnvironmentVariables.Remove("LARP_FSR_RAY_REGEN");
 
+        // Preserve parent process $env: overrides whenever a Wave 3/4 dropdown is set to Auto
+        // (including LARP_DIRECT_READS, LARP_CARD_GIVE_BACK, LARP_TEXTURE_HEAP_AHEAD).
         if (string.Equals(ultrawideSplit8, "On", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_SPLIT8"] = "1";
         else if (string.Equals(ultrawideSplit8, "Off", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_SPLIT8"] = "0";
-        else
-            psi.EnvironmentVariables.Remove("LARP_SPLIT8");
 
         psi.EnvironmentVariables["LARP_RECORD_LEAN"] = recordLean ? "1" : "0";
         psi.EnvironmentVariables["LARP_AUDIO_LEAD_MS"] = audioLeadMs;
         psi.EnvironmentVariables["LARP_FRAME_SPIN_MARGIN"] = frameSpinMarginUs;
 
-        if (string.Equals(gpuUploadHeaps, "Auto", StringComparison.OrdinalIgnoreCase))
-            psi.EnvironmentVariables.Remove("LARP_GPU_UPLOAD_HEAPS");
-        else
+        if (!string.Equals(gpuUploadHeaps, "Auto", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_GPU_UPLOAD_HEAPS"] = gpuUploadHeaps.ToLowerInvariant();
 
-        if (string.Equals(cardGiveBack, "Auto", StringComparison.OrdinalIgnoreCase))
-            psi.EnvironmentVariables.Remove("LARP_CARD_GIVE_BACK");
-        else
+        if (!string.Equals(cardGiveBack, "Auto", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_CARD_GIVE_BACK"] = cardGiveBack.ToLowerInvariant();
 
         if (string.Equals(streamThirdLive, "On", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_STREAM_THIRD_LIVE"] = "1";
         else if (string.Equals(streamThirdLive, "Off", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_STREAM_THIRD_LIVE"] = "0";
-        else
-            psi.EnvironmentVariables.Remove("LARP_STREAM_THIRD_LIVE");
 
-        if (string.Equals(directReads, "Auto", StringComparison.OrdinalIgnoreCase))
-            psi.EnvironmentVariables.Remove("LARP_DIRECT_READS");
-        else
+        if (!string.Equals(directReads, "Auto", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_DIRECT_READS"] = directReads.ToLowerInvariant();
     }
 

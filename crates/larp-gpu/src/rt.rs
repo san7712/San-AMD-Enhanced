@@ -3383,74 +3383,87 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
         return Some(job);
     }
-    let mut copies = Vec::new();
-    for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
-            Ok((g, decode, positions, transform, checks, seen)) => {
-                if let Some((source, triangles, swap)) = decode {
-                    job.decodes.push((job.geometries.len(), source, triangles, swap));
+    COPIES.with(|c| {
+        let mut copies = c.borrow_mut();
+        let saved = copies.len();
+        for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
+            match geometry(at + i * 56, &mut copies) {
+                Ok((g, decode, positions, transform, checks, seen)) => {
+                    if let Some((source, triangles, swap)) = decode {
+                        job.decodes.push((job.geometries.len(), source, triangles, swap));
+                    }
+                    if let Some((source, stride)) = positions {
+                        // SAFETY: triangle descriptions (`geometry` makes only those).
+                        let vertices = unsafe { g.Anonymous.Triangles.VertexCount };
+                        job.positions.push((job.geometries.len(), source, vertices, stride));
+                    }
+                    if let Some((source, stride)) = checks.vertices {
+                        // SAFETY: triangle descriptions (`geometry` makes only those).
+                        let t = unsafe { g.Anonymous.Triangles };
+                        job.vertex_checks.push((
+                            job.geometries.len(),
+                            source,
+                            t.VertexCount,
+                            stride,
+                            t.VertexFormat.0 as u32,
+                        ));
+                    }
+                    if let Some((source, size)) = checks.indices {
+                        // SAFETY: triangle descriptions (`geometry` makes only those).
+                        let count = unsafe { g.Anonymous.Triangles.IndexCount };
+                        job.index_checks.push((job.geometries.len(), source, count, size));
+                    }
+                    if let Some((at, bytes)) = transform {
+                        job.transforms.push((job.geometries.len(), at, bytes));
+                    }
+                    job.geometries.push(g);
+                    #[cfg(feature = "diagnostics")]
+                    job.sources.push(seen);
+                    #[cfg(not(feature = "diagnostics"))]
+                    let () = seen;
                 }
-                if let Some((source, stride)) = positions {
-                    // SAFETY: triangle descriptions (`geometry` makes only those).
-                    let vertices = unsafe { g.Anonymous.Triangles.VertexCount };
-                    job.positions.push((job.geometries.len(), source, vertices, stride));
+                Err(r) => {
+                    copies.truncate(saved);
+                    return refuse(r);
                 }
-                if let Some((source, stride)) = checks.vertices {
-                    // SAFETY: triangle descriptions (`geometry` makes only those).
-                    let t = unsafe { g.Anonymous.Triangles };
-                    job.vertex_checks.push((
-                        job.geometries.len(),
-                        source,
-                        t.VertexCount,
-                        stride,
-                        t.VertexFormat.0 as u32,
-                    ));
-                }
-                if let Some((source, size)) = checks.indices {
-                    // SAFETY: triangle descriptions (`geometry` makes only those).
-                    let count = unsafe { g.Anonymous.Triangles.IndexCount };
-                    job.index_checks.push((job.geometries.len(), source, count, size));
-                }
-                if let Some((at, bytes)) = transform {
-                    job.transforms.push((job.geometries.len(), at, bytes));
-                }
-                job.geometries.push(g);
-                #[cfg(feature = "diagnostics")]
-                job.sources.push(seen);
-                #[cfg(not(feature = "diagnostics"))]
-                let () = seen;
             }
-            Err(r) => return refuse(r),
         }
-    }
-    COPIES.with(|c| c.borrow_mut().extend(copies));
-    Some(job)
+        Some(job)
+    })
 }
 
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
+    thread_local! {
+        static SCRATCH_GEOMS: std::cell::RefCell<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
     // SAFETY: a live buffer of ours; its address is only compared with null by the prebuild.
     let stand_in = unsafe { ready.empty.GetGPUVirtualAddress() };
-    let mut geometries = job.geometries.clone();
-    for g in job.transforms.iter().map(|t| t.0) {
-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
-    }
-    for g in job.decodes.iter().map(|d| d.0).chain(job.index_checks.iter().map(|c| c.0)) {
-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
-    }
-    for g in job.positions.iter().map(|p| p.0).chain(job.vertex_checks.iter().map(|c| c.0)) {
-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
-    }
-    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    if opt::prebuild_known(&inputs, &geometries, &mut job.info) {
-        return;
-    }
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
-    opt::prebuild_asked(&job.info);
+    SCRATCH_GEOMS.with(|cell| {
+        let mut geometries = cell.borrow_mut();
+        geometries.clear();
+        geometries.extend_from_slice(&job.geometries);
+        for g in job.transforms.iter().map(|t| t.0) {
+            geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+        }
+        for g in job.decodes.iter().map(|d| d.0).chain(job.index_checks.iter().map(|c| c.0)) {
+            geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
+        }
+        for g in job.positions.iter().map(|p| p.0).chain(job.vertex_checks.iter().map(|c| c.0)) {
+            geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+        }
+        let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+        let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+        if opt::prebuild_known(&inputs, &geometries, &mut job.info) {
+            return;
+        }
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+        opt::prebuild_asked(&job.info);
+    });
 }
 
 thread_local! {

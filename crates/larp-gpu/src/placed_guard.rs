@@ -36,8 +36,10 @@ fn without_pieces<T: Clone, P: Copy>(
         return None;
     }
     let first = objects.iter().position(&placed)?;
-    let mut kept = objects[..first].to_vec();
-    let mut levels = priorities[..first].to_vec();
+    let mut kept = Vec::with_capacity(objects.len().saturating_sub(1));
+    kept.extend_from_slice(&objects[..first]);
+    let mut levels = Vec::with_capacity(priorities.len().saturating_sub(1));
+    levels.extend_from_slice(&priorities[..first]);
     for (object, &priority) in objects[first + 1..].iter().zip(&priorities[first + 1..]) {
         if !placed(object) {
             kept.push(object.clone());
@@ -90,12 +92,31 @@ pub(crate) fn set_with(
 ) -> Outcome {
     debug_assert_eq!(objects.len(), priorities.len());
     let count = objects.len();
-    let filtered = without_pieces(objects, priorities, guard, |object| {
+    let is_placed = |object: &Option<ID3D12Pageable>| {
         object
             .as_ref()
             .and_then(|p| p.cast::<ID3D12Object>().ok())
             .is_some_and(|obj| crate::heaps::is_piece(&obj))
-    });
+    };
+    if guard && count == 1 && is_placed(&objects[0]) {
+        if REMOVED.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!(
+                removed = 1usize,
+                "residency priorities: placed buffer kept out of SetResidencyPriority (said once; counted, LARP_RESIDENCY_PLACED_GUARD)"
+            );
+        }
+        return Outcome {
+            kept: 0,
+            #[cfg(test)]
+            removed: 1,
+            result: None,
+        };
+    }
+    let filtered = if count <= 1 {
+        None
+    } else {
+        without_pieces(objects, priorities, guard, is_placed)
+    };
     let (objects, priorities) = filtered.as_ref().map_or((objects, priorities), |(kept, levels)| {
         (kept.as_slice(), levels.as_slice())
     });

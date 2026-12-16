@@ -19,7 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -770,7 +770,17 @@ static FRAME_CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
     frame_us: 0,
 });
 
+static FRAME_CLOCK_START: OnceLock<Instant> = OnceLock::new();
+static FRAME_CLOCK_AT_MS: AtomicU64 = AtomicU64::new(0);
+static CACHED_RATE_FRAMES: AtomicUsize = AtomicUsize::new(0);
+
 fn frames_ahead_for_frame_rate() -> usize {
+    let start = *FRAME_CLOCK_START.get_or_init(Instant::now);
+    let now_ms = (start.elapsed().as_millis() as u64).max(1);
+    let looked_ms = FRAME_CLOCK_AT_MS.load(Ordering::Relaxed);
+    if looked_ms != 0 && now_ms.saturating_sub(looked_ms) < FRAME_LOOK.as_millis() as u64 {
+        return CACHED_RATE_FRAMES.load(Ordering::Relaxed);
+    }
     let mut c = lock(&FRAME_CLOCK);
     let now = Instant::now();
     if c.looked.is_none_or(|at| now.duration_since(at) >= FRAME_LOOK) {
@@ -786,7 +796,10 @@ fn frames_ahead_for_frame_rate() -> usize {
             _ => 0,
         };
     }
-    frames_for(c.frame_us)
+    let frames = frames_for(c.frame_us);
+    CACHED_RATE_FRAMES.store(frames, Ordering::Relaxed);
+    FRAME_CLOCK_AT_MS.store(now_ms, Ordering::Relaxed);
+    frames
 }
 
 /// Adaptive XMA frame lookahead when frame intervals exceed 33.4 ms (`< 30 FPS`).
@@ -1071,22 +1084,33 @@ impl Xma {
         if !slot.drained.load(Ordering::Relaxed) && filled == 0 {
             slot.dry.fetch_add(1, Ordering::Relaxed);
         }
-        if lead_ms() > 0
+        let lead = lead_ms();
+        let mut wake = true;
+        if lead > 0
             && blocks > 0
             && let Ok(mut voice) = slot.voice.try_lock()
             && let Some(v) = &mut *voice
         {
             refill_from_queue(context, v, &slot.ring);
             slot.drained.store(v.ended && v.pcm.is_empty(), Ordering::Relaxed);
+            let words = DecoderContext::new(context, &slot.ring);
+            let target_frames = decode_lead::frames(lead, words.rate(), xma::FRAME_SAMPLES);
+            let low_water = (target_frames / 2).max(1) * xma::FRAME_SAMPLES * words.channels();
+            if v.ended || v.pcm.len() >= low_water {
+                wake = false;
+            }
         }
-        wake_decoder();
+        if wake {
+            wake_decoder();
+        }
     }
 
     /// Fill enabled contexts one block per round, releasing the voice's
     /// lock between blocks. Once rings are full, decode ahead up to the
     /// adaptive lookahead target (`Ahead`) so sub-30 FPS stalls and consume
     /// bursts never starve the mixer.
-    fn pump(&self, busy: &mut Vec<u32>) {
+    /// Returns `(active_voices, more_work_pending)`.
+    fn pump(&self, busy: &mut Vec<u32>) -> (u32, bool) {
         let start = Instant::now();
         let ahead = Ahead::current();
         let rings_first = ahead.rings_first();
@@ -1094,6 +1118,7 @@ impl Xma {
         busy.clear();
         busy.extend(0..self.slots.len() as u32);
         let mut active = 0;
+        let mut decoded_any = false;
         let mut first = true;
         while !busy.is_empty() {
             busy.retain(|&index| {
@@ -1107,6 +1132,7 @@ impl Xma {
                 };
                 active += u32::from(first);
                 let stepped = step(context, voice, &slot.ring);
+                decoded_any |= stepped;
                 if !stepped {
                     let mut decoding = DecoderContext::new(context, &slot.ring);
                     if decoding.field(0, 22, 5) > 0
@@ -1117,8 +1143,8 @@ impl Xma {
                         if want > voice.pcm.len() && !voice.ended {
                             if rings_first {
                                 lead_busy.push((index, want));
-                            } else {
-                                decode_ahead(&mut decoding, voice, want, usize::MAX);
+                            } else if decode_ahead(&mut decoding, voice, want, usize::MAX) {
+                                decoded_any = true;
                             }
                         }
                     }
@@ -1141,12 +1167,15 @@ impl Xma {
                 let Some(voice) = &mut *voice else {
                     return false;
                 };
-                while step(context, voice, &slot.ring) {}
+                while step(context, voice, &slot.ring) {
+                    decoded_any = true;
+                }
                 let mut decoding = DecoderContext::new(context, &slot.ring);
                 let ring_full = decoding.field(0, 22, 5) > 0
                     && decoding.field(1, 31, 1) == 0
                     && decoding.field(0, 20, 2) != 0;
                 let more = ring_full && !voice.ended && decode_ahead(&mut decoding, voice, want, 1);
+                decoded_any |= more;
                 slot.drained.store(voice.ended && voice.pcm.is_empty(), Ordering::Relaxed);
                 more && voice.pcm.len() < want
             });
@@ -1155,6 +1184,7 @@ impl Xma {
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
+        (active, decoded_any || !lead_busy.is_empty())
     }
 }
 
@@ -1390,14 +1420,14 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
 #[cfg(feature = "diagnostics")]
 fn dump_input(index: u32, context: ContextWords) {
     static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let Some(dir) = std::env::var_os("LARP_XMA_DUMP") else {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("LARP_XMA_DUMP").map(std::path::PathBuf::from)) else {
         return;
     };
     let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if n >= 32 {
         return;
     }
-    let dir = std::path::PathBuf::from(dir);
     let words: Vec<u8> = (0..16).flat_map(|w| context.get(w).to_le_bytes()).collect();
     let input = heap_bytes(
         context.get(5) & !0x7ff,
@@ -1492,9 +1522,15 @@ fn wake_decoder() {
                     loop {
                         #[cfg(feature = "diagnostics")]
                         voice_log(&xma());
-                        xma().pump(&mut busy);
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        let (active, more_work) = xma().pump(&mut busy);
+                        let sleep_ms = if active == 0 {
+                            20
+                        } else if more_work {
+                            2
+                        } else {
+                            8
+                        };
+                        std::thread::park_timeout(std::time::Duration::from_millis(sleep_ms));
                     }
                 })
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())

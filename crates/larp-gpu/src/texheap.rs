@@ -76,6 +76,7 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
+    fn larp_d3d12ma_spare_bytes(heaps: *mut c_void) -> u64;
     fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64, max_release: u64) -> i32;
     fn larp_d3d12ma_pool(
         heaps: *mut c_void,
@@ -205,6 +206,8 @@ impl SpareState {
 /// remain to shed; serialized so allocator creation and concurrent
 /// [`keep_spares`] calls cannot race or apply counts out of order.
 static SPARE_STATE: Mutex<SpareState> = Mutex::new(SpareState::new(crate::cardmem::SPARES_TIGHT));
+/// Cached sum of empty pool heap bytes + pre-allocated `ahead` block bytes.
+static SPARE_HEAP_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Maximum oldest empty heaps released across pools per tick.
 const MAX_SHED_PER_TICK: u64 = 2;
 
@@ -544,18 +547,39 @@ pub(crate) fn pool_occupancy_throttled() -> Option<[PoolStats; POOL_COUNT]> {
     Some(cached_pool_occupancy())
 }
 
+/// Cached bytes currently held in empty D3D12MA pool heaps and `ahead` spare blocks.
+pub(crate) fn spare_heap_bytes() -> u64 {
+    SPARE_HEAP_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Refreshes and returns [`spare_heap_bytes`] from the live D3D12MA allocator.
+pub(crate) fn refresh_spare_heap_bytes() -> u64 {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+        return 0;
+    };
+    // SAFETY: `allocator` lives for the run.
+    let bytes = unsafe { larp_d3d12ma_spare_bytes(allocator.0) };
+    SPARE_HEAP_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    bytes
+}
+
 /// Says how many empty heaps each of the pools keeps; up to
 /// [`MAX_SHED_PER_TICK`] oldest empty heaps past `count` are released per
 /// tick so VRAM never flushes all excess heaps in one frame. Said once a
 /// frame, and passed to the pools only when `count` changes or excess empty
 /// heaps remain to shed.
 pub(crate) fn keep_spares(count: usize) {
-    let mut state = SPARE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.update(count, ALLOCATOR.get().and_then(Option::as_ref), |alloc, target| {
-        // SAFETY: the allocator is live for the run and `SPARE_STATE`
-        // serializes every `larp_d3d12ma_spares` call.
-        unsafe { larp_d3d12ma_spares(alloc.0, target as u64, MAX_SHED_PER_TICK) != 0 }
-    });
+    let updated = {
+        let mut state = SPARE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.update(count, ALLOCATOR.get().and_then(Option::as_ref), |alloc, target| {
+            // SAFETY: the allocator is live for the run and `SPARE_STATE`
+            // serializes every `larp_d3d12ma_spares` call.
+            unsafe { larp_d3d12ma_spares(alloc.0, target as u64, MAX_SHED_PER_TICK) != 0 }
+        })
+    };
+    if updated {
+        refresh_spare_heap_bytes();
+    }
 }
 
 #[cfg(test)]

@@ -286,6 +286,22 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes, 
     }
 }
 
+// Total bytes in empty pool heaps and pre-allocated `ahead` blocks across all 5 pools.
+extern "C" UINT64 larp_d3d12ma_spare_bytes(Heaps* heaps) {
+    if (!heaps) {
+        return 0;
+    }
+    UINT64 total = 0;
+    for (int i = 0; i < 5; ++i) {
+        D3D12MA::Pool* pool = heaps->pools[i];
+        if (pool) {
+            total += static_cast<UINT64>(pool->GetEmptyBlockCount()) * heaps->blocks[i];
+        }
+        total += ahead_bytes(heaps, i);
+    }
+    return total;
+}
+
 // How many empty heaps each pool keeps instead of giving them back to the driver.
 extern "C" BOOL larp_d3d12ma_spares(Heaps* heaps, UINT64 count, UINT64 max_release) {
     bool has_more = false;

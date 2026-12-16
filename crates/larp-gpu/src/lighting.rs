@@ -32,6 +32,11 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
 }
 
+fn trace_enabled() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var("LARP_LIGHTING_TRACE").as_deref() == Ok("1"))
+}
+
 pub(crate) struct Filter(Option<Box<Mutex<State>>>);
 
 #[derive(Default)]
@@ -200,14 +205,13 @@ impl Filter {
         evaluate: impl FnOnce(&ID3D12Resource, bool) -> R,
     ) -> R {
         let original = inputs.textures[0];
+        if !is_enabled() {
+            return evaluate(original, false);
+        }
         let Some(slot) = &self.0 else {
             return evaluate(original, false);
         };
         let mut state = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if !is_enabled() {
-            state.previous = None;
-            return evaluate(original, false);
-        }
         let Some(now) = (!state.failed && compatible(inputs))
             .then(|| {
                 Sample::new(
@@ -265,7 +269,7 @@ impl Filter {
                 "upscaler: pre-upscale lighting filter"
             );
         }
-        if std::env::var("LARP_LIGHTING_TRACE").as_deref() == Ok("1") && state.runs <= 8 {
+        if trace_enabled() && state.runs <= 8 {
             tracing::debug!(
                 runs = state.runs,
                 reprojected = delta.is_some(),

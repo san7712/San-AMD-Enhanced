@@ -2357,10 +2357,15 @@ impl Shadow {
     }
 
     fn direct_object(object: &Arc<crate::bufobj::Object>) -> Option<Shadow> {
+        if crate::direct_reads::mode() == crate::direct_reads::Mode::Off
+            || crate::direct_reads::auto_short_circuit()
+        {
+            return None;
+        }
         let (start, len) = (object.start as u64, object.len as u64);
         let base = start & !((64 << 10) - 1);
         let bytes = (start + len).next_multiple_of(64 << 10) - base;
-        let demoted = DEMOTED.lock().unwrap_or_else(|e| e.into_inner()).contains(&start);
+        let demoted = has_demoted() && DEMOTED.lock().unwrap_or_else(|e| e.into_inner()).contains(&start);
         if !crate::direct_reads::wanted(bytes, demoted) {
             return None;
         }
@@ -3909,9 +3914,33 @@ const COLD_FRAMES: u64 = 64;
 const HOT_FRAMES: u32 = 4;
 const COLD_LEAST: u64 = 64 << 10;
 const PASS_MOST: usize = 64;
+const PROMOTE_COOLDOWN_FRAMES: u64 = 600;
+const MAX_PROMOTIONS_BEFORE_PIN: u32 = 2;
+
+#[derive(Clone, Copy, Default)]
+struct PromotionRecord {
+    last_frame: u64,
+    count: u32,
+}
+
+fn can_demote_after_promotion(record: Option<PromotionRecord>, frame: u64) -> bool {
+    let Some(rec) = record else {
+        return true;
+    };
+    if rec.count >= MAX_PROMOTIONS_BEFORE_PIN {
+        return false;
+    }
+    frame.saturating_sub(rec.last_frame) >= PROMOTE_COOLDOWN_FRAMES
+}
 
 static DEMOTED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+static PROMOTIONS: Mutex<BTreeMap<u64, PromotionRecord>> = Mutex::new(BTreeMap::new());
+static HAS_DEMOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MOVES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn has_demoted() -> bool {
+    HAS_DEMOTED.load(Ordering::Relaxed)
+}
 
 pub(crate) fn direct_moves() -> [u64; 2] {
     std::array::from_fn(|i| MOVES[i].load(Ordering::Relaxed))
@@ -3923,7 +3952,16 @@ pub(crate) fn direct_moves() -> [u64; 2] {
 pub(crate) fn direct_pass() {
     let short = match crate::direct_reads::mode() {
         crate::direct_reads::Mode::Off => return,
-        crate::direct_reads::Mode::Auto => crate::cardmem::room_short(0),
+        crate::direct_reads::Mode::Auto => {
+            if crate::direct_reads::auto_short_circuit() {
+                if !has_demoted() {
+                    return;
+                }
+                false
+            } else {
+                crate::cardmem::room_short(0)
+            }
+        }
         crate::direct_reads::Mode::On => true,
     };
     let frame = crate::frame::current();
@@ -3945,6 +3983,10 @@ pub(crate) fn direct_pass() {
             }
         }
     }
+    if !cold.is_empty() {
+        let promotions = PROMOTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        cold.retain(|&(key, _)| can_demote_after_promotion(promotions.get(&key.0).copied(), frame));
+    }
     if cold.is_empty() && hot.is_empty() {
         return;
     }
@@ -3954,6 +3996,7 @@ pub(crate) fn direct_pass() {
     let gone: Vec<Arc<Shadow>> = {
         let mut map = buffers_mut();
         let mut demoted = DEMOTED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut promotions = PROMOTIONS.lock().unwrap_or_else(|e| e.into_inner());
         let mut gone = Vec::new();
         for (key, moved_in) in cold.iter().map(|&(k, _)| (k, true)).chain(hot.iter().map(|&k| (k, false))) {
             let Some(entry) = map.get_mut(&key) else { continue };
@@ -3962,11 +4005,15 @@ pub(crate) fn direct_pass() {
                 demoted.insert(key.0);
             } else {
                 demoted.remove(&key.0);
+                let rec = promotions.entry(key.0).or_default();
+                rec.count = rec.count.saturating_add(1);
+                rec.last_frame = frame;
             }
             MOVES[usize::from(!moved_in)].fetch_add(1, Ordering::Relaxed);
             crate::descriptor::stage::changed(key.0, entry.end);
             gone.push(shadow);
         }
+        HAS_DEMOTED.store(!demoted.is_empty(), Ordering::Relaxed);
         gone
     };
     for shadow in gone {
@@ -5765,5 +5812,27 @@ mod kept_tests {
             *next = 0;
         });
         assert!(kept_answer(0x1000, 0x1010).is_none());
+    }
+}
+
+#[cfg(test)]
+mod promotion_cooldown_tests {
+    use super::{MAX_PROMOTIONS_BEFORE_PIN, PROMOTE_COOLDOWN_FRAMES, PromotionRecord, can_demote_after_promotion};
+
+    #[test]
+    fn blocks_cold_demotion_for_600_frames_then_permanently_after_2_promotions() {
+        assert!(can_demote_after_promotion(None, 100));
+
+        let first = Some(PromotionRecord { last_frame: 100, count: 1 });
+        assert!(!can_demote_after_promotion(first, 100));
+        assert!(!can_demote_after_promotion(first, 100 + PROMOTE_COOLDOWN_FRAMES - 1));
+        assert!(can_demote_after_promotion(first, 100 + PROMOTE_COOLDOWN_FRAMES));
+
+        let second = Some(PromotionRecord {
+            last_frame: 1_000,
+            count: MAX_PROMOTIONS_BEFORE_PIN,
+        });
+        assert!(!can_demote_after_promotion(second, 1_000));
+        assert!(!can_demote_after_promotion(second, 1_000_000));
     }
 }

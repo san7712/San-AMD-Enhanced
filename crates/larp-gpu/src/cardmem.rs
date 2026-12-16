@@ -251,7 +251,15 @@ fn look() -> (Option<Figures>, u64) {
     }
     let figures = l.figures;
     let heaps = l.heaps;
-    let next_spares = spare_blocks_with_hysteresis(figures, l.spares);
+    let spare_bytes = crate::texheap::refresh_spare_heap_bytes();
+    let mut next_spares = spare_blocks_with_hysteresis(figures, l.spares);
+    if spare_bytes > (512 << 20)
+        || figures.is_some_and(|f| {
+            f.budget > 0 && u128::from(f.used).saturating_mul(100) > u128::from(f.budget).saturating_mul(80)
+        })
+    {
+        next_spares = SPARES_TIGHT;
+    }
     l.spares = next_spares;
     let gov_change = if dynamic_vram_enabled() {
         l.governor.step(figures, now)
@@ -282,7 +290,7 @@ fn look() -> (Option<Figures>, u64) {
 /// Maximum empty heaps kept per streamed-texture pool (`<= 12` blocks:
 /// `<= 768 MiB` at `64 MiB` blocks, `<= 384 MiB` at `32 MiB` blocks), scaled
 /// down dynamically as target headroom shrinks.
-pub(crate) const SPARES_ROOM: usize = 12;
+pub(crate) const SPARES_ROOM: usize = 4;
 /// Minimum empty heaps kept per pool when use exceeds target, headroom is
 /// tight, or the system reports no figures.
 pub(crate) const SPARES_TIGHT: usize = 2;
@@ -597,15 +605,21 @@ pub(crate) fn pool_blocks(block: u64, small_grain: bool) -> [u64; 5] {
 }
 
 pub(crate) fn small_grain() -> bool {
+    static RULE: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *RULE.get_or_init(|| {
+        match std::env::var("LARP_CARD_SMALL_GRAIN").ok().as_deref().map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        }
+    });
     static ON: OnceLock<bool> = OnceLock::new();
     if let Some(&on) = ON.get() {
         return on;
     }
-    let rule = std::env::var("LARP_CARD_SMALL_GRAIN").ok();
-    let on = match rule.as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => match figures() {
+    let on = match asked {
+        Some(v) => v,
+        None => match figures() {
             Some(f) => f.budget > 0 && f.budget < CAP_UNDER,
             None => return false,
         },
@@ -643,6 +657,39 @@ fn vram_full_pct() -> u64 {
             .filter(|v| (70..=99).contains(v))
             .unwrap_or(92)
     })
+}
+
+pub(crate) const LARGE_CARD_DEDICATED: u64 = 12 << 30;
+const LARGE_CARD_PRESSURE_PCT: u64 = 95;
+
+pub(crate) fn is_large_card() -> bool {
+    static LARGE: OnceLock<bool> = OnceLock::new();
+    if let Some(&large) = LARGE.get() {
+        return large;
+    }
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let large = host.dedicated_video_memory() >= LARGE_CARD_DEDICATED;
+    *LARGE.get_or_init(|| large)
+}
+
+#[inline]
+pub(crate) fn effective_usage(used: u64, spare_heap_bytes: u64) -> u64 {
+    used.saturating_sub(spare_heap_bytes)
+}
+
+#[inline]
+pub(crate) fn large_card_pressed(f: &Figures, spare_heap_bytes: u64) -> bool {
+    if f.budget == 0 {
+        return false;
+    }
+    if f.used >= f.budget {
+        return true;
+    }
+    let effective = effective_usage(f.used, spare_heap_bytes);
+    u128::from(effective).saturating_mul(100)
+        > u128::from(f.budget).saturating_mul(u128::from(LARGE_CARD_PRESSURE_PCT))
 }
 
 pub(crate) fn pressure_over(f: &Figures) -> bool {
@@ -929,5 +976,28 @@ mod placement_budget_tests {
         assert!(!reserve_placement(&placed, 25, 24, 0));
         assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
         assert_eq!(placed.load(Relaxed), 8);
+    }
+}
+
+#[cfg(test)]
+mod large_card_pressure_tests {
+    use super::*;
+
+    #[test]
+    fn large_card_subtracts_spare_heaps_and_gates_at_95_pct_or_budget() {
+        let gib = |n: u64| n << 30;
+        let f = Figures {
+            budget: gib(15),
+            system: gib(15),
+            headroom: 0,
+            used: gib(14) + (400 << 20), // ~96% raw OS usage
+        };
+        // With 1.8 GiB empty spares, effective usage (~12.6 GiB = 84%) is under 95%.
+        assert!(!large_card_pressed(&f, 1_800 << 20));
+        // With 0 spares, effective usage (~96%) exceeds 95%.
+        assert!(large_card_pressed(&f, 0));
+        // Raw usage >= budget always triggers even with large spares.
+        let at_budget = Figures { used: gib(15), ..f };
+        assert!(large_card_pressed(&at_budget, 2 << 30));
     }
 }

@@ -67,11 +67,24 @@ pub(crate) fn on() -> bool {
     mode() != Mode::Off
 }
 
+/// In `Auto` mode on `>= 12 GiB` dedicated VRAM cards, short-circuits completely
+/// unless effective usage (`usage - spare_heap_bytes`) exceeds 95% of budget
+/// or raw usage reaches budget.
+pub(crate) fn auto_short_circuit() -> bool {
+    if mode() != Mode::Auto || !crate::cardmem::is_large_card() {
+        return false;
+    }
+    let Some(f) = crate::cardmem::figures() else {
+        return true;
+    };
+    !crate::cardmem::large_card_pressed(&f, crate::texheap::spare_heap_bytes())
+}
+
 pub(crate) fn wanted(bytes: u64, demoted: bool) -> bool {
     match mode() {
         Mode::Off => false,
         Mode::On => demoted,
-        Mode::Auto => demoted && crate::cardmem::room_short(bytes),
+        Mode::Auto => !auto_short_circuit() && demoted && crate::cardmem::room_short(bytes),
     }
 }
 

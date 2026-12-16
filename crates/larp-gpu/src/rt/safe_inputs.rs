@@ -15,9 +15,12 @@ use super::{DECODE_ROOT, Pass, pass};
 pub(super) const LIMIT_BITS: u32 = 0x5015_02F9;
 
 fn requested() -> bool {
-    std::env::var_os("LARP_RT_SAFE_INPUTS").is_none_or(|v| {
-        let s = v.to_string_lossy();
-        !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var_os("LARP_RT_SAFE_INPUTS").is_none_or(|v| {
+            let s = v.to_string_lossy();
+            !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
+        })
     })
 }
 

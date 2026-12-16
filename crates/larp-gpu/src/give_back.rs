@@ -44,17 +44,42 @@ fn on_for(budget: u64) -> bool {
 }
 
 fn pressed_to_give(f: &crate::cardmem::Figures) -> bool {
-    switch() != Some(false) && crate::cardmem::pressure_giving(f)
+    match switch() {
+        Some(false) => false,
+        Some(true) => crate::cardmem::pressure_giving(f),
+        None if crate::cardmem::is_large_card() => {
+            crate::cardmem::large_card_pressed(f, crate::texheap::spare_heap_bytes())
+        }
+        None => crate::cardmem::pressure_giving(f),
+    }
+}
+
+/// In `Auto` mode on `>= 12 GiB` dedicated VRAM cards, short-circuits completely
+/// unless effective usage (`usage - spare_heap_bytes`) exceeds 95% of budget
+/// or raw usage reaches budget.
+pub(crate) fn auto_short_circuit() -> bool {
+    if switch().is_some() || !crate::cardmem::is_large_card() {
+        return false;
+    }
+    let Some(f) = crate::cardmem::figures() else {
+        return true;
+    };
+    !crate::cardmem::large_card_pressed(&f, crate::texheap::spare_heap_bytes())
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-#[allow(dead_code)]
 pub(crate) fn active() -> bool {
     ACTIVE.load(Relaxed)
 }
 
 pub(crate) fn second() {
+    if auto_short_circuit() {
+        if ACTIVE.load(Relaxed) {
+            ACTIVE.store(false, Relaxed);
+        }
+        return;
+    }
     let Some(f) = crate::cardmem::figures() else {
         return;
     };

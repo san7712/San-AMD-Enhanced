@@ -2137,6 +2137,13 @@ struct Span {
     to: std::collections::BTreeMap<u64, u32>,
 }
 
+impl Span {
+    #[inline]
+    fn bounds(&self) -> Option<(u64, u64)> {
+        Some((*self.from.keys().next()?, *self.to.keys().next_back()?))
+    }
+}
+
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
 /// pass ([`Picks`]). A heap's entry is dropped with the heap
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
@@ -2167,7 +2174,12 @@ fn forget_heap_at(host_ptr: usize) {
 }
 
 impl Picks {
-    fn take(&mut self, slot: u32) -> Option<Picked> {
+    #[inline]
+    fn span_bounds(&self, key: usize) -> Option<(u64, u64)> {
+        self.spans.get(&key).and_then(Span::bounds)
+    }
+
+    fn take_raw(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
             self.by_entry.remove(&(entry, slot));
@@ -2187,7 +2199,6 @@ impl Picks {
                     self.spans.remove(&key);
                 }
                 self.views -= 1;
-                self.spans_dirty = true;
             }
         }
         if let Some(at) = self.by_watch.get_mut(&was.watch) {
@@ -2199,7 +2210,7 @@ impl Picks {
         Some(was)
     }
 
-    fn put(&mut self, slot: u32, picked: Picked) {
+    fn put_raw(&mut self, slot: u32, picked: Picked) {
         if let Some(entry) = picked.entry {
             self.by_entry.insert((entry, slot));
         }
@@ -2212,13 +2223,14 @@ impl Picks {
             *span.from.entry(*from).or_default() += 1;
             *span.to.entry(*to).or_default() += 1;
             self.views += 1;
-            self.spans_dirty = true;
         }
         self.by_watch.entry(picked.watch).or_default().insert(slot);
         self.slots.insert(slot, picked);
     }
 
-    /// Updates `slot` to `now` when changed, skipping map/span churn when identical.
+    /// Updates `slot` to `now` when changed, skipping map/span churn when identical
+    /// and leaving `spans_dirty` clear whenever active copy `(min_from, max_to)` bounds
+    /// remain unchanged.
     fn update(&mut self, slot: u32, now: Option<Picked>, check_same: bool) -> (bool, Option<Picked>) {
         if check_same {
             match (self.slots.get(&slot), &now) {
@@ -2227,9 +2239,34 @@ impl Picks {
                 _ => {}
             }
         }
-        let before = self.take(slot);
+        let old_key = self
+            .slots
+            .get(&slot)
+            .and_then(|p| p.copy.as_ref())
+            .map(|(s, _, _)| std::sync::Arc::as_ptr(s) as usize);
+        let old_bounds = old_key.and_then(|k| self.span_bounds(k));
+        let new_key = now
+            .as_ref()
+            .and_then(|p| p.copy.as_ref())
+            .map(|(s, _, _)| std::sync::Arc::as_ptr(s) as usize);
+        let new_bounds = new_key
+            .filter(|k| Some(*k) != old_key)
+            .and_then(|k| self.span_bounds(k));
+
+        let before = self.take_raw(slot);
         if let Some(next) = now {
-            self.put(slot, next);
+            self.put_raw(slot, next);
+        }
+        if let Some(k) = old_key
+            && self.span_bounds(k) != old_bounds
+        {
+            self.spans_dirty = true;
+        }
+        if let Some(k) = new_key
+            && Some(k) != old_key
+            && self.span_bounds(k) != new_bounds
+        {
+            self.spans_dirty = true;
         }
         (true, before)
     }
@@ -2250,7 +2287,10 @@ impl Picks {
             std::sync::Arc::new(
                 self.spans
                     .values()
-                    .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
+                    .filter_map(|span| {
+                        let (from, to) = span.bounds()?;
+                        Some((span.shadow.clone(), from, to))
+                    })
                     .collect(),
             );
         self.published_spans = Some(built.clone());
@@ -4562,7 +4602,6 @@ impl State {
             });
         }
         drop(kept);
-        let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -4598,6 +4637,7 @@ impl State {
         let seen = LOGGED.load(Ordering::Relaxed);
         if u64::from(views) > seen + seen / 2 {
             LOGGED.store(u64::from(views), Ordering::Relaxed);
+            let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
             tracing::debug!(
                 slots = slots.len(),
                 views,
@@ -8572,5 +8612,23 @@ mod hud_scissors_reuse_tests {
         assert!(cache.hit_or_record(k2, ptr, address, len));
         cache.clear();
         assert!(!cache.hit_or_record(k2, ptr, address, len));
+    }
+
+    #[test]
+    fn picks_published_spans_stays_cached_when_bounds_do_not_change() {
+        let mut picks = super::Picks::default();
+        let (built, kept) = picks.published_spans(true);
+        assert!(!kept);
+        assert!(built.is_empty());
+
+        let picked = super::Picked { copy: None, watch: (0x1000, 0x2000), entry: Some(1) };
+        assert!(picks.update(0, Some(picked), true).0);
+        let (_, kept_after_non_copy) = picks.published_spans(true);
+        assert!(kept_after_non_copy);
+
+        let mut s = std::collections::BTreeMap::new();
+        s.insert(10u64, 1u32);
+        s.insert(20u64, 1u32);
+        assert_eq!((*s.keys().next().unwrap(), *s.keys().next_back().unwrap()), (10, 20));
     }
 }
