@@ -30,6 +30,15 @@ mod rayquery;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
+/// Bit-exact f32-to-f16 narrowing helpers.
+#[path = "narrow16.rs"]
+pub(super) mod narrow16;
+/// Software-exact f16 FMA helpers.
+#[path = "fops.rs"]
+mod fops;
+/// Ray-ID miss screening for image loads.
+#[path = "ray_id_reads.rs"]
+pub(super) mod ray_id_reads;
 
 type Why = &'static str;
 
@@ -102,43 +111,6 @@ enum Stop {
     /// ([`Lower::gone`]).
     Ask(Vec<usize>, Vec<usize>, Vec<usize>),
     Fail(ShaderError),
-}
-
-/// DXIL signature element for each hardware color export. The full-width
-/// patches can number EXPs densely across the nonzero CB_SHADER_MASK nibbles.
-/// Decide for the whole program: a compact slot can itself be a valid row.
-///
-/// The compact mapping is taken only when the exports cover exactly
-/// `mrt0..mrtN-1` for the N enabled rows. A program that exports a strict
-/// subset of its enabled rows keeps the direct mapping (larp #3260, #3259).
-fn color_outputs(stage: &StageIo, outputs: &[SigElement], exports: &[Export]) -> [Option<usize>; 8] {
-    let mut direct = [None; 8];
-    let StageIo::Ps { cb_shader_mask, .. } = stage else {
-        return direct;
-    };
-    for (id, output) in outputs.iter().enumerate() {
-        if output.kind == 16
-            && let Some(row @ 0..=7) = output.row
-        {
-            direct[row as usize].get_or_insert(id);
-        }
-    }
-    let mut compact = [None; 8];
-    let mut count = 0;
-    for (row, id) in direct.iter().enumerate() {
-        if (cb_shader_mask >> (4 * row)) & 0xf != 0 {
-            let Some(id) = *id else { return direct };
-            compact[count] = Some(id);
-            count += 1;
-        }
-    }
-    let mut slots = 0u16;
-    for export in exports {
-        if let Target::Color(n @ 0..=7) = export.target {
-            slots |= 1 << n;
-        }
-    }
-    if slots == (1 << count) - 1 { compact } else { direct }
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
@@ -312,7 +284,128 @@ impl Readers {
         }
         r
     }
+
+    fn uses(p: &Program) -> Self {
+        let mut r = Readers {
+            phis: HashMap::new(),
+            insts: HashMap::new(),
+            taken: HashMap::new(),
+        };
+        for (b, block) in p.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                for &a in &phi.args {
+                    r.phis.entry(a).or_default().push(phi.value);
+                }
+            }
+            for (i, at) in block.insts.iter().enumerate() {
+                for &(_, v) in &at.reads {
+                    r.insts.entry(v).or_default().push((b, i));
+                }
+            }
+        }
+        r
+    }
 }
+
+const ROUNDINGS: &[&str] = &[
+    "v_ceil_f32",
+    "v_floor_f32",
+    "v_trunc_f32",
+    "v_rndne_f32",
+    "v_fract_f32",
+    "v_cvt_i32_f32",
+    "v_cvt_u32_f32",
+    "v_cvt_flr_i32_f32",
+    "v_cvt_rpi_i32_f32",
+];
+
+const MOVES: &[&str] = &[
+    "v_mov_b32",
+    "v_cndmask_b32",
+    "v_readfirstlane_b32",
+    "v_readlane_b32",
+    "s_mov_b32",
+    "s_cselect_b32",
+];
+
+const CARRIERS: &[&str] = &[
+    "v_mul_f32",
+    "v_mul_legacy_f32",
+    "v_add_f32",
+    "v_sub_f32",
+    "v_subrev_f32",
+    "v_mac_f32",
+    "v_mac_legacy_f32",
+    "v_fmac_f32",
+    "v_fmac_legacy_f32",
+    "v_mad_f32",
+    "v_mad_legacy_f32",
+    "v_madak_f32",
+    "v_madmk_f32",
+    "v_fma_f32",
+    "v_fma_legacy_f32",
+    "v_fmaak_f32",
+    "v_fmamk_f32",
+    "v_min_f32",
+    "v_max_f32",
+    "v_min3_f32",
+    "v_max3_f32",
+    "v_med3_f32",
+];
+
+fn rounding_reads(p: &Program, readers: &Readers, inst: &Inst) -> bool {
+    let mut seen: HashMap<Value, u32> = HashMap::new();
+    let mut work: Vec<(Value, u32)> = inst
+        .writes
+        .iter()
+        .filter(|w| matches!(w.0, Reg::V(_)))
+        .map(|w| (w.1, 0))
+        .collect();
+    while let Some((v, carried)) = work.pop() {
+        if seen.get(&v).is_some_and(|&c| c <= carried) {
+            continue;
+        }
+        seen.insert(v, carried);
+        work.extend(readers.phis.get(&v).into_iter().flatten().map(|&phi| (phi, carried)));
+        for &(b, i) in readers.insts.get(&v).into_iter().flatten() {
+            let at = &p.blocks[b].insts[i];
+            let operands = crate::ir::operand_reads(p, at);
+            if !at.reads.iter().any(|r| r.1 == v && operands.contains(&r.0)) {
+                continue;
+            }
+            let name = at.name();
+            let next = if ROUNDINGS.contains(&name) {
+                return true;
+            } else if MOVES.contains(&name) {
+                carried
+            } else if CARRIERS.contains(&name) && carried == 0 {
+                1
+            } else {
+                continue;
+            };
+            work.extend(
+                at.writes
+                    .iter()
+                    .filter(|w| matches!(w.0, Reg::V(_) | Reg::S(_)))
+                    .map(|w| (w.1, next)),
+            );
+        }
+    }
+    false
+}
+
+/// Counts `v_rcp_f32` instructions and how many feed rounding operations.
+pub fn reciprocal_census(p: &Program) -> [u32; 2] {
+    let readers = Readers::uses(p);
+    let mut n = [0; 2];
+    for inst in p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name() == "v_rcp_f32") {
+        n[0] += 1;
+        n[1] += u32::from(rounding_reads(p, &readers, inst));
+    }
+    n
+}
+
+pub(super) const RCP_TOP: u32 = 251;
 
 struct Lower<'a> {
     s: Shader,
@@ -2396,6 +2489,16 @@ thread_local! {
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_made`].
     static MADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Bitmask of render targets needing finite FP16 export clamping.
+    static FP16_EXPORTS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with FP16 render-target export clamping active for targets in `mask`.
+pub fn with_fp16_exports<R>(mask: u8, f: impl FnOnce() -> R) -> R {
+    let was = FP16_EXPORTS.replace(mask);
+    let r = f();
+    FP16_EXPORTS.set(was);
+    r
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with their first-lane
@@ -3223,7 +3326,17 @@ impl<'a> Lower<'a> {
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
-            color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
+            color_outputs: {
+                let cb_shader_mask = match x.native.io {
+                    StageIo::Ps { cb_shader_mask, .. } if super::color_slots::compact_exports() => cb_shader_mask,
+                    _ => 0,
+                };
+                let slots = x.io.exports.iter().filter_map(|e| match e.target {
+                    Target::Color(n) => Some(n),
+                    _ => None,
+                });
+                super::color_slots::elements(cb_shader_mask, &x.outputs, slots).0
+            },
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
                 // A first half whose result is also read as data (an f16 second half keeps
@@ -4056,6 +4169,7 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
+        super::mesh_prune::leave_out(&mut self.s).map_err(|why| unsupported(0, why))?;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -5232,6 +5346,10 @@ impl<'a> Lower<'a> {
         )
     }
 
+    fn fma16(&mut self, a: V, b: V, c: V) -> V {
+        fops::fma16(&mut narrow16::Emit(self), a, b, c)
+    }
+
     /// `f` narrowed to an f16 in the low bits as the console's 16-bit float results are:
     /// rounded as MODE's field for them says at this point ([`round16`]), toward zero
     /// where the program set that (the title does around its 16-bit interpolation), else
@@ -5246,85 +5364,73 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
-    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
-    /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
-    /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
-    /// to a zero either way); an overflow is infinity to nearest, the largest half toward
-    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
-    fn f16_bits(&mut self, f: V, rtz: bool) -> V {
-        if fast_f16_enabled() {
-            let i32t = self.s.t.i32;
-            return self.s.op(self.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
-        }
+    fn fp16_export(&mut self, f: V) -> V {
+        let h = self.f16_bits(f, true);
         let c = self.cur;
+        let f32t = self.s.t.f32;
+        self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h])
+    }
+
+    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, via
+    /// bit-exact `narrow16` conversion.
+    fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let x = self.as_int(f);
+        if fast_f16_enabled() && super::shader_opt() & super::bitcode::opt::NARROW != 0 {
+            narrow16::short(&mut narrow16::Emit(self), x, rtz)
+        } else {
+            narrow16::long(&mut narrow16::Emit(self), x, rtz)
+        }
+    }
+
+    fn rcp_rounded(&mut self, a: V, r: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
-        let t = self.s.m.bin(c, Bin::LShr, x, k16);
-        let m = k(self, 0x8000);
-        let sign = self.s.m.bin(c, Bin::And, t, m);
-        let m = k(self, 0x7FFF_FFFF);
-        let a = self.s.m.bin(c, Bin::And, x, m);
-        // Normal halves: the exponent rebased, the mantissa rounded.
-        let bias = k(self, 0x3800_0000);
-        let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
-        let normal = if rtz {
-            self.s.m.bin(c, Bin::LShr, rebased, k13)
-        } else {
-            let one = k(self, 1);
-            let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
-            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
-            let half = k(self, 0xFFF);
-            let up = self.s.m.bin(c, Bin::Add, rebased, half);
-            let up = self.s.m.bin(c, Bin::Add, up, lsb);
-            self.s.m.bin(c, Bin::LShr, up, k13)
-        };
-        let (inf, big) = (k(self, 0x7C00), k(self, if rtz { 0x7BFF } else { 0x7C00 }));
-        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
-        let normal = self.s.m.select(c, over, big, normal);
-        let infinity = k(self, 0x7F80_0000);
-        let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
-        let normal = self.s.m.select(c, is_inf, inf, normal);
-        // Denormal halves: the mantissa shifted into units of 2^-24.
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, a, k23);
-        let k126 = k(self, 126);
-        let s = self.s.m.bin(c, Bin::Sub, k126, e);
-        let far = self.s.m.cmp(c, pred::IUGT, s, k31);
-        let s = self.s.m.select(c, far, k31, s);
-        let (frac, hidden, zero) = (k(self, 0x7F_FFFF), k(self, 0x80_0000), k(self, 0));
-        let mant = self.s.m.bin(c, Bin::And, a, frac);
-        let mant = self.s.m.bin(c, Bin::Or, mant, hidden);
-        let f32_denormal = self.s.m.cmp(c, pred::EQ, e, zero);
-        let mant = self.s.m.select(c, f32_denormal, zero, mant);
-        let q = self.s.m.bin(c, Bin::LShr, mant, s);
-        let den = if rtz {
-            q
-        } else {
-            let one = k(self, 1);
-            let s1 = self.s.m.bin(c, Bin::Sub, s, one);
-            let half = self.s.m.bin(c, Bin::LShr, mant, s1);
-            let half = self.s.m.bin(c, Bin::And, half, one);
-            let below = self.s.m.bin(c, Bin::Shl, one, s1);
-            let below = self.s.m.bin(c, Bin::Sub, below, one);
-            let rest = self.s.m.bin(c, Bin::And, mant, below);
-            let rest = self.s.m.cmp(c, pred::NE, rest, zero);
-            let rest = self.s.m.cast(c, Cast::ZExt, rest, self.s.t.i32);
-            let lsb = self.s.m.bin(c, Bin::And, q, one);
-            let tie = self.s.m.bin(c, Bin::Or, rest, lsb);
-            let up = self.s.m.bin(c, Bin::And, half, tie);
-            self.s.m.bin(c, Bin::Add, q, up)
-        };
-        let min_normal = k(self, 0x3880_0000);
-        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
-        let r = self.s.m.select(c, small, den, normal);
-        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
-        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
-        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
-        let payload = self.s.m.bin(c, Bin::And, payload, low10);
-        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
-        let r = self.s.m.select(c, is_nan, nan, r);
-        self.s.m.bin(c, Bin::Or, r, sign)
+        let (ab, rb) = (self.as_int(a), self.as_int(r));
+        let (k23, field, one) = (k(self, 23), k(self, 0xFF), k(self, 1));
+        let e = self.s.m.bin(c, Bin::LShr, ab, k23);
+        let e = self.s.m.bin(c, Bin::And, e, field);
+        let e1 = self.s.m.bin(c, Bin::Sub, e, one);
+        let top = k(self, RCP_TOP - 1);
+        let normal = self.s.m.cmp(c, pred::IULE, e1, top);
+        let (frac, hidden) = (k(self, 0x7F_FFFF), k(self, 0x80_0000));
+        let ma = self.s.m.bin(c, Bin::And, ab, frac);
+        let ma = self.s.m.bin(c, Bin::Or, ma, hidden);
+        let k252 = k(self, 252);
+        let base = self.s.m.bin(c, Bin::Sub, k252, e);
+        let base = self.s.m.bin(c, Bin::Shl, base, k23);
+        let magnitude = k(self, 0x7FFF_FFFF);
+        let m = self.s.m.bin(c, Bin::And, rb, magnitude);
+        let m = self.s.m.bin(c, Bin::Sub, m, base);
+        let (lo, hi) = (k(self, 0x80_0001), k(self, 0x100_0000));
+        let m = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[m, lo]);
+        let m = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 38, &[m, hi]);
+        let d = self.s.m.bin(c, Bin::Mul, ma, m);
+        let k11 = k(self, 11);
+        let dq = self.s.m.bin(c, Bin::AShr, d, k11);
+        let mq = self.s.m.bin(c, Bin::LShr, m, k11);
+        let steps = self.s.m.bin(c, Bin::Mul, dq, mq);
+        let half = k(self, 1 << 24);
+        let steps = self.s.m.bin(c, Bin::Add, steps, half);
+        let k25 = k(self, 25);
+        let steps = self.s.m.bin(c, Bin::AShr, steps, k25);
+        let m = self.s.m.bin(c, Bin::Sub, m, steps);
+        let d = self.s.m.bin(c, Bin::Mul, ma, m);
+        let d2 = self.s.m.bin(c, Bin::Shl, d, one);
+        let zero = k(self, 0);
+        let below = self.s.m.bin(c, Bin::Sub, zero, ma);
+        let high = self.s.m.cmp(c, pred::SGT, d2, ma);
+        let low = self.s.m.cmp(c, pred::SLT, d2, below);
+        let high = self.s.m.cast(c, Cast::ZExt, high, i32t);
+        let low = self.s.m.cast(c, Cast::ZExt, low, i32t);
+        let m = self.s.m.bin(c, Bin::Sub, m, high);
+        let m = self.s.m.bin(c, Bin::Add, m, low);
+        let sign = k(self, 0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, ab, sign);
+        let bits = self.s.m.bin(c, Bin::Add, base, m);
+        let bits = self.s.m.bin(c, Bin::Or, bits, sign);
+        let bits = self.s.m.select(c, normal, bits, rb);
+        self.as_float(bits)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -6545,9 +6651,16 @@ impl<'a> Lower<'a> {
         // never reached: they come down to the lane count when the outputs
         // do not fit.
         use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
-        let (outputs, prims) = (&self.s.outputs, &self.s.prims);
+        let prune = super::mesh_prune::pruned_outputs();
+        let kept = |l: &[SigElement]| -> Vec<SigElement> {
+            l.iter()
+                .filter(|e| !prune.as_ref().is_some_and(|p| p.drops(e)))
+                .cloned()
+                .collect()
+        };
+        let (outputs, prims) = (kept(&self.s.outputs), kept(&self.s.prims));
         let fits = |m: super::shader::Mesh| {
-            mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
+            mesh_output_bytes(&outputs, &prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
         if !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
@@ -11211,10 +11324,19 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides, and
+                // refines before rounding operations when `exact::Piece::Rcp` is active.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = if name == "v_rcp_f32"
+                    && super::exact::on(super::exact::Piece::Rcp)
+                    && rounding_reads(self.x.p, &self.readers, inst)
+                {
+                    self.rcp_rounded(a, r)
+                } else {
+                    r
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -12136,9 +12258,9 @@ impl<'a> Lower<'a> {
                 self.half_fsrc(inst, 2)?
             };
             let r = match name {
-                // shortcut: fused f16 multiply-adds as FMad in f32 (the
-                // product is exact; the sum rounds twice).
-                "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
+                "v_fma_f16" | "v_fmac_f16" => self.fma16(a, b, acc),
+                // shortcut: unfused f16 mad as FMad in f32.
+                "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
                 "v_max3_f16" => {
                     let t = self.max_min(true, a, b);
                     self.max_min(true, t, acc)
@@ -13649,6 +13771,7 @@ impl<'a> Lower<'a> {
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
+        let mut written = None;
         let rs = if sample {
             let ss = self
                 .descriptors
@@ -14078,6 +14201,7 @@ impl<'a> Lower<'a> {
             } else {
                 self.s.m.i32(0)
             };
+            written = self.ray_written(inst, kind, uav, &cs[..coords])?;
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
@@ -14145,6 +14269,13 @@ impl<'a> Lower<'a> {
                     }
                     _ => p[0],
                 })
+                .collect();
+        }
+        if let Some(ray) = written {
+            let zero = self.s.m.i32(0);
+            xs = xs
+                .into_iter()
+                .map(|x| self.s.m.select(c, ray, x, zero))
                 .collect();
         }
         for (k, x) in xs.into_iter().enumerate() {
@@ -15092,6 +15223,7 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            let (kind, row) = (el.kind, el.row);
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -15102,6 +15234,18 @@ impl<'a> Lower<'a> {
                     (".f32", f)
                 }
                 _ => (".i32", x),
+            };
+            let fp16 = FP16_EXPORTS.get();
+            let x = if fp16 != 0
+                && suffix == ".f32"
+                && half.is_none()
+                && !mesh
+                && kind == 16
+                && row.is_some_and(|n| n < 8 && fp16 >> n & 1 != 0)
+            {
+                self.fp16_export(x)
+            } else {
+                x
             };
             let mut args = vec![
                 self.s.m.i32(id as u32),
@@ -16273,13 +16417,6 @@ mod color_output_tests {
     use super::*;
 
     fn routes(rows: &[u32], cb_shader_mask: u32, slots: &[u8]) -> [Option<usize>; 8] {
-        let stage = StageIo::Ps {
-            inputs: vec![],
-            input_addr: 0,
-            db_shader_control: 0,
-            cb_shader_mask,
-            patches: vec![],
-        };
         let output = |kind, row: Option<u32>| SigElement {
             name: String::new(),
             index: row.unwrap_or(0),
@@ -16295,14 +16432,7 @@ mod color_output_tests {
         let outputs: Vec<_> = std::iter::once(output(17, None))
             .chain(rows.iter().map(|&row| output(16, Some(row))))
             .collect();
-        let exports: Vec<_> = slots
-            .iter()
-            .copied()
-            .map(Target::Color)
-            .chain([Target::Depth, Target::Null])
-            .map(|target| Export { site: (0, 0), target, values: [None; 4], compressed: false, done: false })
-            .collect();
-        color_outputs(&stage, &outputs, &exports)
+        crate::emit::color_slots::elements(cb_shader_mask, &outputs, slots.iter().copied()).0
     }
 
     #[test]

@@ -2285,6 +2285,9 @@ fn create() -> windows::core::Result<Host> {
         }
         larp_shader::emit::set_host_rdna2(rdna2);
         larp_shader::emit::set_host_rdna4(rdna4);
+        if let Some((vendor, device)) = ids {
+            crate::pipeline::amd::configure(vendor, device);
+        }
         let _ = crate::detile_gpu::enabled();
         if is_amd {
             let driver = adapter

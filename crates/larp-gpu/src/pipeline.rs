@@ -61,6 +61,8 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
+    pub(crate) prune: Option<Arc<larp_shader::emit::OutputPrune>>,
+    pub(crate) fp16: u8,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -68,6 +70,31 @@ pub(crate) struct Shader {
     pub(crate) cull: bool,
     /// Whether this shader is a dedicated Depth of Field pass that can be skipped at runtime when DoF is off.
     pub(crate) dof: bool,
+}
+
+impl Shader {
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
+    pub(crate) fn derived(
+        &self,
+        hash: String,
+        prune: Option<Arc<larp_shader::emit::OutputPrune>>,
+        fp16: u8,
+    ) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage: self.stage,
+            hash,
+            container: self.container.clone(),
+            prune,
+            fp16,
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            cull: self.cull,
+            dof: self.dof,
+        })
+    }
 }
 
 impl std::fmt::Debug for Shader {
@@ -114,6 +141,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
+                prune: None,
+                fp16: 0,
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 cull: crate::cullfirst::of_container(stage, bytes),
@@ -151,7 +180,7 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&self.container, false, self.prune.as_deref(), self.fp16);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -304,7 +333,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, true, self.prune.as_deref(), self.fp16);
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -405,6 +434,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         container: Vec::new(),
+        prune: None,
+        fp16: 0,
         translated,
         quad: OnceLock::new(),
         cull: false,
@@ -427,7 +458,12 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+fn translate(
+    container: &[u8],
+    quad_masked: bool,
+    prune: Option<&larp_shader::emit::OutputPrune>,
+    fp16: u8,
+) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -436,7 +472,11 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
+    let host = if fp16 != 0 {
+        crate::shader_cache::host_shader_fp16(container, quad_masked, prune, fp16)?
+    } else if let Some(prune) = prune {
+        crate::shader_cache::host_shader_pruned(container, quad_masked, prune)?
+    } else if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
     } else {
         crate::shader_cache::host_shader(container)?
@@ -1040,6 +1080,7 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+pub(crate) mod amd;
 mod blobs;
 mod created;
 mod guard;

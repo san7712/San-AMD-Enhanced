@@ -124,6 +124,7 @@ fn host_values(hash: &mut blake3::Hasher) {
         hash.update(&[0]);
     }
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    hash.update(&[larp_shader::emit::amd_profile().key()]);
 }
 
 /// The digest (hex) of this host's translation settings ([`host_values`]):
@@ -387,22 +388,95 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// Pixel shader translation with FP16 finite export clamping (and optional mesh-output pruning).
+pub(crate) fn host_shader_fp16(
+    container: &[u8],
+    quad_masked: bool,
+    prune: Option<&larp_shader::emit::OutputPrune>,
+    fp16: u8,
+) -> Result<HostShader, String> {
+    let p = prune.cloned();
+    let translate = move |c: &[u8]| {
+        larp_shader::emit::with_fp16_exports(fp16, || {
+            let made = || {
+                if quad_masked {
+                    larp_shader::emit::translate_quad_masked(c)
+                } else {
+                    larp_shader::emit::translate(c)
+                }
+            };
+            match &p {
+                Some(p) => larp_shader::emit::with_pruned_outputs(std::sync::Arc::new(p.clone()), made),
+                None => made(),
+            }
+        })
+        .map_err(|e| e.to_string())
+    };
+    let id = if quad_masked { "shader-quad-mask-fp16.dxil" } else { "shader-fp16.dxil" };
+    let mut more = format!("16-bit float exports {fp16:#04x}").into_bytes();
+    if let Some(p) = prune {
+        more.extend_from_slice(&p.key());
+    }
+    translation_keyed(container, id, Some(&more), translate)
+}
+
+/// Shader translation with unread mesh outputs pruned.
+pub(crate) fn host_shader_pruned(
+    container: &[u8],
+    quad_masked: bool,
+    prune: &larp_shader::emit::OutputPrune,
+) -> Result<HostShader, String> {
+    let p = prune.clone();
+    let translate = move |c: &[u8]| {
+        larp_shader::emit::with_pruned_outputs(std::sync::Arc::new(p.clone()), || {
+            if quad_masked {
+                larp_shader::emit::translate_quad_masked(c)
+            } else {
+                larp_shader::emit::translate(c)
+            }
+        })
+        .map_err(|e| e.to_string())
+    };
+    let id = if quad_masked { "shader-quad-mask-pruned.dxil" } else { "shader-pruned.dxil" };
+    translation_keyed(container, id, Some(&prune.key()), translate)
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    translation_keyed(container, id, None, translate)
+}
+
+fn translation_keyed(
+    container: &[u8],
+    id: &'static str,
+    more: Option<&[u8]>,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
     match CACHE.get() {
-        Some(cache) => cached(
-            cache,
-            id,
-            build(),
-            larp_shader::emit::host_uses_wave32(),
-            larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
-            container,
-            translate,
-        ),
+        Some(cache) => {
+            let rules = match more {
+                Some(more) => {
+                    let mut h = blake3::Hasher::new();
+                    h.update(&larp_shader::emit::rules_for(container));
+                    h.update(more);
+                    *h.finalize().as_bytes()
+                }
+                None => larp_shader::emit::rules_for(container),
+            };
+            cached(
+                cache,
+                id,
+                build(),
+                larp_shader::emit::host_uses_wave32(),
+                larp_shader::emit::differs_by_diagnostics(container),
+                &rules,
+                container,
+                translate,
+            )
+        }
         None => translate(container),
     }
 }
@@ -475,7 +549,11 @@ fn cached(
             let ran = converter.ran.load(Ordering::Relaxed);
             let (counter, what) = if ran { (&MISSES, "translated and cached") } else { (&HITS, "from the cache") };
             let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
-            if !ran && BY_REVISIONS.load(Ordering::Relaxed) && spot_check_due(count) {
+            if !ran
+                && BY_REVISIONS.load(Ordering::Relaxed)
+                && matches!(id, "shader.dxil" | "shader-quad-mask.dxil")
+                && spot_check_due(count)
+            {
                 spot_check(id, container, bytes.as_deref().unwrap_or_default());
             }
             tracing::trace!(path = %path.display(), "shader cache: {what}");

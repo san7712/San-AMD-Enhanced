@@ -46,6 +46,12 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("mesh_counts_exact", 1),
     // `LARP_MESH_EDGE_FLAGS=1`.
     ("mesh_edge_flags", 1),
+    // AMD RDNA dialect: scalarized pixel descriptor-heap indices (`AmdHeapFirst`).
+    ("amd_heap_first", 1),
+    // AMD RDNA 2 kill-exit form (`AmdKillExit`).
+    ("amd_kill_exit", 1),
+    // AMD UAV global coherence (`AmdUavCoherence`).
+    ("amd_uav_coherence", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -60,6 +66,9 @@ fn takes(name: &str) -> bool {
         "bvh_fences" => lower::bvh_fences_enabled(),
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
+        "amd_heap_first" => super::amd_profile().scalar(),
+        "amd_kill_exit" => super::amd_profile().leave(),
+        "amd_uav_coherence" => super::amd_profile().coherent(),
         _ => true,
     }
 }
