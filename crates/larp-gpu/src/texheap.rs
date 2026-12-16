@@ -68,7 +68,27 @@ unsafe extern "C" {
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
     fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64, max_release: u64) -> i32;
+    fn larp_d3d12ma_pool_stats(
+        heaps: *mut c_void,
+        pool_count: u32,
+        capacity: *mut u64,
+        holes: *mut u64,
+        spare: *mut u64,
+    );
 }
+
+/// Active D3D12MA pool count matching `shim.cpp`'s 3-pool layout (expandable to Wave 3's 5 pools).
+pub(crate) const POOL_COUNT: usize = 3;
+pub(crate) const POOL_NAMES: [&str; POOL_COUNT] = ["tex", "rt", "tex4k"];
+/// Per-pool `[capacity, holes, spare]` in bytes.
+pub(crate) type PoolStats = [u64; 3];
+const POOL_STATS_INTERVAL_MS: u64 = 5_000;
+
+static POOL_STATS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static POOL_STATS_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static POOL_STATS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static POOL_STATS_CACHE: [[std::sync::atomic::AtomicU64; 3]; POOL_COUNT] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; POOL_COUNT];
 
 /// Default size of a heap of the pools' (`64 MiB`): used on adapters with
 /// `>= 9 GiB` DXGI budget or when no card budget is reported.
@@ -415,6 +435,54 @@ pub(crate) fn blocks() -> Option<[u64; 4]> {
     Some([count, pooled, all, spare])
 }
 
+#[inline]
+fn should_refresh_pool_stats(last_ms: u64, now_ms: u64, min_interval_ms: u64) -> bool {
+    last_ms == 0 || now_ms.saturating_sub(last_ms) >= min_interval_ms
+}
+
+/// Lock-free cached `[capacity, holes, spare]` per D3D12MA pool for UI/overlay readers.
+/// Never invokes `CalculateStatistics` on the caller thread.
+pub(crate) fn cached_pool_occupancy() -> [PoolStats; POOL_COUNT] {
+    std::array::from_fn(|i| [0, 1, 2].map(|j| POOL_STATS_CACHE[i][j].load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// Refreshes per-pool `[capacity, holes, spare]` D3D12MA statistics at most once every 5 s
+/// (off the render thread) and returns the cached snapshot.
+pub(crate) fn pool_occupancy_throttled() -> Option<[PoolStats; POOL_COUNT]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let start = *POOL_STATS_START.get_or_init(std::time::Instant::now);
+    let now_ms = (start.elapsed().as_millis() as u64).max(1);
+    let last_ms = POOL_STATS_AT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if should_refresh_pool_stats(last_ms, now_ms, POOL_STATS_INTERVAL_MS)
+        && let Ok(guard) = POOL_STATS_LOCK.try_lock()
+    {
+        let last_checked = POOL_STATS_AT_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if should_refresh_pool_stats(last_checked, now_ms, POOL_STATS_INTERVAL_MS) {
+            let mut cap = [0u64; POOL_COUNT];
+            let mut holes = [0u64; POOL_COUNT];
+            let mut spare = [0u64; POOL_COUNT];
+            // SAFETY: `allocator` lives for the run and stack arrays match `POOL_COUNT`.
+            unsafe {
+                larp_d3d12ma_pool_stats(
+                    allocator.0,
+                    POOL_COUNT as u32,
+                    cap.as_mut_ptr(),
+                    holes.as_mut_ptr(),
+                    spare.as_mut_ptr(),
+                );
+            }
+            for i in 0..POOL_COUNT {
+                POOL_STATS_CACHE[i][0].store(cap[i], std::sync::atomic::Ordering::Relaxed);
+                POOL_STATS_CACHE[i][1].store(holes[i], std::sync::atomic::Ordering::Relaxed);
+                POOL_STATS_CACHE[i][2].store(spare[i], std::sync::atomic::Ordering::Relaxed);
+            }
+            POOL_STATS_AT_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(guard);
+    }
+    Some(cached_pool_occupancy())
+}
+
 /// Says how many empty heaps each of the pools keeps; up to
 /// [`MAX_SHED_PER_TICK`] oldest empty heaps past `count` are released per
 /// tick so VRAM never flushes all excess heaps in one frame. Said once a
@@ -470,5 +538,13 @@ mod tests {
         let before = calls.load(Ordering::Relaxed);
         assert!(!state.update(2, Some(()), apply));
         assert_eq!(calls.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn pool_stats_cooldown_throttles_queries() {
+        assert!(super::should_refresh_pool_stats(0, 1, 5_000));
+        assert!(!super::should_refresh_pool_stats(1_000, 5_999, 5_000));
+        assert!(super::should_refresh_pool_stats(1_000, 6_000, 5_000));
+        assert_eq!(super::cached_pool_occupancy(), [[0; 3]; super::POOL_COUNT]);
     }
 }

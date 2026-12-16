@@ -177,6 +177,34 @@ enum HeapRequest<T> {
     Grow(u64),
 }
 
+impl<T> Pool<T> {
+    /// Returns `[capacity, holes, spare]` in bytes across active heaps in this pool.
+    fn occupancy(&self) -> [u64; 3] {
+        let mut capacity = 0u64;
+        let mut holes = 0u64;
+        let mut spare = 0u64;
+        for h in self.heaps.iter().flatten() {
+            capacity = capacity.saturating_add(HEAP);
+            if h.empty() {
+                spare = spare.saturating_add(HEAP);
+            } else {
+                holes = holes.saturating_add(h.free_bytes);
+            }
+        }
+        [capacity, holes, spare]
+    }
+}
+
+/// Per-pool `[capacity, holes, spare]` occupancy in bytes for host PC-side heaps.
+pub(crate) fn pc_occupancy() -> [(&'static str, [u64; 3]); 3] {
+    let guard = pools();
+    [
+        ("upload", guard[Kind::Upload as usize].occupancy()),
+        ("readback", guard[Kind::ReadBack as usize].occupancy()),
+        ("shared", guard[Kind::Shared as usize].occupancy()),
+    ]
+}
+
 impl<T: Clone> Pool<T> {
     /// Take an existing fit before consulting the growth cooldown.
     fn request(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
@@ -675,5 +703,24 @@ mod tests {
             assert_eq!(creation.begin(unexpected_clock), None);
             assert_eq!(other_kind.begin(unexpected_clock), Some(0));
         }
+    }
+
+    #[test]
+    fn pool_occupancy_separates_empty_spares_from_holes() {
+        let mut pool = Pool {
+            heaps: Vec::new(),
+            creation: HeapCreation::Ready(0),
+        };
+        pool.heaps.push(Some(Heap {
+            heap: 1usize,
+            free: BTreeMap::from([(0, 4 << 20)]),
+            free_bytes: 4 << 20,
+        }));
+        pool.heaps.push(Some(Heap {
+            heap: 2usize,
+            free: BTreeMap::from([(0, HEAP)]),
+            free_bytes: HEAP,
+        }));
+        assert_eq!(pool.occupancy(), [HEAP * 2, 4 << 20, HEAP]);
     }
 }

@@ -683,6 +683,19 @@ mod sampler {
             rows.push(Row { band: Band::Plain, spans });
             rows.push(meter(vec![(share(bytes), c)], None, 2));
         }
+        // Read-only cached D3D12MA per-pool [capacity/holes/spare MB] summary (never runs CalculateStatistics here).
+        let cached_pools = crate::texheap::cached_pool_occupancy();
+        let active_pools: Vec<String> = crate::texheap::POOL_NAMES
+            .into_iter()
+            .zip(cached_pools)
+            .filter(|&(_, [cap, _, _])| cap > 0)
+            .map(|(name, [cap, holes, spare])| {
+                format!("{name} {}/{}/{}", cap >> 20, holes >> 20, spare >> 20)
+            })
+            .collect();
+        if !active_pools.is_empty() {
+            rows.push(line("Heaps (MB)", active_pools.join(" "), Tone::Dim));
+        }
     }
 
     impl Sampler {

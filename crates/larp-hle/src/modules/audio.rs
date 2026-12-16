@@ -19,8 +19,12 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
+
+#[path = "decode_lead.rs"]
+mod decode_lead;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
@@ -728,6 +732,100 @@ struct Taken {
 struct Slot {
     voice: Mutex<Option<Voice>>,
     ring: Mutex<Taken>,
+    drained: AtomicBool,
+    dry: AtomicU32,
+}
+
+/// Lead time in milliseconds that playing XMA voices keep decoded past a full
+/// ring (`LARP_AUDIO_LEAD_MS`, `0` off, default `100` ms, max `250` ms).
+pub fn lead_ms() -> u32 {
+    static LEAD: OnceLock<u32> = OnceLock::new();
+    *LEAD.get_or_init(|| {
+        let set = std::env::var("LARP_AUDIO_LEAD_MS").ok();
+        let lead_ms = decode_lead::lead_ms_of(set.as_deref());
+        tracing::info!(
+            lead_ms,
+            "XMA decoder: each playing voice keeps this much decoded past its full ring, and the \
+             title's consume refills the ring from it (LARP_AUDIO_LEAD_MS, 0 off)"
+        );
+        lead_ms
+    })
+}
+
+const FRAME_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
+const FRAME_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+const FRAME_US_FREE: u64 = 33_400;
+const FRAME_AHEAD_MOST: usize = 12;
+const LEAD_ROUNDS_MOST: usize = 32;
+
+struct FrameClock {
+    samples: VecDeque<(Instant, u64)>,
+    looked: Option<Instant>,
+    frame_us: u64,
+}
+
+static FRAME_CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
+    samples: VecDeque::new(),
+    looked: None,
+    frame_us: 0,
+});
+
+fn frames_ahead_for_frame_rate() -> usize {
+    let mut c = lock(&FRAME_CLOCK);
+    let now = Instant::now();
+    if c.looked.is_none_or(|at| now.duration_since(at) >= FRAME_LOOK) {
+        c.looked = Some(now);
+        c.samples.push_back((now, larp_gpu::frame::current()));
+        while c.samples.front().is_some_and(|&(at, _)| now.duration_since(at) > FRAME_WINDOW) {
+            c.samples.pop_front();
+        }
+        c.frame_us = match (c.samples.front(), c.samples.back()) {
+            (Some(&(t0, f0)), Some(&(t1, f1))) if f1 > f0 => {
+                t1.duration_since(t0).as_micros() as u64 / (f1 - f0)
+            }
+            _ => 0,
+        };
+    }
+    frames_for(c.frame_us)
+}
+
+/// Adaptive XMA frame lookahead when frame intervals exceed 33.4 ms (`< 30 FPS`).
+fn frames_for(frame_us: u64) -> usize {
+    if frame_us <= FRAME_US_FREE {
+        return 0;
+    }
+    let per_frame_us = xma::FRAME_SAMPLES as u64 * 1_000_000 / 48_000;
+    ((2 * frame_us).div_ceil(per_frame_us) as usize).min(FRAME_AHEAD_MOST)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Ahead {
+    rate_frames: usize,
+    lead_ms: u32,
+}
+
+impl Ahead {
+    fn current() -> Ahead {
+        Ahead {
+            rate_frames: frames_ahead_for_frame_rate(),
+            lead_ms: lead_ms(),
+        }
+    }
+
+    fn frames(self, dry: u32, rate: u32) -> usize {
+        const MOST: usize = 4;
+        let lead = decode_lead::frames(self.lead_ms, rate, xma::FRAME_SAMPLES);
+        (dry as usize).min(MOST).max(self.rate_frames).max(lead)
+    }
+
+    fn samples(self, slot: &Slot, words: &DecoderContext<'_>) -> usize {
+        let frames = self.frames(slot.dry.load(Ordering::Relaxed), words.rate());
+        frames * xma::FRAME_SAMPLES * words.channels()
+    }
+
+    fn rings_first(self) -> bool {
+        self.lead_ms > 0
+    }
 }
 
 struct Xma {
@@ -865,6 +963,8 @@ impl Xma {
             return;
         };
         let slot = &self.slots[index as usize];
+        slot.drained.store(false, Ordering::Relaxed);
+        slot.dry.store(0, Ordering::Relaxed);
         let mut voice = lock(&slot.voice);
         let words = {
             let mut ring = lock(&slot.ring);
@@ -941,15 +1041,23 @@ impl Xma {
         give_buffers(VoiceBuffers { pcm: voice.pcm, scratch: voice.scratch });
     }
 
-    /// Moves the title's read block on, which frees output space.
+    /// Moves the title's read block on, which frees output space and
+    /// immediately refills the ring from decoded lead samples when available.
     fn advance_read(&self, index: u32, blocks: u32) {
         let Some(context) = self.context(index) else {
             return;
         };
+        let slot = &self.slots[index as usize];
         // Only short context snapshots/updates share this lock. The
         // decoder never holds it over decoding or copying output samples.
-        let mut taken = lock(&self.slots[index as usize].ring);
+        let mut taken = lock(&slot.ring);
         let size = context.field(0, 22, 5).max(1);
+        let (write, old_read) = (context.field(0, 27, 5) % size, context.field(9, 0, 5) % size);
+        let filled = match (write == old_read, context.field(1, 31, 1)) {
+            (true, 0) => size,
+            (true, _) => 0,
+            (false, _) => (write + size - old_read) % size,
+        };
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
@@ -960,13 +1068,29 @@ impl Xma {
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
         drop(taken);
+        if !slot.drained.load(Ordering::Relaxed) && filled == 0 {
+            slot.dry.fetch_add(1, Ordering::Relaxed);
+        }
+        if lead_ms() > 0
+            && blocks > 0
+            && let Ok(mut voice) = slot.voice.try_lock()
+            && let Some(v) = &mut *voice
+        {
+            refill_from_queue(context, v, &slot.ring);
+            slot.drained.store(v.ended && v.pcm.is_empty(), Ordering::Relaxed);
+        }
         wake_decoder();
     }
 
     /// Fill enabled contexts one block per round, releasing the voice's
-    /// lock between blocks. Reuse the worker's list between passes.
+    /// lock between blocks. Once rings are full, decode ahead up to the
+    /// adaptive lookahead target (`Ahead`) so sub-30 FPS stalls and consume
+    /// bursts never starve the mixer.
     fn pump(&self, busy: &mut Vec<u32>) {
         let start = Instant::now();
+        let ahead = Ahead::current();
+        let rings_first = ahead.rings_first();
+        let mut lead_busy: Vec<(u32, usize)> = Vec::new();
         busy.clear();
         busy.extend(0..self.slots.len() as u32);
         let mut active = 0;
@@ -982,15 +1106,118 @@ impl Xma {
                     return false;
                 };
                 active += u32::from(first);
-                step(context, voice, &slot.ring)
+                let stepped = step(context, voice, &slot.ring);
+                if !stepped {
+                    let mut decoding = DecoderContext::new(context, &slot.ring);
+                    if decoding.field(0, 22, 5) > 0
+                        && decoding.field(1, 31, 1) == 0
+                        && decoding.field(0, 20, 2) != 0
+                    {
+                        let want = ahead.samples(slot, &decoding);
+                        if want > voice.pcm.len() && !voice.ended {
+                            if rings_first {
+                                lead_busy.push((index, want));
+                            } else {
+                                decode_ahead(&mut decoding, voice, want, usize::MAX);
+                            }
+                        }
+                    }
+                }
+                slot.drained.store(voice.ended && voice.pcm.is_empty(), Ordering::Relaxed);
+                stepped
             });
             first = false;
+        }
+        for _ in 0..LEAD_ROUNDS_MOST {
+            if lead_busy.is_empty() {
+                break;
+            }
+            lead_busy.retain(|&(index, want)| {
+                let Some(context) = self.context(index) else {
+                    return false;
+                };
+                let slot = &self.slots[index as usize];
+                let mut voice = lock(&slot.voice);
+                let Some(voice) = &mut *voice else {
+                    return false;
+                };
+                while step(context, voice, &slot.ring) {}
+                let mut decoding = DecoderContext::new(context, &slot.ring);
+                let ring_full = decoding.field(0, 22, 5) > 0
+                    && decoding.field(1, 31, 1) == 0
+                    && decoding.field(0, 20, 2) != 0;
+                let more = ring_full && !voice.ended && decode_ahead(&mut decoding, voice, want, 1);
+                slot.drained.store(voice.ended && voice.pcm.is_empty(), Ordering::Relaxed);
+                more && voice.pcm.len() < want
+            });
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
     }
+}
+
+/// Refills writable ring blocks directly from already-decoded `voice.pcm`
+/// samples without decoding new frames on the caller thread.
+fn refill_from_queue(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> u32 {
+    let mut written = 0;
+    loop {
+        let decoding = DecoderContext::new(context, ring);
+        let size = decoding.field(0, 22, 5);
+        if size == 0 || decoding.field(1, 31, 1) == 0 {
+            break;
+        }
+        if voice.pcm.len() < SAMPLES_PER_BLOCK && !(voice.ended && !voice.pcm.is_empty()) {
+            break;
+        }
+        let write = decoding.field(0, 27, 5) % size;
+        let address = decoding.get(7) as usize + write as usize * BLOCK_BYTES;
+        let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+            break;
+        };
+        for pair in out.as_chunks_mut::<2>().0 {
+            let sample = voice.pcm.pop_front().unwrap_or(0);
+            voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
+            pair.copy_from_slice(&sample.to_le_bytes());
+        }
+        voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
+        publish(context, size, (write + 1) % size, ring);
+        written += 1;
+    }
+    written
+}
+
+/// Decodes up to `most` XMA frames into `voice.pcm` while `voice.pcm.len() < want`
+/// and valid input packets remain (deferring end-of-input flush and exhaustion
+/// flags to `step` when the ring actually needs samples).
+fn decode_ahead(
+    decoding: &mut DecoderContext<'_>,
+    voice: &mut Voice,
+    want: usize,
+    most: usize,
+) -> bool {
+    let mut decoded = 0;
+    let mut empty_steps = 0u32;
+    while decoded < most && voice.pcm.len() < want {
+        if decoding.field(0, 20, 2) == 0 {
+            break;
+        }
+        let before = voice.pcm.len();
+        if !decode(decoding, voice) {
+            break;
+        }
+        if voice.pcm.len() == before {
+            empty_steps += 1;
+            if empty_steps > 16 {
+                break;
+            }
+        } else {
+            empty_steps = 0;
+        }
+        decoded += 1;
+    }
+    decoded > 0
 }
 
 /// Decode and publish at most one output block. The mixer can advance its
@@ -1728,7 +1955,12 @@ mod tests {
         voice.ended = false;
         let state = std::sync::Arc::new(Xma {
             array: words.as_mut_ptr() as usize,
-            slots: vec![Slot { voice: Mutex::new(Some(voice)), ring: Mutex::new(Taken::default()) }],
+            slots: vec![Slot {
+                voice: Mutex::new(Some(voice)),
+                ring: Mutex::new(Taken::default()),
+                drained: AtomicBool::new(false),
+                dry: AtomicU32::new(0),
+            }],
         });
         let context = state.context(0).unwrap();
         context.set(0, 2 | 20 << 12 | 1 << 20 | 4 << 22);
@@ -1879,6 +2111,8 @@ mod tests {
             slots: (0..2).map(|_| Slot {
                 voice: Mutex::new(Some(queued_voice(4))),
                 ring: Mutex::new(Taken::default()),
+                drained: AtomicBool::new(false),
+                dry: AtomicU32::new(0),
             }).collect(),
         });
         let mut outputs = Vec::new();
@@ -1911,6 +2145,14 @@ mod tests {
         assert_eq!(first, Some(SAMPLES_PER_BLOCK), "one voice filled before the next got a turn");
     }
 
+    /// Ensures SHAPE contexts are released even if a test panics before cleanup.
+    struct ContextArrayGuard;
+    impl Drop for ContextArrayGuard {
+        fn drop(&mut self) {
+            let _ = AcpHalReleaseShapeContexts();
+        }
+    }
+
     /// A read block past the end of the ring (6 on a ring of four) is block
     /// 2 of it: a stream that loops forever fills blocks 0 and 1 and the
     /// pass ends. It used to fill the ring for good, holding the voice.
@@ -1923,6 +2165,7 @@ mod tests {
             apu: [0; 6],
         };
         assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        let _contexts = ContextArrayGuard;
         let context = Context(request.arrays[4].cast::<u32>().wrapping_add(16));
         let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
         assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
@@ -2004,6 +2247,7 @@ mod tests {
             apu: [0; 6],
         };
         assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        let _contexts = ContextArrayGuard;
         let context = Context(request.arrays[4].cast::<u32>().wrapping_add(16));
         let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
         assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
@@ -2086,6 +2330,7 @@ mod tests {
             apu: [0; 6],
         };
         assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        let _contexts = ContextArrayGuard;
         let context = Context(request.arrays[4].cast::<u32>().wrapping_add(16));
 
         let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
@@ -2467,6 +2712,40 @@ mod tests {
         assert!(disabled.put(VoiceBuffers::new()).is_some());
         assert!(disabled.free.is_empty());
         assert_eq!(disabled.free.capacity(), 0);
+    }
+
+    #[test]
+    fn sub_30fps_xma_lookahead_scales_and_clamps_to_12_frames() {
+        // >= 30 FPS (<= 33.4 ms) needs zero extra rate-based lookahead.
+        assert_eq!(frames_for(0), 0);
+        assert_eq!(frames_for(16_667), 0);
+        assert_eq!(frames_for(33_333), 0);
+        assert_eq!(frames_for(FRAME_US_FREE), 0);
+
+        // Just under 30 FPS (33.5 ms) triggers adaptive frame lookahead.
+        // 1 XMA frame at 48 kHz = 512 * 1_000_000 / 48_000 = 10_666 us.
+        // ceil(2 * 33_500 / 10_666) = 7 frames.
+        assert_eq!(frames_for(33_500), 7);
+        // 20 FPS (50 ms): ceil(100_000 / 10_666) = 10 frames.
+        assert_eq!(frames_for(50_000), 10);
+        // Severe hitch / < 15 FPS clamps at FRAME_AHEAD_MOST (12 frames).
+        assert_eq!(frames_for(80_000), FRAME_AHEAD_MOST);
+        assert_eq!(frames_for(250_000), FRAME_AHEAD_MOST);
+    }
+
+    #[test]
+    fn ahead_combines_ring_lead_rate_frames_and_dry_count() {
+        let a = Ahead { rate_frames: 0, lead_ms: 100 };
+        // 100 ms @ 48 kHz = 10 frames.
+        assert_eq!(a.frames(0, 48_000), 10);
+        // Sub-30 FPS (12 frames) overrides 10-frame default lead.
+        let slow = Ahead { rate_frames: 12, lead_ms: 100 };
+        assert_eq!(slow.frames(0, 48_000), 12);
+        // Lead disabled (0 ms), dry count capped at 4, sub-30 FPS still adapts.
+        let dry_only = Ahead { rate_frames: 0, lead_ms: 0 };
+        assert_eq!(dry_only.frames(9, 48_000), 4);
+        let slow_no_lead = Ahead { rate_frames: 7, lead_ms: 0 };
+        assert_eq!(slow_no_lead.frames(1, 48_000), 7);
     }
 }
 

@@ -1844,23 +1844,52 @@ fn table_constants(
         // title keeps there says what would let the view be bound.
         static NAMED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !NAMED_FULL.load(Ordering::Relaxed) {
-            static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-            let (start, len) = shadow.span();
-            let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-            if named.len() < 32 {
-                if !named.contains(&(address >> 16)) {
-                    named.push(address >> 16);
-                    tracing::debug!(
-                        "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
-                         the copy of {start:#x}+{len:#x}",
-                        address - start,
-                    );
+            thread_local! {
+                static SEEN_REGIONS: std::cell::RefCell<([u64; 32], usize, bool)> =
+                    const { std::cell::RefCell::new(([0; 32], 0, false)) };
+            }
+            let region = address >> 16;
+            let lean = crate::record_lean::on(crate::record_lean::Piece::Constants);
+            let skip = lean
+                && SEEN_REGIONS.with(|cell| {
+                    let s = cell.borrow();
+                    s.2 || s.0[..s.1].contains(&region)
+                });
+            if skip {
+                crate::record_lean::count(crate::record_lean::Count::ConstantsFree);
+            } else {
+                if lean {
+                    crate::record_lean::count(crate::record_lean::Count::ConstantsLock);
                 }
-                if named.len() >= 32 {
+                static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+                let (start, len) = shadow.span();
+                let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+                let full_now = if named.len() < 32 {
+                    if !named.contains(&region) {
+                        named.push(region);
+                        tracing::debug!(
+                            "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
+                             the copy of {start:#x}+{len:#x}",
+                            address - start,
+                        );
+                    }
+                    named.len() >= 32
+                } else {
+                    true
+                };
+                if full_now {
                     NAMED_FULL.store(true, Ordering::Relaxed);
                 }
-            } else {
-                NAMED_FULL.store(true, Ordering::Relaxed);
+                if lean {
+                    let count = named.len().min(32);
+                    let snapshot = &named[..count];
+                    SEEN_REGIONS.with(|cell| {
+                        let mut s = cell.borrow_mut();
+                        s.0[..count].copy_from_slice(snapshot);
+                        s.1 = count;
+                        s.2 = full_now;
+                    });
+                }
             }
         }
         match list.card_constants_at(shadow, address, u64::from(size)) {
@@ -2091,6 +2120,10 @@ struct Picks {
     /// spans out from every slot at every pass was most of the pass (some
     /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
     spans: crate::host::FastMap<usize, Span>,
+    /// True whenever `spans` changed since `published_spans` was last built.
+    spans_dirty: bool,
+    /// Cached immutable span snapshot reused across unchanged heap passes.
+    published_spans: Option<std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>>,
     /// The slots whose view reads a copy.
     views: u32,
 }
@@ -2154,6 +2187,7 @@ impl Picks {
                     self.spans.remove(&key);
                 }
                 self.views -= 1;
+                self.spans_dirty = true;
             }
         }
         if let Some(at) = self.by_watch.get_mut(&was.watch) {
@@ -2178,9 +2212,50 @@ impl Picks {
             *span.from.entry(*from).or_default() += 1;
             *span.to.entry(*to).or_default() += 1;
             self.views += 1;
+            self.spans_dirty = true;
         }
         self.by_watch.entry(picked.watch).or_default().insert(slot);
         self.slots.insert(slot, picked);
+    }
+
+    /// Updates `slot` to `now` when changed, skipping map/span churn when identical.
+    fn update(&mut self, slot: u32, now: Option<Picked>, check_same: bool) -> (bool, Option<Picked>) {
+        if check_same {
+            match (self.slots.get(&slot), &now) {
+                (Some(was), Some(next)) if was.same(next) => return (false, None),
+                (None, None) => return (false, None),
+                _ => {}
+            }
+        }
+        let before = self.take(slot);
+        if let Some(next) = now {
+            self.put(slot, next);
+        }
+        (true, before)
+    }
+
+    /// Returns a shared immutable snapshot of active copy spans, reusing the
+    /// cached snapshot whenever no slot span changed since the previous pass.
+    fn published_spans(
+        &mut self,
+        reuse: bool,
+    ) -> (std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>, bool) {
+        if reuse
+            && !self.spans_dirty
+            && let Some(cached) = &self.published_spans
+        {
+            return (cached.clone(), true);
+        }
+        let built: std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>> =
+            std::sync::Arc::new(
+                self.spans
+                    .values()
+                    .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
+                    .collect(),
+            );
+        self.published_spans = Some(built.clone());
+        self.spans_dirty = false;
+        (built, false)
     }
 
     /// What a look at a slot no event named found changed, as an index of
@@ -2839,11 +2914,18 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        let lean_state = crate::record_lean::on(crate::record_lean::Piece::State);
         if crate::perf_flags::draw_dedup() && self.topology_set && self.topology == topology {
+            if lean_state {
+                crate::record_lean::count(crate::record_lean::Count::StateFiltered);
+            }
             return;
         }
         self.topology = topology;
         self.topology_set = true;
+        if lean_state {
+            crate::record_lean::count(crate::record_lean::Count::StateSent);
+        }
         self.emit_topology(list, topology);
     }
 
@@ -3195,53 +3277,88 @@ impl State {
             [a.TopLeftX, a.TopLeftY, a.Width, a.Height, a.MinDepth, a.MaxDepth].map(f32::to_bits)
                 == [b.TopLeftX, b.TopLeftY, b.Width, b.Height, b.MinDepth, b.MaxDepth].map(f32::to_bits)
         };
+        let lean_state = crate::record_lean::on(crate::record_lean::Piece::State);
         if crate::perf_flags::draw_dedup()
             && !viewports.is_empty()
             && self.viewports.len() == viewports.len()
             && self.viewports.iter().zip(viewports).all(|(a, b)| same(a, b))
         {
+            if lean_state {
+                crate::record_lean::count(crate::record_lean::Count::StateFiltered);
+            }
             return;
         }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
+        if lean_state {
+            crate::record_lean::count(crate::record_lean::Count::StateSent);
+        }
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        let lean_state = crate::record_lean::on(crate::record_lean::Piece::State);
         if crate::perf_flags::draw_dedup() && !rects.is_empty() && self.scissors.as_slice() == rects {
+            if lean_state {
+                crate::record_lean::count(crate::record_lean::Count::StateFiltered);
+            }
             return;
         }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
+        if lean_state {
+            crate::record_lean::count(crate::record_lean::Count::StateSent);
+        }
         crate::draw::scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        let lean_state = crate::record_lean::on(crate::record_lean::Piece::State);
         if crate::perf_flags::draw_dedup()
             && let (Some(f), Some(had)) = (factor, self.blend)
             && had.map(f32::to_bits) == f.map(f32::to_bits)
         {
+            if lean_state {
+                crate::record_lean::count(crate::record_lean::Count::StateFiltered);
+            }
             return;
         }
         self.blend = factor.copied();
+        if lean_state {
+            crate::record_lean::count(crate::record_lean::Count::StateSent);
+        }
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        let lean_state = crate::record_lean::on(crate::record_lean::Piece::State);
         if crate::perf_flags::draw_dedup() && self.stencil == Some(reference) {
+            if lean_state {
+                crate::record_lean::count(crate::record_lean::Count::StateFiltered);
+            }
             return;
         }
         self.stencil = Some(reference);
+        if lean_state {
+            crate::record_lean::count(crate::record_lean::Count::StateSent);
+        }
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        let lean_state = crate::record_lean::on(crate::record_lean::Piece::State);
         if crate::perf_flags::draw_dedup()
             && self.depth_bounds.is_some_and(|had| had.map(f32::to_bits) == [min, max].map(f32::to_bits))
         {
+            if lean_state {
+                crate::record_lean::count(crate::record_lean::Count::StateFiltered);
+            }
             return;
         }
         self.depth_bounds = Some([min, max]);
+        if lean_state {
+            crate::record_lean::count(crate::record_lean::Count::StateSent);
+        }
         crate::draw::depth_bounds(list, min, max);
     }
 
@@ -3279,6 +3396,9 @@ impl State {
     /// The host list has none of the state the title set: the pipeline, root
     /// signatures and heaps are set by the next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
+        if crate::record_lean::on(crate::record_lean::Piece::State) {
+            crate::record_lean::count(crate::record_lean::Count::StateReplays);
+        }
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -4332,9 +4452,9 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
-        let same = crate::perf_flags::picks_same();
+        let lean_heap = crate::record_lean::on(crate::record_lean::Piece::Heap);
+        let same = crate::perf_flags::picks_same() || lean_heap;
         for (n, &index) in slots.iter().enumerate() {
-            let mut _before = if same { None } else { picks.take(index) };
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -4378,23 +4498,26 @@ impl State {
                 }
                 _ => None,
             };
-            if same {
-                match (picks.slots.get(&index), &now) {
-                    (Some(was), Some(now)) if was.same(now) => continue,
-                    (None, None) => continue,
-                    _ => _before = picks.take(index),
+            let (changed, _before) = picks.update(index, now, same);
+            if !changed {
+                if lean_heap {
+                    crate::record_lean::count(crate::record_lean::Count::HeapSame);
                 }
+                continue;
+            }
+            if lean_heap {
+                crate::record_lean::count(crate::record_lean::Count::HeapChanged);
             }
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
                 && let before = &_before
-                && let Some(what) = Picks::unheard(before.as_ref(), view.is_some(), now.as_ref())
+                && let Some(what) = Picks::unheard(before.as_ref(), view.is_some(), picks.slots.get(&index))
                 && !written
             {
                 // Named since the pass began, for the next pass: by a
                 // change of the copies of its memory, or by a release that
                 // ended its view. (A log that lost some counts as naming.)
-                let watches = [before.as_ref().map(|p| p.watch), now.as_ref().map(|p| p.watch)];
+                let watches = [before.as_ref().map(|p| p.watch), picks.slots.get(&index).map(|p| p.watch)];
                 let changed = crate::descriptor::stage::changes_in(seq, seq_then).is_none_or(|told| {
                     let told = joined(told);
                     watches.iter().flatten().any(|watch| meets(&told, *watch))
@@ -4427,17 +4550,17 @@ impl State {
                     }
                 }
             }
-            if let Some(now) = now {
-                picks.put(index, now);
-            }
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-            .spans
-            .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
-            .collect();
+        let (spans, kept_spans) = picks.published_spans(lean_heap);
+        if lean_heap {
+            crate::record_lean::count(if kept_spans {
+                crate::record_lean::Count::HeapSpansKept
+            } else {
+                crate::record_lean::Count::HeapSpansMade
+            });
+        }
         drop(kept);
         let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
@@ -4450,7 +4573,7 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in &spans {
+        for (shadow, from, to) in &*spans {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
                 // (`shadow::let_go_idle`) has never been refreshed.

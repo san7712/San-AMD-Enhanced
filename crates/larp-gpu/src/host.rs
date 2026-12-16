@@ -2703,6 +2703,9 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: HeldLately,
+    /// Pipelines and root signatures this list already holds and named
+    /// (`keep_pipeline`), for lock-free fast-path bypass under `record_lean`.
+    pipelines_lately: HeldLately,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -5693,6 +5696,86 @@ const SWEEP_SETTLE_MS: u64 = 5000;
 /// `by_copy`) as they were last changed, written under the line's lock
 /// ([`in_air_changed`]): the recording threads ask at every constant view,
 /// and do not wait for the line or for each other.
+/// Wait-free read snapshot of the in-flight memory ranges (`written`, `by_copy`).
+const AIR_SLOTS: usize = 8;
+
+struct AirSlot {
+    readers: std::sync::atomic::AtomicUsize,
+    data: std::cell::UnsafeCell<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)>,
+}
+
+// SAFETY: Slots are mutated exclusively under `IN_AIR` write lock while `readers == 0`
+// and `ACTIVE != slot_idx`, and shared read-only while `readers > 0`.
+unsafe impl Sync for AirSlot {}
+
+impl AirSlot {
+    const fn new() -> Self {
+        Self {
+            readers: std::sync::atomic::AtomicUsize::new(0),
+            data: std::cell::UnsafeCell::new((Vec::new(), Vec::new())),
+        }
+    }
+}
+
+struct PublishedAir {
+    active: std::sync::atomic::AtomicUsize,
+    slots: [AirSlot; AIR_SLOTS],
+}
+
+impl PublishedAir {
+    const fn new() -> Self {
+        Self {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            slots: [const { AirSlot::new() }; AIR_SLOTS],
+        }
+    }
+
+    fn publish(&self, written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) -> bool {
+        let cur = self.active.load(Ordering::Acquire);
+        let Some(next) = (0..AIR_SLOTS).find(|&i| {
+            i != cur && self.slots[i].readers.load(Ordering::SeqCst) == 0
+        }) else {
+            return false;
+        };
+        // SAFETY: `next != cur` and `readers == 0`, serialized under the `IN_AIR` writer lock.
+        let slot = unsafe { &mut *self.slots[next].data.get() };
+        slot.0.clear();
+        slot.0.extend_from_slice(written);
+        slot.1.clear();
+        slot.1.extend_from_slice(by_copy);
+        self.active.store(next, Ordering::SeqCst);
+        true
+    }
+
+    fn read<R>(&self, f: impl FnOnce(&(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)) -> R) -> Option<R> {
+        struct Pin<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Pin<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+        for _ in 0..4 {
+            let idx = self.active.load(Ordering::Acquire);
+            if idx >= AIR_SLOTS {
+                return None;
+            }
+            let pin = {
+                self.slots[idx].readers.fetch_add(1, Ordering::SeqCst);
+                Pin(&self.slots[idx].readers)
+            };
+            if self.active.load(Ordering::SeqCst) == idx {
+                // SAFETY: `idx` is pinned (`readers > 0`), so the writer will not mutate it until `pin` drops.
+                let data = unsafe { &*self.slots[idx].data.get() };
+                return Some(f(data));
+            }
+            drop(pin);
+        }
+        None
+    }
+}
+
+static PUBLISHED_AIR: PublishedAir = PublishedAir::new();
+
 #[allow(clippy::type_complexity)]
 static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
     std::sync::RwLock::new((Vec::new(), Vec::new()));
@@ -5704,11 +5787,21 @@ fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)])
     now.0.extend_from_slice(written);
     now.1.clear();
     now.1.extend_from_slice(by_copy);
+    if !PUBLISHED_AIR.publish(written, by_copy) {
+        tracing::trace!(target: "larp_gpu", "published_air: all slots pinned, readers will fall back to RwLock");
+    }
 }
 
 /// Whether title memory `[from, to)` lies in what flights in the air may
 /// write (with [`late`]).
 pub(crate) fn flights_write(from: usize, to: usize) -> bool {
+    if crate::record_lean::on(crate::record_lean::Piece::Flights) {
+        if let Some(hit) = PUBLISHED_AIR.read(|(written, _)| touches(written, from, to)) {
+            crate::record_lean::count(crate::record_lean::Count::FlightsFree);
+            return hit;
+        }
+        crate::record_lean::count(crate::record_lean::Count::FlightsLocked);
+    }
     touches(&IN_AIR.read().unwrap_or_else(|e| e.into_inner()).0, from, to)
 }
 
@@ -5718,6 +5811,15 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
 /// lands in title memory only, so `copy`'s card side would not hold it).
 pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
     let owner = copy as *const crate::shadow::Shadow as usize;
+    if crate::record_lean::on(crate::record_lean::Piece::Flights) {
+        if let Some(hit) = PUBLISHED_AIR.read(|(_, by_copy)| {
+            by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).all(|&(o, _, _)| o == owner)
+        }) {
+            crate::record_lean::count(crate::record_lean::Count::FlightsFree);
+            return hit;
+        }
+        crate::record_lean::count(crate::record_lean::Count::FlightsLocked);
+    }
     let now = IN_AIR.read().unwrap_or_else(|e| e.into_inner());
     now.1
         .iter()
@@ -7552,6 +7654,7 @@ impl Host {
                 has_deferred_gfx: std::sync::atomic::AtomicBool::new(false),
                 deferred: Mutex::default(),
                 held_lately: std::array::from_fn(|_| HeldSet::default()),
+                pipelines_lately: std::array::from_fn(|_| HeldSet::default()),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -12192,6 +12295,11 @@ impl HostList {
                     held.store(0, Ordering::Relaxed);
                 }
             }
+            for set in &self.pipelines_lately {
+                for held in &set.0 {
+                    held.store(0, Ordering::Relaxed);
+                }
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -12713,17 +12821,31 @@ impl HostList {
         root: &ID3D12RootSignature,
         name: &std::sync::Arc<str>,
     ) {
+        let pso_raw = pso.as_raw() as usize;
+        let root_raw = root.as_raw() as usize;
+        let lean = crate::record_lean::on(crate::record_lean::Piece::Subrender);
+        let pso_set = &self.pipelines_lately[held_lately_set(pso_raw)];
+        let root_set = &self.pipelines_lately[held_lately_set(root_raw)];
+        if lean && pso_set.contains(pso_raw) && root_set.contains(root_raw) {
+            crate::record_lean::count(crate::record_lean::Count::SubrenderHit);
+            return;
+        }
         let mut deferred = self.deferred();
-        if deferred.kept_ids.insert(pso.as_raw() as usize) {
+        if deferred.kept_ids.insert(pso_raw) {
             deferred.pipelines.push(std::sync::Arc::clone(name));
             if let Ok(object) = pso.cast::<windows::core::IUnknown>() {
                 deferred.kept.push(object);
             }
         }
-        if deferred.kept_ids.insert(root.as_raw() as usize)
+        if deferred.kept_ids.insert(root_raw)
             && let Ok(object) = root.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
+        }
+        if lean {
+            pso_set.remember(pso_raw);
+            root_set.remember(root_raw);
+            crate::record_lean::count(crate::record_lean::Count::SubrenderMiss);
         }
     }
 
@@ -14912,6 +15034,8 @@ impl Meter {
         crate::dlssfg::line();
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
+        crate::record_lean::line(frames);
+        crate::record_workers::log(frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;

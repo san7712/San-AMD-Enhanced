@@ -24,22 +24,43 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
-/// Final spin-wait margin before a frame-wait deadline (`250 us`), limiting
-/// tail CPU spin under core saturation while keeping sub-millisecond pacing.
-const SPIN_MARGIN: Duration = Duration::from_micros(250);
+/// Default spin-wait margin before a frame-wait deadline (`1500 us`), absorber for
+/// Windows OS wakeup jitter while preserving compatibility with `LARP_EVEN_PACING=0`,
+/// FPS caps, and XeSS/FSR Frame Generation. Overridable via `LARP_FRAME_SPIN_MARGIN` (us).
+pub(crate) const DEFAULT_MARGIN_US: u64 = 1_500;
+pub(crate) const MAX_MARGIN_US: u64 = 4_000;
 
-fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
+fn parse_spin_margin(raw: Option<&str>) -> Duration {
+    let us = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MARGIN_US)
+        .min(MAX_MARGIN_US);
+    Duration::from_micros(us)
+}
+
+pub(crate) fn spin_margin() -> Duration {
+    static MARGIN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        parse_spin_margin(std::env::var("LARP_FRAME_SPIN_MARGIN").ok().as_deref())
+    })
+}
+
+fn sleep_spin_split_with(wait: Duration, margin: Duration) -> (Duration, Duration) {
     if wait.is_zero() {
         return (Duration::ZERO, Duration::ZERO);
     }
-    if wait > SPIN_MARGIN {
-        (wait - SPIN_MARGIN, SPIN_MARGIN)
+    if wait > margin {
+        (wait - margin, margin)
     } else {
         (Duration::ZERO, wait)
     }
 }
 
-/// Hybrid sleep + `SPIN_MARGIN` spin tail wait for sub-millisecond frame pacing.
+fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
+    sleep_spin_split_with(wait, spin_margin())
+}
+
+/// Hybrid sleep + tighter `spin_margin()` spin tail wait for sub-millisecond frame pacing.
 fn sleep_then_spin(wait: Duration) {
     if wait.is_zero() {
         return;
@@ -484,5 +505,18 @@ mod tests {
         let t2_early = t1_late + Duration::from_micros(10_700);
         let wait = present_wait_from(Some(anchor1), t2_early, interval);
         assert_eq!(wait, interval - Duration::from_micros(10_700));
+    }
+
+    #[test]
+    fn spin_margin_defaults_to_1500us_and_clamps_to_4000us() {
+        assert_eq!(parse_spin_margin(None), Duration::from_micros(1_500));
+        assert_eq!(parse_spin_margin(Some("bad")), Duration::from_micros(1_500));
+        assert_eq!(parse_spin_margin(Some("0")), Duration::ZERO);
+        assert_eq!(parse_spin_margin(Some("1200")), Duration::from_micros(1_200));
+        assert_eq!(parse_spin_margin(Some("99999")), Duration::from_micros(4_000));
+
+        let (coarse, spin) = sleep_spin_split_with(Duration::from_millis(10), Duration::from_micros(1_500));
+        assert_eq!(coarse, Duration::from_micros(8_500));
+        assert_eq!(spin, Duration::from_micros(1_500));
     }
 }

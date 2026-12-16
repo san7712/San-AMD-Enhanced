@@ -179,3 +179,48 @@ extern "C" BOOL larp_d3d12ma_spares(Heaps* heaps, UINT64 count, UINT64 max_relea
     }
     return has_more ? 1 : 0;
 }
+
+// Per-pool D3D12MA telemetry: `[capacity, holes, spare]` in bytes for up to `pool_count` pools
+// (matching `Heaps::pools`, structured cleanly for Wave 3 expansion).
+// Uses `CalculateStatistics`; callers must keep invocations periodic/throttled (never every frame).
+extern "C" void larp_d3d12ma_pool_stats(
+    Heaps* heaps,
+    UINT32 pool_count,
+    UINT64* capacity,
+    UINT64* holes,
+    UINT64* spare
+) {
+    if (!capacity || !holes || !spare) {
+        return;
+    }
+    for (UINT32 i = 0; i < pool_count; ++i) {
+        capacity[i] = 0;
+        holes[i] = 0;
+        spare[i] = 0;
+    }
+    if (!heaps) {
+        return;
+    }
+    constexpr UINT32 kPools = static_cast<UINT32>(sizeof(heaps->pools) / sizeof(heaps->pools[0]));
+    const UINT32 count = (pool_count < kPools) ? pool_count : kPools;
+    for (UINT32 i = 0; i < count; ++i) {
+        D3D12MA::Pool* pool = heaps->pools[i];
+        if (!pool) {
+            continue;
+        }
+        D3D12MA::DetailedStatistics ds = {};
+        pool->CalculateStatistics(&ds);
+        const UINT64 block_bytes = ds.Stats.BlockBytes;
+        const UINT64 alloc_bytes = ds.Stats.AllocationBytes;
+        const UINT64 empty_blocks = pool->GetEmptyBlockCount();
+        const UINT64 block_size = pool->GetDesc().BlockSize;
+        UINT64 spare_bytes = empty_blocks * block_size;
+        const UINT64 free_bytes = (block_bytes > alloc_bytes) ? (block_bytes - alloc_bytes) : 0;
+        if (spare_bytes > free_bytes) {
+            spare_bytes = free_bytes;
+        }
+        capacity[i] = block_bytes;
+        holes[i] = free_bytes - spare_bytes;
+        spare[i] = spare_bytes;
+    }
+}

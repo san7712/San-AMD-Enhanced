@@ -429,9 +429,11 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
+    let ma_pools = crate::texheap::pool_occupancy_throttled();
+    let census = census_summary(&a, ma_pools, &crate::heaps::pc_occupancy());
     tracing::debug!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -464,6 +466,75 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             0 => String::new(),
             n => format!("; {n} objects not counted (they took no private data)"),
         },
-        crate::cardmem::line(&a, kept)
+        crate::cardmem::line(&a, kept),
+        census
     );
+}
+
+fn format_occupancy<'a>(items: impl IntoIterator<Item = (&'a str, [u64; 3])>) -> String {
+    let parts: Vec<String> = items
+        .into_iter()
+        .filter(|&(_, [cap, _, _])| cap > 0)
+        .map(|(name, [cap, holes, spare])| {
+            format!("{name} [{}/{}/{}]", cap >> 20, holes >> 20, spare >> 20)
+        })
+        .collect();
+    parts.join(", ")
+}
+
+/// Formats `[capacity, holes, spare]` MB census for D3D12MA pools and PC heaps plus 13-pool totals.
+pub(crate) fn census_summary(
+    a: &Account,
+    d3d12ma_pools: Option<[[u64; 3]; crate::texheap::POOL_COUNT]>,
+    pc_heaps: &[(&str, [u64; 3])],
+) -> String {
+    let pools_13: Vec<String> = POOLS
+        .iter()
+        .filter_map(|&p| {
+            let [c, h] = a.pools[p as usize];
+            (c > 0 || h > 0).then(|| format!("{} {}/{}", p.name(), c >> 20, h >> 20))
+        })
+        .collect();
+    let d3d12ma_text = d3d12ma_pools
+        .map(|stats| format_occupancy(crate::texheap::POOL_NAMES.into_iter().zip(stats)))
+        .unwrap_or_default();
+    let pc_text = format_occupancy(pc_heaps.iter().copied());
+    let mut out = String::new();
+    if !pools_13.is_empty() {
+        out.push_str("; pools (card/pc MB): ");
+        out.push_str(&pools_13.join(", "));
+    }
+    if !d3d12ma_text.is_empty() {
+        out.push_str("; d3d12ma [cap/holes/spare MB]: ");
+        out.push_str(&d3d12ma_text);
+    }
+    if !pc_text.is_empty() {
+        out.push_str("; pc heaps [cap/holes/spare MB]: ");
+        out.push_str(&pc_text);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn census_summary_formats_13_pools_and_hole_spare_telemetry() {
+        let mut pools = [[0u64; 2]; N];
+        pools[Pool::Streamed as usize] = [512 << 20, 0];
+        pools[Pool::Upload as usize] = [0, 64 << 20];
+        let account = Account {
+            pools,
+            free: [32 << 20, 16 << 20],
+            streamed_free: 32 << 20,
+        };
+        let d3d12ma = Some([[256 << 20, 12 << 20, 64 << 20], [128 << 20, 0, 0], [0, 0, 0]]);
+        let pc = [("upload", [128 << 20, 8 << 20, 0])];
+        let text = census_summary(&account, d3d12ma, &pc);
+        assert!(text.contains("streamed textures 512/0"), "{text}");
+        assert!(text.contains("upload, staging 0/64"), "{text}");
+        assert!(text.contains("tex [256/12/64]"), "{text}");
+        assert!(text.contains("upload [128/8/0]"), "{text}");
+    }
 }

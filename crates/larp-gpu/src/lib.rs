@@ -32,6 +32,8 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+pub mod record_lean;
+mod record_workers;
 mod cold_skip;
 mod cullfirst;
 mod ownedslab;
