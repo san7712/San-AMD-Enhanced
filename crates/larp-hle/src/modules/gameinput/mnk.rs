@@ -33,7 +33,7 @@
 //! the pad when a host pad is in use as well.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Instant;
 
 use larp_core::pad::{PadControl, letter_in_layout};
@@ -561,7 +561,7 @@ fn default_binding_candidates(
     candidates
 }
 
-static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
+fn load_bindings_from_disk() -> Bindings {
     let explicit_path = std::env::var_os("LARP_MNK_BINDINGS")
         .filter(|p| !p.is_empty())
         .or_else(|| std::env::var_os("LARP_CONTROLS_INI").filter(|p| !p.is_empty()));
@@ -605,12 +605,349 @@ static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
             })
         }
     }
-});
+}
+
+static BINDINGS: LazyLock<RwLock<Bindings>> = LazyLock::new(|| RwLock::new(load_bindings_from_disk()));
+
+/// One editable M&K control binding row matching `SanLauncher.cs`'s `controls.ini` schema.
+pub(crate) struct ControlBindDef {
+    pub(crate) alias_key: &'static str,
+    pub(crate) ini_key: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) default_primary: &'static str,
+    pub(crate) default_secondary: &'static str,
+}
+
+pub(crate) const CONTROL_BINDS: &[ControlBindDef] = &[
+    ControlBindDef { alias_key: "MoveUp", ini_key: "move_up", label: "Move Forward", default_primary: "W", default_secondary: "" },
+    ControlBindDef { alias_key: "MoveDown", ini_key: "move_down", label: "Move Backward", default_primary: "S", default_secondary: "" },
+    ControlBindDef { alias_key: "MoveLeft", ini_key: "move_left", label: "Move Left", default_primary: "A", default_secondary: "" },
+    ControlBindDef { alias_key: "MoveRight", ini_key: "move_right", label: "Move Right", default_primary: "D", default_secondary: "" },
+    ControlBindDef { alias_key: "LS", ini_key: "crouch", label: "Run", default_primary: "LCtrl", default_secondary: "" },
+    ControlBindDef { alias_key: "A", ini_key: "sprint", label: "Jump / Climb", default_primary: "LShift", default_secondary: "Enter" },
+    ControlBindDef { alias_key: "B", ini_key: "reload", label: "Crouch", default_primary: "R", default_secondary: "Backspace" },
+    ControlBindDef { alias_key: "X", ini_key: "jump", label: "Melee", default_primary: "Space", default_secondary: "" },
+    ControlBindDef { alias_key: "Y", ini_key: "enter_vehicle", label: "Interact", default_primary: "F", default_secondary: "" },
+    ControlBindDef { alias_key: "LT", ini_key: "aim_key", label: "Aim / Interact", default_primary: "Mouse2", default_secondary: "Z" },
+    ControlBindDef { alias_key: "RT", ini_key: "shoot_key", label: "Shoot", default_primary: "Mouse1", default_secondary: "X" },
+    ControlBindDef { alias_key: "LB", ini_key: "weapon_wheel", label: "Holster", default_primary: "Tab", default_secondary: "Mouse4" },
+    ControlBindDef { alias_key: "RB", ini_key: "cover", label: "Cover", default_primary: "Q", default_secondary: "Mouse5" },
+    ControlBindDef { alias_key: "RS", ini_key: "look_behind", label: "Look Behind", default_primary: "Mouse3", default_secondary: "C" },
+    ControlBindDef { alias_key: "Focus", ini_key: "focus", label: "Focus (L3 + R3)", default_primary: "CapsLock", default_secondary: "" },
+    ControlBindDef { alias_key: "DpadUp", ini_key: "dpad_up", label: "Cellphone", default_primary: "Up", default_secondary: "" },
+    ControlBindDef { alias_key: "DpadDown", ini_key: "dpad_down", label: "Objective / Minimap", default_primary: "Down", default_secondary: "" },
+    ControlBindDef { alias_key: "DpadLeft", ini_key: "dpad_left", label: "Radio Controls", default_primary: "Left", default_secondary: "WheelUp" },
+    ControlBindDef { alias_key: "DpadRight", ini_key: "dpad_right", label: "Detonate Explosives", default_primary: "Right", default_secondary: "WheelDown" },
+    ControlBindDef { alias_key: "View", ini_key: "view", label: "Map", default_primary: "V", default_secondary: "M" },
+    ControlBindDef { alias_key: "Menu", ini_key: "menu", label: "Pause", default_primary: "Esc", default_secondary: "P" },
+];
+
+fn controls_ini_target_path() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("LARP_MNK_BINDINGS").filter(|p| !p.is_empty()) {
+        return Some(std::path::PathBuf::from(p));
+    }
+    if let Some(p) = std::env::var_os("LARP_CONTROLS_INI").filter(|p| !p.is_empty()) {
+        return Some(std::path::PathBuf::from(p));
+    }
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let candidates = default_binding_candidates(exe.as_deref(), cwd.as_deref());
+    if let Some(existing) = candidates.into_iter().find(|f| f.is_file()) {
+        return Some(existing);
+    }
+    exe.as_deref()
+        .and_then(|p| p.parent())
+        .and_then(|bin| bin.parent())
+        .map(|root| root.join("data").join("7952987A").join("controls.ini"))
+}
+
+fn read_controls_ini_lines(path: &std::path::Path) -> Vec<String> {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        return text
+            .trim_start_matches('\u{FEFF}')
+            .lines()
+            .map(str::to_owned)
+            .collect();
+    }
+    let mut lines = vec![
+        "; San AMD-Enhanced Keyboard & Mouse Controls".to_owned(),
+        "sensitivity = 1.0".to_owned(),
+        "invert_y = 0".to_owned(),
+        "wheel_invert = 0".to_owned(),
+        "vehicle_auto_center = 1".to_owned(),
+    ];
+    for def in CONTROL_BINDS {
+        let val = format_bind_pair(def.default_primary, def.default_secondary);
+        if !val.is_empty() {
+            lines.push(format!("{} = {}", def.ini_key, val));
+        }
+    }
+    lines
+}
+
+fn format_bind_pair(primary: &str, secondary: &str) -> String {
+    let p = primary.trim();
+    let s = secondary.trim();
+    match (p.is_empty(), s.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => p.to_owned(),
+        (true, false) => s.to_owned(),
+        (false, false) => {
+            if p.eq_ignore_ascii_case(s) {
+                p.to_owned()
+            } else {
+                format!("{p}, {s}")
+            }
+        }
+    }
+}
+
+fn split_bind_pair(raw: &str) -> (String, String) {
+    let mut parts = raw.split(',').map(str::trim).filter(|s| !s.is_empty());
+    let primary = parts.next().unwrap_or("").to_owned();
+    let secondary = parts.next().unwrap_or("").to_owned();
+    (primary, secondary)
+}
+
+fn read_bind_tokens(def: &ControlBindDef) -> (String, String) {
+    let Some(path) = controls_ini_target_path() else {
+        return (def.default_primary.to_owned(), def.default_secondary.to_owned());
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (def.default_primary.to_owned(), def.default_secondary.to_owned());
+    };
+    let mut by_key: Vec<(&str, &str)> = Vec::new();
+    for raw_line in text.trim_start_matches('\u{FEFF}').lines() {
+        let clean = raw_line.split([';', '#']).next().unwrap_or("").trim();
+        if clean.is_empty() || clean.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = clean.split_once('=') {
+            by_key.push((k.trim(), v.trim()));
+        }
+    }
+    for want in [def.ini_key, def.alias_key] {
+        if let Some((_, raw)) = by_key.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(want)) {
+            return split_bind_pair(raw);
+        }
+    }
+    (def.default_primary.to_owned(), def.default_secondary.to_owned())
+}
+
+fn set_flat_ini_line(lines: &mut Vec<String>, key: &str, value: &str) {
+    let formatted = format!("{key} = {value}");
+    for i in (0..lines.len()).rev() {
+        let t = lines[i].trim();
+        if t.is_empty() || t.starts_with(';') || t.starts_with('#') || t.starts_with('[') {
+            continue;
+        }
+        if let Some((k, _)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case(key)
+        {
+            lines[i] = formatted;
+            return;
+        }
+    }
+    lines.push(formatted);
+}
+
+fn remove_flat_ini_line(lines: &mut Vec<String>, key: &str) {
+    lines.retain(|raw| {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with(';') || t.starts_with('#') || t.starts_with('[') {
+            return true;
+        }
+        t.split_once('=')
+            .map(|(k, _)| !k.trim().eq_ignore_ascii_case(key))
+            .unwrap_or(true)
+    });
+}
+
+fn write_controls_ini_lines(path: &std::path::Path, lines: &[String]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut text = lines.join("\r\n");
+    text.push_str("\r\n");
+    let tmp = path.with_extension("ini.new");
+    if std::fs::write(&tmp, text.as_bytes()).is_ok() {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    if let Err(e) = std::fs::write(path, text.as_bytes()) {
+        tracing::warn!(path = %path.display(), error = %e, "controls.ini save failed");
+    }
+}
+
+fn reload_bindings_live() {
+    *BINDINGS.write().unwrap_or_else(PoisonError::into_inner) = load_bindings_from_disk();
+    super::mouse::reload_config();
+    larp_game::prompts::use_bound_keys(resolved_prompt_keys());
+}
+
+pub(crate) fn vk_to_ini_token(vk: u8) -> Option<String> {
+    if matches!(vk, 0 | 0xFF) {
+        return None;
+    }
+    Some(
+        match vk {
+            0x01 => "Mouse1",
+            0x02 => "Mouse2",
+            0x04 => "Mouse3",
+            0x05 => "Mouse4",
+            0x06 => "Mouse5",
+            0x0E => "WheelUp",
+            0x0F => "WheelDown",
+            0x08 => "Backspace",
+            0x09 => "Tab",
+            0x0D => "Enter",
+            0x10 => "Shift",
+            0xA0 => "LShift",
+            0xA1 => "RShift",
+            0x11 => "Ctrl",
+            0xA2 => "LCtrl",
+            0xA3 => "RCtrl",
+            0x12 => "Alt",
+            0xA4 => "LAlt",
+            0xA5 => "RAlt",
+            0x14 => "CapsLock",
+            0x1B => "Esc",
+            0x20 => "Space",
+            0x21 => "PgUp",
+            0x22 => "PgDn",
+            0x23 => "End",
+            0x24 => "Home",
+            0x25 => "Left",
+            0x26 => "Up",
+            0x27 => "Right",
+            0x28 => "Down",
+            0x2D => "Insert",
+            0x2E => "Delete",
+            0x30..=0x39 | 0x41..=0x5A => return Some((vk as char).to_string()),
+            0x60..=0x69 => return Some(format!("Num{}", vk - 0x60)),
+            0x70..=0x7B => return Some(format!("F{}", vk - 0x70 + 1)),
+            0xBA => "Semicolon",
+            0xBB => "Equals",
+            0xBC => "Comma",
+            0xBD => "Minus",
+            0xBE => "Period",
+            0xBF => "Slash",
+            0xC0 => "Grave",
+            0xDB => "LBracket",
+            0xDC => "Backslash",
+            0xDD => "RBracket",
+            0xDE => "Quote",
+            _ => return Some(format!("0x{vk:02X}")),
+        }
+        .to_owned(),
+    )
+}
+
+pub(crate) fn control_display(index: usize) -> String {
+    let Some(def) = CONTROL_BINDS.get(index) else {
+        return String::new();
+    };
+    let formatted = {
+        let (p, s) = read_bind_tokens(def);
+        format_bind_pair(&p, &s)
+    };
+    if formatted.is_empty() {
+        "<none>".to_owned()
+    } else {
+        formatted
+    }
+}
+
+pub(crate) fn control_default_display(index: usize) -> String {
+    let Some(def) = CONTROL_BINDS.get(index) else {
+        return String::new();
+    };
+    let formatted = format_bind_pair(def.default_primary, def.default_secondary);
+    if formatted.is_empty() {
+        "<none>".to_owned()
+    } else {
+        formatted
+    }
+}
+
+pub(crate) fn set_control_primary(index: usize, vk: u8) -> bool {
+    let Some(def) = CONTROL_BINDS.get(index) else {
+        return false;
+    };
+    let Some(token) = vk_to_ini_token(vk) else {
+        return false;
+    };
+    let Some(path) = controls_ini_target_path() else {
+        return false;
+    };
+    let (_, secondary) = read_bind_tokens(def);
+    let combined = format_bind_pair(&token, &secondary);
+    let mut lines = read_controls_ini_lines(&path);
+    if !def.alias_key.eq_ignore_ascii_case(def.ini_key) {
+        remove_flat_ini_line(&mut lines, def.alias_key);
+    }
+    set_flat_ini_line(&mut lines, def.ini_key, &combined);
+    write_controls_ini_lines(&path, &lines);
+    reload_bindings_live();
+    true
+}
+
+pub(crate) fn reset_control_default(index: usize) {
+    let Some(def) = CONTROL_BINDS.get(index) else {
+        return;
+    };
+    let Some(path) = controls_ini_target_path() else {
+        return;
+    };
+    let mut lines = read_controls_ini_lines(&path);
+    if !def.alias_key.eq_ignore_ascii_case(def.ini_key) {
+        remove_flat_ini_line(&mut lines, def.alias_key);
+    }
+    let val = format_bind_pair(def.default_primary, def.default_secondary);
+    set_flat_ini_line(&mut lines, def.ini_key, &val);
+    write_controls_ini_lines(&path, &lines);
+    reload_bindings_live();
+}
+
+pub(crate) fn clear_control(index: usize) {
+    let Some(def) = CONTROL_BINDS.get(index) else {
+        return;
+    };
+    let Some(path) = controls_ini_target_path() else {
+        return;
+    };
+    let mut lines = read_controls_ini_lines(&path);
+    if !def.alias_key.eq_ignore_ascii_case(def.ini_key) {
+        remove_flat_ini_line(&mut lines, def.alias_key);
+    }
+    set_flat_ini_line(&mut lines, def.ini_key, "");
+    write_controls_ini_lines(&path, &lines);
+    reload_bindings_live();
+}
+
+pub(crate) fn reset_all_controls() {
+    let Some(path) = controls_ini_target_path() else {
+        return;
+    };
+    let mut lines = read_controls_ini_lines(&path);
+    for def in CONTROL_BINDS {
+        if !def.alias_key.eq_ignore_ascii_case(def.ini_key) {
+            remove_flat_ini_line(&mut lines, def.alias_key);
+        }
+        let val = format_bind_pair(def.default_primary, def.default_secondary);
+        set_flat_ini_line(&mut lines, def.ini_key, &val);
+    }
+    write_controls_ini_lines(&path, &lines);
+    reload_bindings_live();
+}
 
 /// Resolved prompt key bindings from `controls.ini` / `bindings.ini` (or defaults),
 /// even when `LARP_PROMPTS=keys` is requested without `LARP_MNK=1`.
 pub fn resolved_prompt_keys() -> Vec<(PadControl, Vec<u8>)> {
-    bound_controls(&BINDINGS)
+    let b = BINDINGS.read().unwrap_or_else(PoisonError::into_inner);
+    bound_controls(&b)
 }
 
 /// The keys bound to each gamepad control, first choice first, for the keyboard
@@ -823,7 +1160,8 @@ fn stand_in_pad_with(
 
 #[cfg(test)]
 fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
-    stand_in_pad_with(keys, &BINDINGS, seat, 0, 0)
+    let b = BINDINGS.read().unwrap_or_else(PoisonError::into_inner);
+    stand_in_pad_with(keys, &b, seat, 0, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1193,11 +1531,12 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
         mousehook::is_menu_or_paused() || crate::settings::is_open() || map_capture_release;
     apply_capture(USER_WANTS.load(Ordering::Relaxed) && focused() && !in_menu);
     let seat = mousehook::vehicle_seat();
-    let b = &*BINDINGS;
+    let b = BINDINGS.read().unwrap_or_else(PoisonError::into_inner);
     let mouse_bits = polled_mouse_bits();
     let wheel = wheel_press();
-    let k = stand_in_pad_with(keys, b, seat, mouse_bits, wheel);
-    let m = mouse_pad(seat, b, mouse_bits);
+    let k = stand_in_pad_with(keys, &b, seat, mouse_bits, wheel);
+    let m = mouse_pad(seat, &b, mouse_bits);
+    drop(b);
     let map = crate::mapmouse::pad();
     let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
     let mut buttons = k.buttons | m.buttons;

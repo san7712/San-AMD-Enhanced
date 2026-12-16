@@ -50,7 +50,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 30] = [
+const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -63,6 +63,7 @@ const RUNTIME_ONLY: [&str; 30] = [
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
+    "LARP_SYNC_LOG",
     "LARP_CARD_TIMES",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",

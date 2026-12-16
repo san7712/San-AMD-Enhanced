@@ -1410,33 +1410,6 @@ impl HostHeap {
         true
     }
 
-    /// Clears published title slots whose object view has expired and whose linger is over.
-    #[allow(dead_code)]
-    pub(super) fn unmake_reset_views(&self, start: u64, step: u64, keys: &std::collections::HashSet<u64>) -> u32 {
-        let mut cleared = 0;
-        let limit = (self.count as usize).min(self.made.len());
-        for i in 0..limit {
-            let key = self.made[i].load(std::sync::atomic::Ordering::Acquire);
-            if key == 0 || !keys.contains(&key) {
-                continue;
-            }
-            let index = i as u32;
-            let _stripe = self.made_locks[i & (MADE_STRIPES - 1)]
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if self.made[i].load(std::sync::atomic::Ordering::Relaxed) == key
-                && view_at(key as u32, (key >> 32) as u32).is_none()
-                && crate::texevents::linger_over(start + step * u64::from(index))
-                && self.keeps(index)
-            {
-                self.clear_stale(index);
-                cleared += 1;
-            }
-        }
-        cleared
-    }
-
     /// Invalidates the draw fast path and resets slot `index` to null.
     fn clear_stale(&self, index: u32) {
         self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);

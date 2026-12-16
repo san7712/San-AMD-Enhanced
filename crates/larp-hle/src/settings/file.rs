@@ -31,6 +31,7 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 pub(super) fn section(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
+        Page::Controls => "controls",
         Page::Untested => "untested",
     }
 }
@@ -156,7 +157,7 @@ fn localize_start_reason(why: &str) -> &str {
     let key = match why {
         "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
-        "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
+        "neither DLSS, FSR, nor XeSS is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         _ => return why,
     };
     larp_core::i18n::text(key)
@@ -180,6 +181,7 @@ pub(super) fn default_text() -> String {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Settings whose effect was read in the title's code.\n"),
+            Page::Controls => out.push_str("; Mouse & keyboard bindings live in controls.ini.\n"),
             Page::Untested => out.push_str(
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
                  ; low, medium, high, ultra.\n",

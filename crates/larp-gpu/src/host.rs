@@ -2114,14 +2114,21 @@ static HOST: OnceLock<Option<Host>> = OnceLock::new();
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    let host = HOST
+        .get_or_init(|| match create() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref()?;
+    static PREWARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !PREWARMED.load(Ordering::Acquire) && !PREWARMED.swap(true, Ordering::AcqRel) {
+        crate::query::prewarm(8);
+        crate::detile_gpu::prewarm();
+    }
+    Some(host)
 }
 
 /// The host GPU if already initialized; `None` without creating a D3D12 device.
@@ -2643,8 +2650,39 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+/// Two held copies per set, so alternating colliding views stay lock-free.
+const HELD_LATELY_SETS: usize = 64;
+type HeldLately = [HeldSet; HELD_LATELY_SETS];
+
+#[derive(Default)]
+struct HeldSet([std::sync::atomic::AtomicUsize; 2]);
+
+impl HeldSet {
+    #[inline(always)]
+    fn contains(&self, copy: usize) -> bool {
+        self.0[0].load(Ordering::Relaxed) == copy || self.0[1].load(Ordering::Relaxed) == copy
+    }
+
+    /// Called under the deferred lock, after the map holds the copy.
+    #[inline]
+    fn remember(&self, copy: usize) {
+        let [first, second] = &self.0;
+        let old = first.load(Ordering::Relaxed);
+        if old != 0 {
+            if second.load(Ordering::Relaxed) == 0 {
+                second.store(copy, Ordering::Relaxed);
+                return;
+            }
+            second.store(old, Ordering::Relaxed);
+        }
+        first.store(copy, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+fn held_lately_set(copy: usize) -> usize {
+    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+}
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -2664,7 +2702,7 @@ pub(crate) struct HostList {
     /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
-    held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    held_lately: HeldLately,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -7513,7 +7551,7 @@ impl Host {
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 has_deferred_gfx: std::sync::atomic::AtomicBool::new(false),
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: std::array::from_fn(|_| HeldSet::default()),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -12149,8 +12187,10 @@ impl HostList {
         {
             let mut deferred = self.deferred();
             deferred.clear();
-            for held in &self.held_lately {
-                held.store(0, Ordering::Relaxed);
+            for set in &self.held_lately {
+                for held in &set.0 {
+                    held.store(0, Ordering::Relaxed);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -13373,9 +13413,8 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
-        let first = if lately.load(Ordering::Relaxed) == copy {
+        let lately = &self.held_lately[held_lately_set(copy)];
+        let first = if lately.contains(copy) {
             false
         } else {
             let mut deferred = self.deferred();
@@ -13386,7 +13425,7 @@ impl HostList {
                 }
                 std::collections::hash_map::Entry::Occupied(_) => false,
             };
-            lately.store(copy, Ordering::Relaxed);
+            lately.remember(copy);
             first
         };
         #[cfg(feature = "diagnostics")]
@@ -16999,6 +17038,22 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn held_lately_retains_two_colliding_copies() {
+    let cache: HeldLately = std::array::from_fn(|_| HeldSet::default());
+    let a = 0x1000;
+    let b = (a + 16..).step_by(16).find(|&p| held_lately_set(p) == held_lately_set(a)).unwrap();
+    for copy in [a, b] {
+        let set = &cache[held_lately_set(copy)];
+        assert!(!set.contains(copy));
+        set.remember(copy);
+    }
+    for copy in [a, b, a, b] {
+        assert!(cache[held_lately_set(copy)].contains(copy));
     }
 }
 

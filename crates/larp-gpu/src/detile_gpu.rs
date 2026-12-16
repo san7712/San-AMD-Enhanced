@@ -193,6 +193,31 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+fn make_scratch(size: u64) -> Option<ID3D12Resource> {
+    let host = crate::host::host()?;
+    crate::heaps::buffer(
+        &host.device,
+        crate::heaps::Kind::Card,
+        Pool::Streamed,
+        size,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )
+    .or_else(|| host.uav_buffer(Pool::Streamed, size))
+}
+
+/// Call after host initialization. A full-size reservation cannot
+/// consume space in an active arena. Dropping it leaves the whole arena idle.
+pub(crate) fn prewarm() {
+    if !enabled()
+        || crate::cardmem::figures().is_some_and(|f| f.used > f.budget)
+        || pass().is_none()
+    {
+        return;
+    }
+    drop(output_buffer_in(&SCRATCH, SCRATCH_BYTES, make_scratch));
+}
+
 /// The source upload and scratch output must live until the mip send finishes.
 #[derive(Clone)]
 pub(crate) struct Prepared {
@@ -224,10 +249,8 @@ pub(crate) fn prepare(
     if !enabled() || !supports(layout, mip) || pass().is_none() || source.len() > u32::MAX as usize {
         return None;
     }
-    let host = crate::host::host()?;
     let params = parameters(layout, mip, footprint.Footprint.RowPitch)?;
-    let (output, output_at, scratch) =
-        output_buffer(output_bytes, |size| host.uav_buffer(Pool::Streamed, size))?;
+    let (output, output_at, scratch) = output_buffer(output_bytes, make_scratch)?;
     let (raw, raw_at, data) = crate::texevents::upload_memory(source.len() as u64)?;
     // SAFETY: upload_memory maps at least source.len() writable bytes at data.
     unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len()) };

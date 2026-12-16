@@ -186,10 +186,10 @@ impl Packets {
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct KeyState {
+pub(crate) struct KeyState {
     scan_code: u32,
     code_point: u32,
-    virtual_key: u8,
+    pub(crate) virtual_key: u8,
     dead_key: bool,
 }
 
@@ -293,8 +293,8 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// the title gets pads at rest and no keys.
 fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
     use crate::settings as menu;
-    // Virtual keys: F10, F8, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
+    // Virtual keys: F10, F8, the arrows, Enter, Escape, Tab, Page Up, Page Down, Delete, Backspace.
+    const KEYS: [(u8, u32); 13] = [
         (0x79, menu::TOGGLE),
         (0x77, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -306,6 +306,8 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         (0x09, menu::NEXT_PAGE),
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
+        (0x2E, menu::RESET_KEY),
+        (0x08, menu::CLEAR_KEY),
     ];
     const BUTTONS: [(u32, u32); 8] = [
         (UP, menu::UP),
@@ -340,7 +342,7 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         }
     }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
+    if menu::input_with_keys(held, &keys, anything) {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         // F8 is the first-person switch's (`menu::FIRST_PERSON`): the

@@ -11,7 +11,7 @@
 //! and the title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -256,21 +256,25 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
     PRINTED.set(printed).is_ok()
 }
 
-/// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
+/// The keys F1's MOUSE AND KEYBOARD binds to each control (`controls.ini`),
 /// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+static BOUND_KEYS: RwLock<Option<Vec<(PadControl, Vec<u8>)>>> = RwLock::new(None);
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
-/// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. A control that none of its keys can name
+/// instead of the stand-in pad's, and refreshes cached key-cap prompt movies
+/// when called live after startup. A control that none of its keys can name
 /// (bound to the mouse wheel, or not at all: the right stick is the mouse)
 /// keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+    *BOUND_KEYS.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(keys);
+    #[cfg(windows)]
+    hook::invalidate_key_caps();
+    true
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    let bound = BOUND_KEYS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    labels_for(bound.as_deref(), controls)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows

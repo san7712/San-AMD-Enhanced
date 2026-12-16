@@ -328,6 +328,24 @@ impl Pending {
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
+    /// Graphics state of this pipeline, following `base` for quad-mask
+    /// variants whose state lives on the base pipeline.
+    fn graphics_state(&self) -> Option<&GraphicsState> {
+        self.graphics
+            .as_deref()
+            .or_else(|| self.base.as_deref().and_then(|b| b.graphics.as_deref()))
+    }
+
+    /// Whether this pipeline is a non-lasting depth-tested color world
+    /// geometry pipeline that can compile asynchronously on background workers
+    /// without stalling gameplay draws.
+    fn is_async_geometry(&self) -> bool {
+        !self.lasting()
+            && self
+                .graphics_state()
+                .is_some_and(GraphicsState::is_depth_tested_geometry)
+    }
+
     /// Its shaders with the title's names for them, from their containers
     /// (diagnostics).
     #[cfg(feature = "diagnostics")]
@@ -787,7 +805,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 p.dropped_once.store(true, Ordering::Relaxed);
             }
         } else if waits_for_all() {
-            wait_for(p, frame);
+            if !p.is_async_geometry() || wait_all_graphics() {
+                wait_for(p, frame);
+            }
         } else {
             wait(p, frame);
             if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
@@ -796,6 +816,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested
+/// color world geometry PSOs during `waits_for_all()`.
+fn wait_all_graphics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_WAIT_PIPELINES").is_some_and(|v| v == "1"))
 }
 
 /// A quad mask variant that is not lasting is never waited for unless
@@ -1407,7 +1434,7 @@ fn listed() {
     // queues in the first lane or behind it by it ([`start`]).
     hold_drawn();
     let _ = HELD_FROM.set(Instant::now());
-    HOLD.store(true, Ordering::Relaxed);
+    set_worker_phase(&HOLD, true);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names with a blob on
@@ -1578,11 +1605,11 @@ pub fn wait_until_all_made() {
     let counted = if drawn { &FIRST_WAITING } else { &WAITING };
     let waiting = counted.load(Ordering::Relaxed);
     feeder();
-    AT_PHASES.store(true, Ordering::Relaxed);
+    set_worker_phase(&AT_PHASES, true);
     while counted.load(Ordering::Relaxed) > 0 && !STUCK.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
     }
-    AT_PHASES.store(false, Ordering::Relaxed);
+    set_worker_phase(&AT_PHASES, false);
     if counted.load(Ordering::Relaxed) > 0 {
         tracing::warn!(
             still_waiting = counted.load(Ordering::Relaxed),
@@ -1693,12 +1720,17 @@ fn progress() {
                      more (a draw with one of them is left out until it is made)"
                 );
                 STUCK.store(true, Ordering::Relaxed);
-                if HOLD.swap(false, Ordering::Relaxed) && drawn {
-                    // As at the end of a `drawn` hold, below.
+                let was_held = {
                     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                    DRAWN_RELEASED.store(true, Ordering::Relaxed);
+                    let was_held = HOLD.swap(false, Ordering::Relaxed);
+                    if was_held && drawn {
+                        DRAWN_RELEASED.store(true, Ordering::Relaxed);
+                    }
                     AVAILABLE.notify_all();
-                }
+                    PARKED_WORKERS.notify_all();
+                    was_held
+                };
+                let _ = was_held;
                 if shown.take().is_some() {
                     crate::overlay::hide_top();
                 }
@@ -1726,15 +1758,16 @@ fn progress() {
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    HOLD.store(false, Ordering::Relaxed);
-                    if drawn {
-                        {
-                            // Under the queue's lock, then every worker
-                            // looks at its role again ([`next`]).
-                            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    {
+                        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                        HOLD.store(false, Ordering::Relaxed);
+                        if drawn {
                             DRAWN_RELEASED.store(true, Ordering::Relaxed);
-                            AVAILABLE.notify_all();
                         }
+                        AVAILABLE.notify_all();
+                        PARKED_WORKERS.notify_all();
+                    }
+                    if drawn {
                         background = Some((Instant::now(), FINISHED.load(Ordering::Relaxed)));
                         tracing::info!(
                             made,
@@ -1773,7 +1806,7 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        HOLD.store(false, Ordering::Relaxed);
+        set_worker_phase(&HOLD, false);
     }
 }
 
@@ -1997,6 +2030,36 @@ impl Queue {
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+static PARKED_WORKERS: Condvar = Condvar::new();
+
+fn bulk_building() -> bool {
+    HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed)
+}
+
+fn set_worker_phase(flag: &AtomicBool, active: bool) {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    flag.store(active, Ordering::Relaxed);
+    AVAILABLE.notify_all();
+    PARKED_WORKERS.notify_all();
+}
+
+/// Concurrent active driver PSO compilations allowed once startup preload
+/// ends (`!bulk_building()`): 2 (or 3 on >=16 logical cores), overridable
+/// via `LARP_IN_WORLD_PIPELINE_WORKERS`.
+fn in_world_worker_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let default = if logical >= 16 { 3 } else { 2 };
+        let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 32))
+            .unwrap_or(default);
+        tracing::info!(in_world_cap = cap, logical, "host pipeline workers: in-world concurrency cap");
+        cap
+    })
+}
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -2034,12 +2097,18 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// The next pipeline worker `index` of `workers` makes ([`role`]), and
 /// whether it is of the rest; `None` when the worker is to end.
 fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
+    let cap = in_world_worker_cap();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let role = role(index, workers, background_workers(), DRAWN_RELEASED.load(Ordering::Relaxed));
         if role == Role::Leave {
             queue.done(index);
             return None;
+        }
+        if !bulk_building() && index >= cap {
+            queue.done(index);
+            queue = PARKED_WORKERS.wait(queue).unwrap_or_else(|e| e.into_inner());
+            continue;
         }
         if let Some(job) = queue.pop(index, role == Role::Any) {
             return Some(job);
@@ -2917,7 +2986,7 @@ fn say_left_out() {
             crate::host::host().and_then(|h| h.adapter_ids()),
         ) {
             out.push(format!(
-                "{AMD_GLASS_PREPASS} (RDNA 4 amdxc64 breakable-glass prepass crash workaround, LARP_AMD_GLASS_PREPASS=1 keeps it)"
+                "{AMD_GLASS_PREPASS} (RDNA 2 / RDNA 4 amdxc64 breakable-glass prepass crash workaround, LARP_AMD_GLASS_PREPASS=1 keeps it)"
             ));
         }
         if out.is_empty() {
@@ -2941,7 +3010,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some(amd_leave_out_why(&s.hash.to_ascii_lowercase()));
     }
     if amd_glass_left_out(shaders) {
-        return Some("RDNA 4 amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
+        return Some("RDNA 2 / RDNA 4 amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
     }
     None
 }

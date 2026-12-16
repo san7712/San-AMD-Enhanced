@@ -271,6 +271,16 @@ impl GraphicsState {
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
+    /// Whether this pipeline draws depth-tested color world geometry that is
+    /// safe to compile asynchronously on background workers while skipping
+    /// draws for 1-2 frames. Depth-only passes (`NumRenderTargets == 0`) and
+    /// fullscreen/UI passes stay synchronous.
+    pub(crate) fn is_depth_tested_geometry(&self) -> bool {
+        self.depth.DepthEnable.as_bool()
+            && self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.targets.NumRenderTargets > 0
+    }
+
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
     pub(crate) fn describe(&self) -> String {

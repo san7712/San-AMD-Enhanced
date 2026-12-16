@@ -62,6 +62,7 @@ pub mod ffx;
 pub mod fsr;
 mod fsrfg;
 mod xefg;
+pub mod xess;
 pub mod capture;
 mod card_pool;
 pub mod console;

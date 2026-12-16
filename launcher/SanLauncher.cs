@@ -618,12 +618,12 @@ public class SanLauncherWindow : Window
     private ComboBox cmbQuickFrameGen;
     private ComboBox cmbQuickFps;
     private TextBox txtSettingsCustomRes;
+    private Button btnPlayPreset;
     private Button btnPlayWarmup;
     private Border cardPlayWarmup;
     private ProgressBar pbPlayWarmup;
     private TextBlock lblPlayWarmupStatus;
     private TextBlock lblPlayWarmupEta;
-    private CheckBox chkPlaySkipIntro;
     private CheckBox chkPlayViseMenu;
     private CheckBox chkPlaySpotifyRadio;
     private long? cachedCacheMb = null;
@@ -664,6 +664,8 @@ public class SanLauncherWindow : Window
 
     // Settings page controls
     private readonly Dictionary<string, Button> settingsCatBtns = new Dictionary<string, Button>();
+    private Button btnSettingsPreset;
+    private Button btnResetAdv;
     private StackPanel pnlSettingsContent;
     private TextBox txtSettingsSearch;
     private CheckBox chkWeatherFix;
@@ -715,7 +717,7 @@ public class SanLauncherWindow : Window
         new F10Option("picture", "hud_placement", "Picture", "HUD Placement", HudPlacementChoices),
         new F10Option("picture", "hud_scale", "Picture", "HUD Scale", HudScaleChoices),
         new F10Option("picture", "frame_rate", "Picture", "Frame-rate Cap (F10)", new string[] { "default", "30", "40", "60" }),
-        new F10Option("picture", "upscaler", "Picture", "Upscaler", new string[] { "default", "off", "fsr" }),
+        new F10Option("picture", "upscaler", "Picture", "Upscaler", new string[] { "default", "off", "fsr", "xess" }),
         new F10Option("picture", "upscaler_mode", "Picture", "FSR Quality Mode", FsrQualityRawChoices),
         new F10Option("picture", "upscaler_sharpening", "Picture", "Upscaler Sharpening", new string[] { "default", "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1" }),
         new F10Option("picture", "exposure", "Picture", "Exposure (EV)", new string[] { "default", "-2.0", "-1.5", "-1.0", "-0.75", "-0.5", "-0.25", "0.0", "+0.25", "+0.5", "+0.75", "+1.0", "+1.5", "+2.0" }),
@@ -1587,6 +1589,11 @@ public class SanLauncherWindow : Window
                             SaveLauncherConfig();
                     }
                     startupDiscoveryPending = false;
+                    if (btnPlayPreset != null) btnPlayPreset.IsEnabled = true;
+                    if (btnSettingsPreset != null) btnSettingsPreset.IsEnabled = true;
+                    if (btnPlayWarmup != null) btnPlayWarmup.IsEnabled = true;
+                    if (btnSetupWarmup != null) btnSetupWarmup.IsEnabled = true;
+                    if (btnResetAdv != null) btnResetAdv.IsEnabled = true;
                     RefreshAll();
                 }));
             }
@@ -3997,15 +4004,17 @@ public class SanLauncherWindow : Window
         };
         heroActions.Children.Add(btnPlayPrimary);
 
-        Button btnPreset = MakeButton("Apply Recommended", "BgInput", "FgPrimary", 162, 42, 12.5, true);
-        btnPreset.Margin = new Thickness(0, 0, 10, 0);
-        btnPreset.ToolTip = "Automatically tune settings for your detected GPU, VRAM, and CPU core count.";
-        btnPreset.Click += delegate { ApplyRecommendedPreset(); };
-        heroActions.Children.Add(btnPreset);
+        btnPlayPreset = MakeButton("Apply Recommended", "BgInput", "FgPrimary", 162, 42, 12.5, true);
+        btnPlayPreset.Margin = new Thickness(0, 0, 10, 0);
+        btnPlayPreset.ToolTip = "Automatically tune settings for your detected GPU, VRAM, and CPU core count.";
+        btnPlayPreset.IsEnabled = !startupDiscoveryPending;
+        btnPlayPreset.Click += delegate { ApplyRecommendedPreset(); };
+        heroActions.Children.Add(btnPlayPreset);
 
         btnPlayWarmup = MakeButton("Shader Warmup", "BgInput", "FgPrimary", 138, 42, 12.5, true);
         btnPlayWarmup.Margin = new Thickness(0, 0, 10, 0);
         btnPlayWarmup.ToolTip = "Precompile shaders and pipelines into cache\\ to reduce in-game hitching.";
+        btnPlayWarmup.IsEnabled = !startupDiscoveryPending;
         btnPlayWarmup.Click += delegate { ToggleShaderWarmup(); };
         heroActions.Children.Add(btnPlayWarmup);
 
@@ -4016,14 +4025,10 @@ public class SanLauncherWindow : Window
 
         heroStack.Children.Add(heroActions);
 
-        // Subtle divider + Compact Bottom Row (Skip Intro + Active Preset Summary)
+        // Subtle divider + Compact Bottom Toggles + Full-Width Active Preset Summary
         Border heroDiv = MakeDivider();
         heroDiv.Margin = new Thickness(0, 10, 0, 9);
         heroStack.Children.Add(heroDiv);
-
-        Grid quickMetaRow = new Grid { Margin = new Thickness(0) };
-        quickMetaRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        quickMetaRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         WrapPanel quickTogglesWrap = new WrapPanel
         {
@@ -4031,33 +4036,6 @@ public class SanLauncherWindow : Window
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center
         };
-
-        StackPanel skipIntroRow = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 16, 0),
-            ToolTip = "Skips startup intro videos (-skipToIIS)"
-        };
-        ToolTipService.SetInitialShowDelay(skipIntroRow, 150);
-        chkPlaySkipIntro = MakeSwitch(skipIntro);
-        chkPlaySkipIntro.Checked += delegate { if (!suppressSync) { skipIntro = true; SaveLauncherConfig(); RefreshAll(); } };
-        chkPlaySkipIntro.Unchecked += delegate { if (!suppressSync) { skipIntro = false; SaveLauncherConfig(); RefreshAll(); } };
-        skipIntroRow.Children.Add(chkPlaySkipIntro);
-        TextBlock lblSkipIntro = new TextBlock
-        {
-            Text = "Skip Intro Videos",
-            FontSize = 12.5,
-            FontWeight = FontWeights.Medium,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(9, 0, 0, 0),
-            Cursor = Cursors.Hand
-        };
-        lblSkipIntro.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
-        lblSkipIntro.MouseLeftButtonUp += delegate { chkPlaySkipIntro.IsChecked = !(chkPlaySkipIntro.IsChecked == true); };
-        skipIntroRow.Children.Add(lblSkipIntro);
-        quickTogglesWrap.Children.Add(skipIntroRow);
 
         StackPanel viseMenuRow = new StackPanel
         {
@@ -4122,7 +4100,7 @@ public class SanLauncherWindow : Window
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 16, 0),
-            ToolTip = "Enable GTA VI Spotify Radio station (requires Spotify Desktop app + Windows 11). Radio wheel: select Spotify; D-pad Left + X/B (or Square/Circle) skips tracks."
+            ToolTip = "Enable Spotify integration in the in-game radio wheel (requires Spotify Desktop app). D-pad Left + X/B (or Square/Circle) skips tracks."
         };
         ToolTipService.SetInitialShowDelay(spotifyRadioRow, 150);
         chkPlaySpotifyRadio = MakeSwitch(spotifyRadio);
@@ -4147,47 +4125,33 @@ public class SanLauncherWindow : Window
             }
         };
         spotifyRadioRow.Children.Add(chkPlaySpotifyRadio);
-        StackPanel spotifyLabelStack = new StackPanel
+        TextBlock lblSpotifyRadio = new TextBlock
         {
-            Orientation = Orientation.Vertical,
+            Text = "Spotify",
+            FontSize = 12.5,
+            FontWeight = FontWeights.Medium,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(9, 0, 0, 0),
             Cursor = Cursors.Hand
         };
-        TextBlock lblSpotifyRadio = new TextBlock
-        {
-            Text = "Spotify Radio",
-            FontSize = 12.5,
-            FontWeight = FontWeights.Medium
-        };
         lblSpotifyRadio.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
-        TextBlock lblSpotifyRadioSub = new TextBlock
-        {
-            Text = "Wheel: Spotify (Win11)",
-            FontSize = 10.5
-        };
-        lblSpotifyRadioSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
-        spotifyLabelStack.Children.Add(lblSpotifyRadio);
-        spotifyLabelStack.Children.Add(lblSpotifyRadioSub);
-        spotifyLabelStack.MouseLeftButtonUp += delegate { chkPlaySpotifyRadio.IsChecked = !(chkPlaySpotifyRadio.IsChecked == true); };
-        spotifyRadioRow.Children.Add(spotifyLabelStack);
+        lblSpotifyRadio.MouseLeftButtonUp += delegate { chkPlaySpotifyRadio.IsChecked = !(chkPlaySpotifyRadio.IsChecked == true); };
+        spotifyRadioRow.Children.Add(lblSpotifyRadio);
         quickTogglesWrap.Children.Add(spotifyRadioRow);
 
-        quickMetaRow.Children.Add(quickTogglesWrap);
+        heroStack.Children.Add(quickTogglesWrap);
 
         lblPlaySummary = new TextBlock
         {
             FontSize = 12,
-            Margin = new Thickness(0),
+            Margin = new Thickness(0, 8, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            TextAlignment = TextAlignment.Right
+            HorizontalAlignment = HorizontalAlignment.Left,
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Left
         };
         lblPlaySummary.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
-        Grid.SetColumn(lblPlaySummary, 1);
-        quickMetaRow.Children.Add(lblPlaySummary);
-        heroStack.Children.Add(quickMetaRow);
+        heroStack.Children.Add(lblPlaySummary);
 
         Border heroCard = MakeCard(heroStack);
         heroCard.Padding = new Thickness(18, 13, 18, 12);
@@ -4314,12 +4278,12 @@ public class SanLauncherWindow : Window
         row2.Children.Add(colRes);
 
         StackPanel colFsr = new StackPanel();
-        TextBlock lblFsrQuality = MakeFieldLabel("FSR Quality");
-        lblFsrQuality.ToolTip = "Internal render resolution scale for AMD FSR";
+        TextBlock lblFsrQuality = MakeFieldLabel("Upscaler Quality");
+        lblFsrQuality.ToolTip = "Internal render resolution scale for AMD FSR / Intel XeSS";
         colFsr.Children.Add(lblFsrQuality);
         cmbQuickFsr = MakeCombo(BuildFsrQualityChoices());
         cmbQuickFsr.Margin = new Thickness(0, 4, 0, 0);
-        cmbQuickFsr.ToolTip = "Internal render resolution scale for AMD FSR";
+        cmbQuickFsr.ToolTip = "Internal render resolution scale for AMD FSR / Intel XeSS";
         cmbQuickFsr.SelectionChanged += delegate
         {
             if (suppressSync || cmbQuickFsr.SelectedItem == null) return;
@@ -4550,6 +4514,7 @@ public class SanLauncherWindow : Window
         WrapPanel maint = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
         btnSetupWarmup = MakeButton("Warm Up Shaders & Pipelines", "Accent", "AccentFg", 205, 34, 12.5, true);
         btnSetupWarmup.Margin = new Thickness(0, 0, 10, 6);
+        btnSetupWarmup.IsEnabled = !startupDiscoveryPending;
         btnSetupWarmup.Click += delegate { ToggleShaderWarmup(); };
         maint.Children.Add(btnSetupWarmup);
 
@@ -4840,10 +4805,11 @@ public class SanLauncherWindow : Window
         dock.Children.Add(top);
 
         StackPanel footer = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(28, 12, 28, 22) };
-        Button btnPreset = MakeButton("Apply Recommended", "Accent", "AccentFg", 162, 34, 12, true);
-        btnPreset.ToolTip = "Automatically tune settings for your detected GPU, VRAM, and CPU.";
-        btnPreset.Click += delegate { ApplyRecommendedPreset(); };
-        footer.Children.Add(btnPreset);
+        btnSettingsPreset = MakeButton("Apply Recommended", "Accent", "AccentFg", 162, 34, 12, true);
+        btnSettingsPreset.ToolTip = "Automatically tune settings for your detected GPU, VRAM, and CPU.";
+        btnSettingsPreset.IsEnabled = !startupDiscoveryPending;
+        btnSettingsPreset.Click += delegate { ApplyRecommendedPreset(); };
+        footer.Children.Add(btnSettingsPreset);
 
         Button btnResetAll = MakeButton("Reset All F10 to Default", "BgCard", "FgPrimary", 175, 34, 12, false);
         btnResetAll.Margin = new Thickness(10, 0, 0, 0);
@@ -4975,16 +4941,17 @@ public class SanLauncherWindow : Window
                         delegate(bool b) { hwRt = b; SaveLauncherConfig(); RefreshAll(); }));
                     dispCount++;
                 }
-                if (MatchesFilter(filter, "Upscaler FSR 3.1 FSR 4", "upscaler LARP_FSR_VERSION", fsrVersion))
+                if (MatchesFilter(filter, "Upscaler FSR 3.1 FSR 4 Intel XeSS libxess", "upscaler LARP_FSR_VERSION", fsrVersion))
                 {
                     dispCard.Children.Add(MakeTitledComboRow(
                         "Upscaler Backend",
-                        "Select AMD FSR upscaling or disable upscaling (synced with settings.ini).",
+                        "Select AMD FSR or Intel XeSS upscaling, or disable upscaling (synced with settings.ini).",
                         "settings.ini: upscaler",
                         new object[]
                         {
                             new ComboChoice("default", "Default (Auto FSR)"),
                             new ComboChoice("fsr", "AMD FSR"),
+                            new ComboChoice("xess", "Intel XeSS"),
                             new ComboChoice("off", "Off (Title TAA2)")
                         },
                         GetF10Value("upscaler"),
@@ -5231,6 +5198,32 @@ public class SanLauncherWindow : Window
                 }
                 if (inputCount > 0) pnlSettingsContent.Children.Add(MakeCard(inputCard));
 
+                if (MatchesFilter(filter, "How to Use Spotify music desktop app radio wheel skip track", "spotify", ""))
+                {
+                    StackPanel spotifyCard = new StackPanel();
+                    spotifyCard.Children.Add(MakeSectionLabel("HOW TO USE SPOTIFY"));
+                    string[] spotifySteps = new string[]
+                    {
+                        "1. Turn on the Spotify toggle on the Play page before launching.",
+                        "2. Keep the Spotify desktop app open and playing music on your PC.",
+                        "3. Open the in-game radio wheel to switch to Spotify and control tracks (D-pad Left + X/B or Square/Circle skips tracks).",
+                        "4. Turn the Spotify toggle off at any time to revert cleanly to the default in-game radio."
+                    };
+                    for (int sIdx = 0; sIdx < spotifySteps.Length; sIdx++)
+                    {
+                        TextBlock stepTb = new TextBlock
+                        {
+                            Text = spotifySteps[sIdx],
+                            FontSize = 12,
+                            TextWrapping = TextWrapping.Wrap,
+                            Margin = new Thickness(0, sIdx == 0 ? 6 : 4, 0, 0)
+                        };
+                        stepTb.SetResourceReference(TextBlock.ForegroundProperty, "FgSecondary");
+                        spotifyCard.Children.Add(stepTb);
+                    }
+                    pnlSettingsContent.Children.Add(MakeCard(spotifyCard));
+                }
+
                 // ---- Card 3: Appearance ----
                 StackPanel appCard = new StackPanel();
                 appCard.Children.Add(MakeSectionLabel("APPEARANCE"));
@@ -5398,8 +5391,9 @@ public class SanLauncherWindow : Window
                     advInner.Children.Add(advDiv);
 
                     StackPanel advFooter = new StackPanel { Orientation = Orientation.Horizontal };
-                    Button btnResetAdv = MakeButton("Reset Advanced to Recommended", "BgInput", "FgPrimary", 222, 32, 12, false);
+                    btnResetAdv = MakeButton("Reset Advanced to Recommended", "BgInput", "FgPrimary", 222, 32, 12, false);
                     btnResetAdv.ToolTip = "Resets all Advanced Engine Tuning options to safe hardware-aware defaults.";
+                    btnResetAdv.IsEnabled = !startupDiscoveryPending;
                     btnResetAdv.Click += delegate { ResetAdvancedToRecommended(); };
                     advFooter.Children.Add(btnResetAdv);
                     advInner.Children.Add(advFooter);
@@ -5504,7 +5498,7 @@ public class SanLauncherWindow : Window
                         xessWarn.SetResourceReference(Border.BorderBrushProperty, "WarnAmber");
                         TextBlock xessWarnText = new TextBlock
                         {
-                            Text = BuildMissingXessNotice(xFgOk, xEllOk),
+                            Text = BuildMissingXessNotice(false, true, true, xFgOk, xEllOk),
                             FontSize = 11.5,
                             TextWrapping = TextWrapping.Wrap
                         };
@@ -5616,12 +5610,17 @@ public class SanLauncherWindow : Window
             bool fsrUpscalerOk = File.Exists(System.IO.Path.Combine(baseDir, "bin", "fsr", "amd_fidelityfx_upscaler_dx12.dll"));
             bool fsrFgOk = File.Exists(System.IO.Path.Combine(baseDir, "bin", "fsr", "amd_fidelityfx_framegeneration_dx12.dll"));
             bool fsrOk = fsrLoaderOk && fsrUpscalerOk;
+            bool xessSrOk = HasXeSsSrDll();
+            bool xFgOk, xEllOk;
+            bool xessFgOk = HasXeSsFgDlls(out xFgOk, out xEllOk);
             bool sdlOk = File.Exists(System.IO.Path.Combine(baseDir, "bin", "SDL3.dll"));
 
             string fsrDetail;
             bool fsrReady;
             string fsrLabel = GetDetectedFsrLabel(out fsrReady, out fsrDetail);
             string upscalerChoice = GetF10Value("upscaler");
+            bool isXessUpscaler = string.Equals(upscalerChoice, "xess", StringComparison.OrdinalIgnoreCase);
+            bool isOffUpscaler = string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase);
 
             if (btnPlayPrimary != null)
             {
@@ -5684,15 +5683,23 @@ public class SanLauncherWindow : Window
                     "BgPill", "BorderSub", "FgPrimary",
                     detectedGpuName + vramTag));
 
-                string upscalerPillText = string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase)
+                string upscalerPillText = isOffUpscaler
                     ? "Upscaler Off"
-                    : (string.Equals(fsrVersion, "4", StringComparison.OrdinalIgnoreCase) ? "FSR 4"
-                        : (string.Equals(fsrVersion, "3.1", StringComparison.OrdinalIgnoreCase) ? "FSR 3.1"
-                            : (IsRdna4Gpu() && fsrReady && fsrLabel.IndexOf("FSR 4", StringComparison.OrdinalIgnoreCase) >= 0 ? "FSR 4" : "FSR 3.1")));
-                string upscalerBg = string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase) ? "BgPill" : (fsrReady ? "OkSoft" : "WarnSoft");
-                string upscalerFg = string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase) ? "FgMuted" : (fsrReady ? "OkGreen" : "WarnAmber");
-                string upscalerBr = string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase) ? "BorderSub" : (fsrReady ? "OkGreen" : "WarnAmber");
-                pnlPlayStatusPills.Children.Add(MakeStatusPill(upscalerPillText, upscalerBg, upscalerBr, upscalerFg, fsrDetail));
+                    : (isXessUpscaler
+                        ? "Intel XeSS"
+                        : (string.Equals(fsrVersion, "4", StringComparison.OrdinalIgnoreCase) ? "FSR 4"
+                            : (string.Equals(fsrVersion, "3.1", StringComparison.OrdinalIgnoreCase) ? "FSR 3.1"
+                                : (IsRdna4Gpu() && fsrReady && fsrLabel.IndexOf("FSR 4", StringComparison.OrdinalIgnoreCase) >= 0 ? "FSR 4" : "FSR 3.1"))));
+                bool upscalerActiveReady = isXessUpscaler ? xessSrOk : fsrReady;
+                string upscalerBg = isOffUpscaler ? "BgPill" : (upscalerActiveReady ? "OkSoft" : "WarnSoft");
+                string upscalerFg = isOffUpscaler ? "FgMuted" : (upscalerActiveReady ? "OkGreen" : "WarnAmber");
+                string upscalerBr = isOffUpscaler ? "BorderSub" : (upscalerActiveReady ? "OkGreen" : "WarnAmber");
+                string upscalerTip = isXessUpscaler
+                    ? (xessSrOk
+                        ? "Intel XeSS 3.0.2 Super Resolution ready (bin\\xess\\libxess.dll)."
+                        : "Intel XeSS Super Resolution selected, but bin\\xess\\libxess.dll is missing.")
+                    : fsrDetail;
+                pnlPlayStatusPills.Children.Add(MakeStatusPill(upscalerPillText, upscalerBg, upscalerBr, upscalerFg, upscalerTip));
 
                 string rebarPrefix = (IsAmdGpu() || detectedVendorId == 0) ? "SAM" : "ReBAR";
                 string rebarPillText = detectedReBarState == "on"
@@ -5781,10 +5788,11 @@ public class SanLauncherWindow : Window
             SelectComboValue(cmbQuickFrameGen, quickFgChoice);
             if (cardPlayXessNotice != null && lblPlayXessNoticeText != null)
             {
-                bool xFgOk, xEllOk;
-                if (string.Equals(quickFgChoice, "xess", StringComparison.OrdinalIgnoreCase) && !HasXeSsFgDlls(out xFgOk, out xEllOk))
+                bool needXessSr = isXessUpscaler && !xessSrOk;
+                bool needXessFg = string.Equals(quickFgChoice, "xess", StringComparison.OrdinalIgnoreCase) && !xessFgOk;
+                if (needXessSr || needXessFg)
                 {
-                    lblPlayXessNoticeText.Text = BuildMissingXessNotice(xFgOk, xEllOk);
+                    lblPlayXessNoticeText.Text = BuildMissingXessNotice(isXessUpscaler, string.Equals(quickFgChoice, "xess", StringComparison.OrdinalIgnoreCase), xessSrOk, xFgOk, xEllOk);
                     if (btnPlayDownloadXess != null)
                     {
                         btnPlayDownloadXess.IsEnabled = !xessDownloadRunning;
@@ -5800,10 +5808,22 @@ public class SanLauncherWindow : Window
             SelectComboValue(cmbQuickFps, fpsCap);
             SelectComboValue(cmbSetupThreads, preloadThreads);
 
+            if (btnPlayPreset != null)
+                btnPlayPreset.IsEnabled = !startupDiscoveryPending;
+            if (btnSettingsPreset != null)
+                btnSettingsPreset.IsEnabled = !startupDiscoveryPending;
+            if (btnResetAdv != null)
+                btnResetAdv.IsEnabled = !startupDiscoveryPending;
             if (btnPlayWarmup != null)
+            {
+                btnPlayWarmup.IsEnabled = !startupDiscoveryPending;
                 btnPlayWarmup.Content = warmupRunning ? "Cancel Warmup" : "Shader Warmup";
+            }
             if (btnSetupWarmup != null)
+            {
+                btnSetupWarmup.IsEnabled = !startupDiscoveryPending;
                 btnSetupWarmup.Content = warmupRunning ? "Cancel Warmup" : "Warm Up Shaders & Pipelines";
+            }
 
             foreach (KeyValuePair<string, ComboBox> kv in f10Combos)
             {
@@ -5819,9 +5839,9 @@ public class SanLauncherWindow : Window
             int outW, outH;
             GetEffectiveOutputResolution(out outW, out outH);
             string fsrRaw = GetF10Value("upscaler_mode");
-            string fsrDisplay = string.Equals(GetF10Value("upscaler"), "off", StringComparison.OrdinalIgnoreCase)
+            string fsrDisplay = isOffUpscaler
                 ? "Upscaler Off"
-                : (fsrLabel + ": " + FormatFsrChoiceLabel(fsrRaw, outW, outH));
+                : ((isXessUpscaler ? "XeSS" : fsrLabel) + ": " + FormatFsrChoiceLabel(fsrRaw, outW, outH));
             string fpsShow = (fpsCap == "Default (F10)") ? ("F10 (" + GetF10Value("frame_rate") + ")") : (fpsCap + " FPS");
             if (lblPlaySummary != null)
             {
@@ -5830,7 +5850,7 @@ public class SanLauncherWindow : Window
                     + "  \u2022  " + (resShow == "default" ? ("Auto (" + outW + "x" + outH + ")") : resShow)
                     + "  \u2022  " + fsrDisplay
                     + "  \u2022  " + (hwRt ? "RT On" : "RT Off")
-                    + (evenPacing ? "  \u2022  Even Pacing" : "");
+                    + "  \u2022  Even Frame Pacing: " + (evenPacing ? "On" : "Off");
                 lblPlaySummary.Text = summaryLine;
                 lblPlaySummary.ToolTip = summaryLine;
             }
@@ -5866,6 +5886,8 @@ public class SanLauncherWindow : Window
                 AddCheckRow("Optimized HLSL Shaders (bin\\shader-replace\\*.dxil)", shadersOk, true);
                 AddCheckRow("AMD FidelityFX Upscaler (" + fsrLabel + ")", fsrOk, false);
                 AddCheckRow("AMD FSR Frame Generation (bin\\fsr\\amd_fidelityfx_framegeneration_dx12.dll)", fsrFgOk, false);
+                AddCheckRow("Intel XeSS Super Resolution (bin\\xess\\libxess.dll)", xessSrOk, false);
+                AddCheckRow("Intel XeSS Frame Generation (bin\\xess\\libxess_fg.dll + libxell.dll)", xessFgOk, false);
                 AddCheckRow("SDL3 Controller Support (bin\\SDL3.dll)", sdlOk, false);
                 AddInfoRow(
                     detectedReBarState == "on" ? "[OK]" : (detectedReBarState == "off" ? "[TIP]" : "[INFO]"),
@@ -5884,8 +5906,6 @@ public class SanLauncherWindow : Window
 
             if (chkAutoUpdates != null)
                 chkAutoUpdates.IsChecked = autoCheckUpdates;
-            if (chkPlaySkipIntro != null)
-                chkPlaySkipIntro.IsChecked = skipIntro;
             if (chkPlayViseMenu != null)
                 chkPlayViseMenu.IsChecked = viseModMenu;
             if (chkPlaySpotifyRadio != null)
@@ -5950,6 +5970,7 @@ public class SanLauncherWindow : Window
 
     private void ApplyRecommendedPreset()
     {
+        if (startupDiscoveryPending) return;
         bool vramKnown = (detectedVramMb > 0);
         bool vram8Gb = (vramKnown && detectedVramMb <= 9216);
         bool vram10To12Gb = (vramKnown && detectedVramMb > 9216 && detectedVramMb <= 13312);
@@ -6059,6 +6080,7 @@ public class SanLauncherWindow : Window
 
     private void ResetAdvancedToRecommended()
     {
+        if (startupDiscoveryPending) return;
         bool vram8Gb = (detectedVramMb > 0 && detectedVramMb <= 9216);
         bool vram10To12Gb = (detectedVramMb > 9216 && detectedVramMb <= 13312);
         bool lowCores = (Environment.ProcessorCount <= 6);
@@ -6983,6 +7005,7 @@ public class SanLauncherWindow : Window
     // ==================== SHADER & PIPELINE WARMUP WITH SMOOTHED ETA ====================
     private void ToggleShaderWarmup()
     {
+        if (startupDiscoveryPending) return;
         if (updateInstallRunning)
         {
             SetStatusText(lblPlayFeedback, "An update is currently being installed. Please wait until it finishes.", "WarnAmber");
@@ -7461,6 +7484,14 @@ public class SanLauncherWindow : Window
     }
 
     // ==================== LAUNCH GAME ====================
+    private bool HasXeSsSrDll()
+    {
+        string binDir = System.IO.Path.Combine(baseDir, "bin");
+        string xessDir = System.IO.Path.Combine(binDir, "xess");
+        return File.Exists(System.IO.Path.Combine(xessDir, "libxess.dll"))
+            || File.Exists(System.IO.Path.Combine(binDir, "libxess.dll"));
+    }
+
     private bool HasXeSsFgDlls(out bool hasFgDll, out bool hasXellDll)
     {
         string binDir = System.IO.Path.Combine(baseDir, "bin");
@@ -7472,13 +7503,16 @@ public class SanLauncherWindow : Window
         return hasFgDll && hasXellDll;
     }
 
-    private static string BuildMissingXessNotice(bool hasFgDll, bool hasXellDll)
+    private static string BuildMissingXessNotice(bool needSr, bool needFg, bool hasSrDll, bool hasFgDll, bool hasXellDll)
     {
-        if (!hasFgDll && !hasXellDll)
-            return "XeSS FG DLLs missing \u2014 place libxess_fg.dll and libxell.dll in bin\\xess\\ to enable XeSS Frame Generation.";
-        if (!hasFgDll)
-            return "XeSS FG DLL missing \u2014 place libxess_fg.dll (alongside libxell.dll) in bin\\xess\\ to enable XeSS Frame Generation.";
-        return "XeSS Latency DLL missing \u2014 place libxell.dll (alongside libxess_fg.dll) in bin\\xess\\ to enable XeSS Frame Generation.";
+        List<string> missing = new List<string>();
+        if (needSr && !hasSrDll) missing.Add("libxess.dll");
+        if (needFg && !hasFgDll) missing.Add("libxess_fg.dll");
+        if (needFg && !hasXellDll) missing.Add("libxell.dll");
+        if (missing.Count == 0) return "";
+        string targetDesc = needSr && needFg ? "Intel XeSS Upscaler & FG"
+            : (needSr ? "Intel XeSS Super Resolution" : "XeSS Frame Generation");
+        return "XeSS DLLs missing \u2014 place " + string.Join(", ", missing.ToArray()) + " in bin\\xess\\ to enable " + targetDesc + ".";
     }
 
     private async Task<Tuple<bool, string>> DownloadXessDllsAsync(string targetBaseDir)
@@ -7504,6 +7538,7 @@ public class SanLauncherWindow : Window
 
             string[,] files = new string[,]
             {
+                { "https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxess.dll", "libxess.dll" },
                 { "https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxess_fg.dll", "libxess_fg.dll" },
                 { "https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxell.dll", "libxell.dll" }
             };
@@ -7564,7 +7599,7 @@ public class SanLauncherWindow : Window
             btnPlayDownloadXess.IsEnabled = false;
             btnPlayDownloadXess.Content = "Downloading...";
         }
-        SetStatusText(lblPlayFeedback, "Downloading Intel XeSS v3.0.2 FG DLLs into bin\\xess\\...", "FgSecondary");
+        SetStatusText(lblPlayFeedback, "Downloading Intel XeSS v3.0.2 DLLs into bin\\xess\\...", "FgSecondary");
 
         Tuple<bool, string> res = await DownloadXessDllsAsync(baseDir);
 
@@ -7574,28 +7609,34 @@ public class SanLauncherWindow : Window
             btnPlayDownloadXess.Content = "Download XeSS";
         }
 
+        bool hasSr = HasXeSsSrDll();
         bool xFgOk, xEllOk;
-        bool hasBoth = HasXeSsFgDlls(out xFgOk, out xEllOk);
+        bool hasFg = HasXeSsFgDlls(out xFgOk, out xEllOk);
+        bool needSr = string.Equals(GetF10Value("upscaler"), "xess", StringComparison.OrdinalIgnoreCase);
+        bool needFg = string.Equals(GetQuickFrameGenChoice(), "xess", StringComparison.OrdinalIgnoreCase);
+        bool neededOk = (!needSr || hasSr) && (!needFg || hasFg);
         if (cardPlayXessNotice != null && lblPlayXessNoticeText != null)
         {
-            if (hasBoth || !string.Equals(GetQuickFrameGenChoice(), "xess", StringComparison.OrdinalIgnoreCase))
+            if (neededOk)
             {
                 cardPlayXessNotice.Visibility = Visibility.Collapsed;
             }
             else
             {
-                lblPlayXessNoticeText.Text = BuildMissingXessNotice(xFgOk, xEllOk);
+                lblPlayXessNoticeText.Text = BuildMissingXessNotice(needSr, needFg, hasSr, xFgOk, xEllOk);
                 cardPlayXessNotice.Visibility = Visibility.Visible;
             }
         }
 
-        if (res.Item1 && hasBoth)
+        if (res.Item1 && hasSr && hasFg)
         {
-            SetStatusText(lblPlayFeedback, "Intel XeSS v3.0.2 FG DLLs installed to bin\\xess\\.", "OkGreen");
+            SetStatusText(lblPlayFeedback, "Intel XeSS v3.0.2 DLLs installed to bin\\xess\\.", "OkGreen");
+            RefreshAll();
             if (launchAfter) LaunchGame();
         }
         else
         {
+            RefreshAll();
             string err = string.IsNullOrEmpty(res.Item2) ? "DLL verification failed." : res.Item2;
             SetStatusText(lblPlayFeedback, "XeSS download failed: " + err, "WarnAmber");
             if (launchAfter)
@@ -7608,7 +7649,7 @@ public class SanLauncherWindow : Window
         int choice = 0;
         Window dlg = new Window
         {
-            Title = "XeSS FG DLLs Missing",
+            Title = "XeSS DLLs Missing",
             Owner = this,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             ResizeMode = ResizeMode.NoResize,
@@ -7624,7 +7665,7 @@ public class SanLauncherWindow : Window
         StackPanel root = new StackPanel { Margin = new Thickness(20, 18, 20, 18) };
         TextBlock body = new TextBlock
         {
-            Text = noticeText + "\n\nDownload Intel XeSS v3.0.2 DLLs (libxess_fg.dll and libxell.dll) into bin\\xess\\ now?",
+            Text = noticeText + "\n\nDownload Intel XeSS v3.0.2 DLLs (libxess.dll, libxess_fg.dll, and libxell.dll) into bin\\xess\\ now?",
             TextWrapping = TextWrapping.Wrap,
             FontSize = 12.5,
             Margin = new Thickness(0, 0, 0, 16)
@@ -7917,10 +7958,14 @@ public class SanLauncherWindow : Window
         if (!CheckPagefilePreflight())
             return;
 
+        bool needSr = string.Equals(GetF10Value("upscaler"), "xess", StringComparison.OrdinalIgnoreCase);
+        bool needFg = string.Equals(GetQuickFrameGenChoice(), "xess", StringComparison.OrdinalIgnoreCase);
+        bool xSrOk = HasXeSsSrDll();
         bool xFgOk, xEllOk;
-        if (string.Equals(GetQuickFrameGenChoice(), "xess", StringComparison.OrdinalIgnoreCase) && !HasXeSsFgDlls(out xFgOk, out xEllOk))
+        bool xFgBothOk = HasXeSsFgDlls(out xFgOk, out xEllOk);
+        if ((needSr && !xSrOk) || (needFg && !xFgBothOk))
         {
-            int xessChoice = PromptMissingXessOnPlay(BuildMissingXessNotice(xFgOk, xEllOk));
+            int xessChoice = PromptMissingXessOnPlay(BuildMissingXessNotice(needSr, needFg, xSrOk, xFgOk, xEllOk));
             if (xessChoice == 1)
             {
                 Dispatcher.BeginInvoke(new Action(async delegate { await RunXessDownloadFromUiAsync(true); }));
@@ -8105,7 +8150,7 @@ public class SanLauncherWindow : Window
         if (!psi.EnvironmentVariables.ContainsKey("LARP_SWAP_BUFFERS"))
             psi.EnvironmentVariables["LARP_SWAP_BUFFERS"] = constrainedMem ? "2" : "3";
         if (!psi.EnvironmentVariables.ContainsKey("LARP_SUBRENDER_WORKERS"))
-            psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = constrainedMem ? "3" : "6";
+            psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = constrainedMem ? "5" : "6";
         if (string.Equals(dynamicVram, "On", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_DYNAMIC_VRAM"] = "1";
         else if (string.Equals(dynamicVram, "Off", StringComparison.OrdinalIgnoreCase))
@@ -9611,7 +9656,7 @@ public class SanLauncherWindow : Window
         {
             bool xFgOk, xEllOk;
             if (!HasXeSsFgDlls(out xFgOk, out xEllOk))
-                SetStatusText(lblPlayFeedback, BuildMissingXessNotice(xFgOk, xEllOk), "WarnAmber");
+                SetStatusText(lblPlayFeedback, BuildMissingXessNotice(false, true, true, xFgOk, xEllOk), "WarnAmber");
         }
     }
 
@@ -9687,14 +9732,23 @@ public class SanLauncherWindow : Window
             SaveLauncherConfig();
         }
         SaveSettingsIni();
-        if (string.Equals(key, "frame_generator", StringComparison.OrdinalIgnoreCase) && activeTab == "Settings")
+        if ((string.Equals(key, "frame_generator", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(key, "upscaler", StringComparison.OrdinalIgnoreCase))
+            && activeTab == "Settings")
             ShowSettingsCategory(activeSettingsGroup);
         RefreshAll();
-        if (string.Equals(key, "frame_generator", StringComparison.OrdinalIgnoreCase) && string.Equals(val, "xess", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(key, "upscaler", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(val, "xess", StringComparison.OrdinalIgnoreCase)
+            && !HasXeSsSrDll())
+        {
+            SetStatusText(lblPlayFeedback, BuildMissingXessNotice(true, false, false, true, true), "WarnAmber");
+        }
+        if (string.Equals(key, "frame_generator", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(val, "xess", StringComparison.OrdinalIgnoreCase))
         {
             bool xFgOk, xEllOk;
             if (!HasXeSsFgDlls(out xFgOk, out xEllOk))
-                SetStatusText(lblPlayFeedback, BuildMissingXessNotice(xFgOk, xEllOk), "WarnAmber");
+                SetStatusText(lblPlayFeedback, BuildMissingXessNotice(false, true, true, xFgOk, xEllOk), "WarnAmber");
         }
     }
 
@@ -9861,6 +9915,7 @@ public class SanLauncherWindow : Window
         {
             if (rawVal == "0") return "off";
             if (rawVal == "2") return "fsr";
+            if (rawVal == "3") return "xess";
         }
         if (opt.Key == "frame_generator")
         {

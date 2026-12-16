@@ -6,12 +6,14 @@
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use super::{Pick, QUEUED, State, file, save, state};
+use crate::modules::gameinput::{KeyState, mnk};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -25,6 +27,13 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// Not the menu's: F8 switches the `first_person` option, menu open or not.
 pub const FIRST_PERSON: u32 = 0x200;
+/// On `[Controls]`: Del resets the selected row to its default binding.
+pub const RESET_KEY: u32 = 0x400;
+/// On `[Controls]`: Backspace clears the selected row's binding.
+pub const CLEAR_KEY: u32 = 0x800;
+
+static CAPTURING: AtomicBool = AtomicBool::new(false);
+
 /// Queued mouse actions from `WndProc` while the F10 menu is open, drained on
 /// the input poll thread under `settings::state()` so `WndProc` never blocks on
 /// menu locks.
@@ -33,6 +42,7 @@ enum MouseEvent {
     LeftClick(f32, f32),
     RightClick,
     Wheel(i16),
+    CaptureMouse(u8),
 }
 
 static MOUSE_EVENTS: Mutex<Vec<MouseEvent>> = Mutex::new(Vec::new());
@@ -65,6 +75,20 @@ pub fn on_mouse_wheel(delta: i16) {
     }
 }
 
+/// Whether the F10 `[Controls]` page is currently waiting for a key or mouse bind.
+pub fn is_capturing() -> bool {
+    CAPTURING.load(Ordering::Relaxed)
+}
+
+/// Queues a captured mouse button or wheel virtual key (`Mouse1..Mouse5`, `WheelUp/Down`)
+/// while `[Controls]` keybind capture is active.
+pub fn on_capture_mouse(vk: u8) {
+    let mut q = MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() < 32 {
+        q.push(MouseEvent::CaptureMouse(vk));
+    }
+}
+
 fn clear_mouse_queue() {
     MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
@@ -78,7 +102,7 @@ fn invalidate_mouse_layout() {
 /// Whether the menu is currently inside a sub-view/dialog where right-click
 /// should step back without dismissing the top-level F10 overlay.
 fn in_subview(s: &State) -> bool {
-    s.menu.edit.is_some()
+    s.menu.edit.is_some() || s.menu.capturing.is_some()
 }
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
@@ -105,11 +129,15 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
+    cursor: [usize; 3],
+    top: [usize; 3],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
+    /// Row index in `mnk::CONTROL_BINDS` while capturing a new key/mouse bind.
+    capturing: Option<usize>,
+    /// Virtual keys already held when capture started (ignored until released).
+    capture_prev_vks: Vec<u8>,
     /// What was held at the last poll.
     held: u32,
     /// The direction repeating and when it repeats next.
@@ -122,7 +150,33 @@ pub(super) struct Menu {
     wheel_rem: i32,
 }
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+const PAGES: [Page; 3] = [Page::Picture, Page::Controls, Page::Untested];
+
+fn controls_list_len() -> usize {
+    mnk::CONTROL_BINDS.len() + 1
+}
+
+fn cancel_capture(s: &mut State) {
+    s.menu.capturing = None;
+    s.menu.capture_prev_vks.clear();
+    CAPTURING.store(false, Ordering::Relaxed);
+}
+
+fn apply_captured_vk(s: &mut State, row: usize, vk: u8) {
+    if matches!(vk, 0x79 | 0x1B) {
+        s.menu.note = Some("F10 and Esc are reserved for menu navigation.".to_owned());
+        cancel_capture(s);
+        return;
+    }
+    if mnk::set_control_primary(row, vk) {
+        s.menu.note = Some(format!(
+            "{}: {} (saved to controls.ini).",
+            mnk::CONTROL_BINDS[row].label,
+            mnk::control_display(row)
+        ));
+    }
+    cancel_capture(s);
+}
 
 /// The options of page `page`, by index into the state's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
@@ -149,6 +203,12 @@ pub fn is_open() -> bool {
 /// and whether anything at all is pressed. True if the title is to get no
 /// input from this poll.
 pub fn input(held: u32, anything: bool) -> bool {
+    input_with_keys(held, &[], anything)
+}
+
+/// Like [`input`], with raw keyboard `KeyState`s so `[Controls]` can capture
+/// arbitrary newly pressed keys while open.
+pub(crate) fn input_with_keys(held: u32, keys: &[KeyState], anything: bool) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
@@ -184,6 +244,35 @@ pub fn input(held: u32, anything: bool) -> bool {
         s.menu.swallow = false;
         return false;
     }
+    if let Some(capture_row) = s.menu.capturing {
+        let mut dirty = false;
+        if pressed & BACK != 0 {
+            cancel_capture(s);
+            s.menu.note = Some("Rebind cancelled.".to_owned());
+            invalidate_mouse_layout();
+            dirty = true;
+        } else {
+            s.menu
+                .capture_prev_vks
+                .retain(|prev| keys.iter().any(|k| k.virtual_key == *prev));
+            if let Some(new_key) = keys
+                .iter()
+                .map(|k| k.virtual_key)
+                .find(|vk| !s.menu.capture_prev_vks.contains(vk))
+            {
+                apply_captured_vk(s, capture_row, new_key);
+                invalidate_mouse_layout();
+                dirty = true;
+            }
+        }
+        if s.menu.open && drain_mouse(s) {
+            dirty = true;
+        }
+        if dirty && s.menu.open {
+            show(s);
+        }
+        return true;
+    }
     let now = Instant::now();
     let mut act = pressed;
     match s.menu.repeat {
@@ -199,6 +288,7 @@ pub fn input(held: u32, anything: bool) -> bool {
         _ => {}
     }
     let mut dirty = false;
+    let was_capturing = s.menu.capturing.is_some();
     if act != 0 {
         act_on(s, act);
         invalidate_mouse_layout();
@@ -206,6 +296,9 @@ pub fn input(held: u32, anything: bool) -> bool {
     }
     if s.menu.open && drain_mouse(s) {
         dirty = true;
+    }
+    if !was_capturing && s.menu.capturing.is_some() {
+        s.menu.capture_prev_vks = keys.iter().map(|k| k.virtual_key).collect();
     }
     if dirty && s.menu.open {
         show(s);
@@ -224,22 +317,36 @@ fn drain_mouse(s: &mut State) -> bool {
             break;
         }
         match ev {
+            MouseEvent::CaptureMouse(vk) => {
+                if let Some(row) = s.menu.capturing {
+                    apply_captured_vk(s, row, vk);
+                    invalidate_mouse_layout();
+                    changed = true;
+                }
+            }
             MouseEvent::LeftClick(nx, ny) => {
-                if classic_mouse_click(s, nx, ny) {
+                if s.menu.capturing.is_none() && classic_mouse_click(s, nx, ny) {
                     invalidate_mouse_layout();
                     changed = true;
                 }
             }
             MouseEvent::RightClick => {
-                // Cancel open inline edits, but do not dismiss the entire F10
-                // overlay on an accidental top-page right click.
-                if in_subview(s) {
+                if let Some(row) = s.menu.capturing {
+                    apply_captured_vk(s, row, 0x02);
+                    invalidate_mouse_layout();
+                    changed = true;
+                } else if in_subview(s) {
+                    // Cancel open inline edits, but do not dismiss the entire F10
+                    // overlay on an accidental top-page right click.
                     act_on(s, BACK);
                     invalidate_mouse_layout();
                     changed = true;
                 }
             }
             MouseEvent::Wheel(delta) => {
+                if s.menu.capturing.is_some() {
+                    continue;
+                }
                 s.menu.wheel_rem = s.menu.wheel_rem.saturating_add(i32::from(delta));
                 let mut steps = 0i32;
                 while s.menu.wheel_rem >= 120 {
@@ -288,10 +395,17 @@ fn classic_hit_row_col(nx: f32, ny: f32) -> Option<(usize, i32)> {
 }
 
 fn classic_list_len(s: &State, page: usize) -> usize {
-    on_page(s, page).len()
+    if PAGES[page] == Page::Controls {
+        controls_list_len()
+    } else {
+        on_page(s, page).len()
+    }
 }
 
 fn classic_mouse_click(s: &mut State, nx: f32, ny: f32) -> bool {
+    if s.menu.capturing.is_some() {
+        return false;
+    }
     let Some((row_idx, col)) = classic_hit_row_col(nx, ny) else {
         return false;
     };
@@ -302,6 +416,7 @@ fn classic_mouse_click(s: &mut State, nx: f32, ny: f32) -> bool {
                 if s.menu.page != i || s.menu.edit.is_some() {
                     s.menu.page = i;
                     s.menu.edit = None;
+                    cancel_capture(s);
                     s.menu.note = None;
                     return true;
                 }
@@ -351,6 +466,7 @@ fn close(s: &mut State) {
     clear_mouse_queue();
     invalidate_mouse_layout();
     s.menu.edit = None;
+    cancel_capture(s);
     s.menu.repeat = None;
     s.menu.note = None;
     s.menu.swallow = true;
@@ -359,10 +475,53 @@ fn close(s: &mut State) {
 
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
+    s.menu.note = None;
+    if PAGES[page] == Page::Controls {
+        let len = controls_list_len();
+        let at = s.menu.cursor[page].min(len.saturating_sub(1));
+        if act & UP != 0 {
+            s.menu.cursor[page] = (at + len - 1) % len;
+        } else if act & DOWN != 0 {
+            s.menu.cursor[page] = (at + 1) % len;
+        } else if act & (LEFT | PREV_PAGE) != 0 {
+            s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+        } else if act & (RIGHT | NEXT_PAGE) != 0 {
+            s.menu.page = (page + 1) % PAGES.len();
+        } else if act & CONFIRM != 0 {
+            if at < mnk::CONTROL_BINDS.len() {
+                s.menu.capturing = Some(at);
+                CAPTURING.store(true, Ordering::Relaxed);
+            } else {
+                mnk::reset_all_controls();
+                s.menu.note = Some("All controls reset to defaults (controls.ini).".to_owned());
+            }
+        } else if act & RESET_KEY != 0 && at < mnk::CONTROL_BINDS.len() {
+            mnk::reset_control_default(at);
+            s.menu.note = Some(format!(
+                "{}: reset to {} (controls.ini).",
+                mnk::CONTROL_BINDS[at].label,
+                mnk::control_display(at)
+            ));
+        } else if act & CLEAR_KEY != 0 && at < mnk::CONTROL_BINDS.len() {
+            mnk::clear_control(at);
+            s.menu.note = Some(format!("{}: cleared (controls.ini).", mnk::CONTROL_BINDS[at].label));
+        } else if act & BACK != 0 {
+            close(s);
+            return;
+        }
+        let page = s.menu.page;
+        let at = s.menu.cursor[page];
+        let top = &mut s.menu.top[page];
+        if at < *top {
+            *top = at;
+        } else if at >= *top + VISIBLE {
+            *top = at + 1 - VISIBLE;
+        }
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
-    s.menu.note = None;
     if let Some(e) = s.menu.edit {
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
@@ -579,9 +738,10 @@ fn setting_about(def: &larp_game::settings::Setting) -> &str {
 }
 
 /// The classic panel's tab names.
-fn classic_tab_names() -> [&'static str; 2] {
+fn classic_tab_names() -> [&'static str; 3] {
     [
         larp_core::i18n::text("menu.page.picture"),
+        larp_core::i18n::text("menu.page.controls"),
         larp_core::i18n::text("menu.page.untested"),
     ]
 }
@@ -607,8 +767,10 @@ fn classic_tab_columns() -> Vec<(u16, u16)> {
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &State) {
     let page = s.menu.page;
-    let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    let is_controls = PAGES[page] == Page::Controls;
+    let list = if is_controls { Vec::new() } else { on_page(s, page) };
+    let list_len = if is_controls { controls_list_len() } else { list.len() };
+    let at = s.menu.cursor[page].min(list_len.saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
@@ -626,9 +788,10 @@ fn show(s: &State) {
     rows.push(row(Band::Title, title));
     let about_page = match PAGES[page] {
         Page::Picture => larp_core::i18n::text("menu.page_about.picture"),
+        Page::Controls => larp_core::i18n::text("menu.page_about.controls"),
         Page::Untested => larp_core::i18n::text("menu.page_about.untested"),
     };
-    let count = format!("{}/{}", at + 1, list.len());
+    let count = format!("{}/{}", at + 1, list_len);
     let count_col = (COLUMNS - 2).saturating_sub(larp_core::i18n::display_width(&count) as u16);
     let about_room = usize::from(count_col).saturating_sub(2);
     rows.push(row(
@@ -639,10 +802,10 @@ fn show(s: &State) {
         ],
     ));
     rows.push(rule());
-    let has_scroll = list.len() > VISIBLE;
+    let has_scroll = list_len > VISIBLE;
     let (thumb_start, thumb_len) = if has_scroll {
-        let len = ((VISIBLE * VISIBLE) / list.len()).max(1).min(VISIBLE);
-        let max_top = list.len().saturating_sub(VISIBLE).max(1);
+        let len = ((VISIBLE * VISIBLE) / list_len).max(1).min(VISIBLE);
+        let max_top = list_len.saturating_sub(VISIBLE).max(1);
         let start = (top * (VISIBLE - len) + max_top / 2) / max_top;
         (start, len)
     } else {
@@ -650,6 +813,46 @@ fn show(s: &State) {
     };
     for slot in 0..VISIBLE {
         let scroll_thumb = has_scroll && slot >= thumb_start && slot < thumb_start + thumb_len;
+        if is_controls {
+            let idx = top + slot;
+            if idx >= list_len {
+                rows.push(row(Band::Plain, Vec::new()));
+                continue;
+            }
+            let selected = idx == at;
+            let capturing = selected && s.menu.capturing == Some(idx);
+            let label_tone = if selected { Tone::Heading } else { Tone::Text };
+            let mut spans = Vec::with_capacity(4);
+            if selected {
+                spans.push(span(0, ">", Tone::Rgb(overlay::ACCENT)));
+            }
+            if let Some(def) = mnk::CONTROL_BINDS.get(idx) {
+                spans.push(span(LABEL_AT, fit_ellipsis(def.label, LABEL_W), label_tone));
+                if capturing {
+                    spans.push(span(VALUE_AT, fit_ellipsis("< Press key/mouse >", VALUE_W), Tone::Heading));
+                    spans.push(span(WHEN_AT, fit_ellipsis("Esc cancel", WHEN_W), Tone::Later));
+                } else {
+                    spans.push(span(VALUE_AT, fit_ellipsis(&mnk::control_display(idx), VALUE_W), Tone::Value));
+                    spans.push(span(WHEN_AT, fit_ellipsis(larp_core::i18n::text("menu.when.now"), WHEN_W), Tone::Now));
+                }
+            } else {
+                spans.push(span(LABEL_AT, fit_ellipsis("Reset all to defaults", LABEL_W), label_tone));
+                spans.push(span(VALUE_AT, fit_ellipsis("Press Enter", VALUE_W), Tone::Value));
+                spans.push(span(WHEN_AT, fit_ellipsis(larp_core::i18n::text("menu.when.now"), WHEN_W), Tone::Now));
+            }
+            rows.push(row(
+                Band::Option {
+                    selected,
+                    editing: capturing,
+                    val_col: VALUE_AT,
+                    val_end: WHEN_AT - 1,
+                    scroll_track: has_scroll,
+                    scroll_thumb,
+                },
+                spans,
+            ));
+            continue;
+        }
         let Some(&o) = list.get(top + slot) else {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
@@ -705,44 +908,71 @@ fn show(s: &State) {
         ));
     }
     rows.push(rule());
-    let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(setting_about(o.def), (COLUMNS - 2) as usize));
+    let (about_text, effect_str, effect_tone, state_line, show_no_hooks) = if is_controls {
+        let about = if let Some(def) = mnk::CONTROL_BINDS.get(at) {
+            format!(
+                "controls.ini: {} (default: {}). Enter rebinds primary key, Del resets row, Backspace clears.",
+                def.ini_key,
+                mnk::control_default_display(at)
+            )
+        } else {
+            "Restores all 21 keyboard & mouse bindings in controls.ini to default values immediately.".to_owned()
+        };
+        (
+            about,
+            "Takes effect at once (controls.ini + live prompt icons).".to_owned(),
+            Tone::Now,
+            String::new(),
+            false,
+        )
+    } else {
+        let selected = list.get(at).map(|&o| &s.opts[o]);
+        let about = selected.map_or_else(String::new, |o| setting_about(o.def).to_owned());
+        let (effect, effect_tone, state_line) = match selected {
+            Some(o) => match (&o.env, o.def.env) {
+                (Some((text, _)), Some(var)) => (
+                    larp_core::i18n::format("menu.effect.env", &[&var, text]),
+                    Tone::Rgb(overlay::ROSE_SOFT),
+                    String::new(),
+                ),
+                _ => {
+                    let when = o.when(s.live);
+                    let tone = if matches!(when, When::Now | When::Reset) {
+                        Tone::Now
+                    } else {
+                        Tone::Later
+                    };
+                    let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
+                        larp_core::i18n::format("menu.status.this_run", &[&o.display_text(o.running)])
+                    } else {
+                        super::ours_status(o.def.target)
+                    };
+                    (file::when_localized(when), tone, running)
+                }
+            },
+            None => (String::new(), Tone::Dim, String::new()),
+        };
+        let no_hooks = s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block());
+        (about, effect, effect_tone, state_line, no_hooks)
+    };
+    let mut about = wrap(&about_text, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Card, vec![span(1, line, Tone::Text)]));
     }
-    let (effect, effect_tone, state_line) = match selected {
-        Some(o) => match (&o.env, o.def.env) {
-            (Some((text, _)), Some(var)) => (
-                larp_core::i18n::format("menu.effect.env", &[&var, text]),
-                Tone::Rgb(overlay::ROSE_SOFT),
-                String::new(),
-            ),
-            _ => {
-                let when = o.when(s.live);
-                let tone = if matches!(when, When::Now | When::Reset) {
-                    Tone::Now
-                } else {
-                    Tone::Later
-                };
-                let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
-                    larp_core::i18n::format("menu.status.this_run", &[&o.display_text(o.running)])
-                } else {
-                    super::ours_status(o.def.target)
-                };
-                (file::when_localized(when), tone, running)
-            }
-        },
-        None => (String::new(), Tone::Dim, String::new()),
-    };
-    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
+    let mut effect = wrap(&effect_str, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
     for line in effect.into_iter().take(EFFECT_ROWS) {
         rows.push(row(Band::Card, vec![span(1, line, effect_tone)]));
     }
     let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Card, vec![span(1, line, Tone::Rgb(overlay::ROSE_SOFT))]));
-    if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
+    let note_tone = if is_controls && s.menu.note.is_some() {
+        Tone::Rgb(overlay::ACCENT_HOV)
+    } else {
+        Tone::Rgb(overlay::ROSE_SOFT)
+    };
+    rows.push(row(Band::Card, vec![span(1, line, note_tone)]));
+    if show_no_hooks {
         let last = rows.len() - 1;
         rows[last] = row(
             Band::Card,
@@ -754,7 +984,11 @@ fn show(s: &State) {
         );
     }
     rows.push(rule());
-    let hints = if s.menu.edit.is_some() {
+    let hints = if s.menu.capturing.is_some() {
+        larp_core::i18n::text("menu.hints.controls_capture")
+    } else if is_controls {
+        larp_core::i18n::text("menu.hints.controls")
+    } else if s.menu.edit.is_some() {
         larp_core::i18n::text("menu.hints.edit")
     } else {
         larp_core::i18n::text("menu.hints.browse")

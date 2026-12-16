@@ -39,12 +39,13 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
     if LOG.set(file).is_ok() {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            print(info);
+            larp_core::logging::flush();
             append_to_log(&format!(
                 "larp: panic on thread {:?}: {info}\n{}",
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
             ));
+            print(info);
         }));
     }
 }
@@ -52,10 +53,10 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
-{}", title_output());
-    eprint!("{text}");
+    larp_core::logging::flush();
+    let text = format!("{text}\n{}", title_output());
     append_to_log(&text);
+    eprint!("{text}");
 }
 
 fn append_to_log(text: &str) {
@@ -397,6 +398,7 @@ fn stacks_at_kill() -> bool {
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    larp_core::logging::wait_drained_lockfree(150);
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
 }

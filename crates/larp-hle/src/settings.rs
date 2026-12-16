@@ -29,9 +29,11 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input, is_open,
-    on_mouse_click, on_mouse_right_click, on_mouse_wheel,
+    BACK, CLEAR_KEY, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET_KEY, RIGHT,
+    TOGGLE, UP, input, is_capturing, is_open, on_capture_mouse, on_mouse_click,
+    on_mouse_right_click, on_mouse_wheel,
 };
+pub(crate) use menu::input_with_keys;
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -76,7 +78,7 @@ impl Opt {
                 When::Start("no hook of the condition of the settings manager's update")
             }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
-                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+                When::Start("neither DLSS, FSR, nor XeSS is there, or no hook of the title's frame reset")
             }
             w => w,
         }
@@ -113,7 +115,7 @@ impl Opt {
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = larp_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
-                    Target::Upscaler | Target::FrameGenerator => "DLSS / FSR".to_owned(),
+                    Target::Upscaler | Target::FrameGenerator => "DLSS / FSR / XeSS".to_owned(),
                     Target::Borderless | Target::HdrPeakNits => {
                         larp_core::i18n::text("menu.choice.auto").to_owned()
                     }
@@ -277,6 +279,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
+            "3" if s.target == Target::Upscaler => Some(3.0),
             "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },

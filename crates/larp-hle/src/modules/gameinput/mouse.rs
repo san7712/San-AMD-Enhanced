@@ -9,7 +9,7 @@
 //!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock, RwLock, RwLockReadGuard};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::time::Instant;
 
@@ -197,10 +197,8 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
     }
 }
 
-fn load_config() -> &'static Bindings {
-    static CONFIG: OnceLock<Bindings> = OnceLock::new();
-    CONFIG.get_or_init(|| {
-        let env_sens = std::env::var("LARP_MOUSE_SENS")
+fn build_config() -> Bindings {
+    let env_sens = std::env::var("LARP_MOUSE_SENS")
             .or_else(|_| std::env::var("DARNER_MOUSE_SENS"))
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
@@ -351,7 +349,18 @@ fn load_config() -> &'static Bindings {
             move_left: key_for(&["moveleft", "move_left"], b'A'),
             move_right: key_for(&["moveright", "move_right"], b'D'),
         }
-    })
+}
+
+static CONFIG: LazyLock<RwLock<Bindings>> = LazyLock::new(|| RwLock::new(build_config()));
+
+fn load_config() -> RwLockReadGuard<'static, Bindings> {
+    CONFIG.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Reloads `controls.ini` bindings into the `mouse` driver after live edits
+/// in the F10 Controls page so `Auto` mode stays synced without restart.
+pub(super) fn reload_config() {
+    *CONFIG.write().unwrap_or_else(std::sync::PoisonError::into_inner) = build_config();
 }
 
 pub fn mouse_captured() -> bool {
@@ -364,7 +373,7 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     if !mnk_enabled() || REGISTERED.swap(true, Ordering::Relaxed) {
         return;
     }
-    let _ = load_config();
+    drop(load_config());
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
         usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
@@ -452,6 +461,15 @@ fn client_norm(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) -> Opt
 
 /// Routes mouse clicks and wheel notches to the F10 settings overlay while it
 /// is open. Returns `true` when consumed so clicks/scrolls do not leak to the
+#[cfg(windows)]
+fn is_f10_mouse_message(message: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    matches!(
+        message,
+        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN | wm::WM_MOUSEWHEEL
+    )
+}
+
 /// title window.
 #[cfg(windows)]
 fn dispatch_f10_mouse(
@@ -461,6 +479,33 @@ fn dispatch_f10_mouse(
     lparam: isize,
 ) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if crate::settings::is_capturing() {
+        let vk = match message {
+            wm::WM_LBUTTONDOWN => Some(0x01u8),
+            wm::WM_RBUTTONDOWN => Some(0x02u8),
+            wm::WM_MBUTTONDOWN => Some(0x04u8),
+            wm::WM_XBUTTONDOWN => match (wparam >> 16) as u16 {
+                1 => Some(0x05u8),
+                2 => Some(0x06u8),
+                _ => None,
+            },
+            wm::WM_MOUSEWHEEL => {
+                let delta = ((wparam >> 16) as u16) as i16;
+                if delta > 0 {
+                    Some(0x0Eu8)
+                } else if delta < 0 {
+                    Some(0x0Fu8)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(vk) = vk {
+            crate::settings::on_capture_mouse(vk);
+            return true;
+        }
+    }
     match message {
         wm::WM_LBUTTONDOWN => {
             if let Some((nx, ny)) = client_norm(hwnd, lparam) {
@@ -497,11 +542,7 @@ pub(crate) fn handle_f10_overlay_message(
     if CAPTURED.load(Ordering::Relaxed) {
         set_capture(hwnd, false);
     }
-    if matches!(
-        message,
-        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MOUSEWHEEL
-    ) && unsafe { wm::GetForegroundWindow() == hwnd }
-    {
+    if is_f10_mouse_message(message) && unsafe { wm::GetForegroundWindow() == hwnd } {
         return dispatch_f10_mouse(hwnd, message, wparam, lparam);
     }
     false
@@ -570,11 +611,7 @@ pub fn handle_window_message(
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
         }
-        if matches!(
-            message,
-            wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MOUSEWHEEL
-        ) && unsafe { wm::GetForegroundWindow() == hwnd }
-        {
+        if is_f10_mouse_message(message) && unsafe { wm::GetForegroundWindow() == hwnd } {
             return dispatch_f10_mouse(hwnd, message, wparam, lparam);
         }
     }

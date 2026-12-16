@@ -12,7 +12,7 @@ use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use larp_formats::gfx;
 use larp_loader::{LoadedImage, SlotError};
@@ -115,7 +115,7 @@ fn warn_once(warning: Warning) {
 
 /// A movie the store handed over and our redrawn copy of it.
 struct Drawn {
-    original: Box<[u8]>,
+    original: Arc<[u8]>,
     redrawn: &'static [u8],
 }
 
@@ -124,6 +124,7 @@ struct Stored {
     tag: String,
     address: usize,
     len: usize,
+    original: Arc<[u8]>,
     redrawn: &'static [u8],
 }
 
@@ -132,7 +133,7 @@ struct Stored {
 /// is never freed: the title may read it for as long as it runs.
 struct Kept {
     drawn: Vec<Drawn>,
-    refused: Vec<Box<[u8]>>,
+    refused: Vec<Arc<[u8]>>,
     stored: Vec<Stored>,
 }
 
@@ -287,7 +288,7 @@ impl UiText {
 /// # Safety
 ///
 /// `memory` names bytes the title holds readable for this call.
-unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
+unsafe fn copy_of(memory: &InMemory) -> Option<Arc<[u8]>> {
     let from = memory.address as *const u8;
     // SAFETY: the first bytes of the ones the title names; `InMemory`
     // names at least a header's worth.
@@ -302,13 +303,13 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
         from.copy_to_nonoverlapping(copy.as_mut_ptr(), memory.len);
         copy.set_len(memory.len);
     }
-    Some(copy.into_boxed_slice())
+    Some(Arc::from(copy))
 }
 
 /// The redrawn copy of `original`, drawn once for each distinct original.
 /// `None` when it is not the icon movie or cannot be drawn; an icon movie
 /// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+fn redrawn(original: Arc<[u8]>) -> Option<&'static [u8]> {
     let drawn_before = |kept: &Kept| {
         kept.drawn
             .iter()
@@ -375,10 +376,11 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
     // SAFETY: forwarded from the caller.
-    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
+    let original = unsafe { copy_of(memory) };
+    let redrawn = original.as_ref().cloned().and_then(redrawn);
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
-    let Some(redrawn) = redrawn else {
+    let (Some(original), Some(redrawn)) = (original, redrawn) else {
         return;
     };
     if kept.stored.len() >= MOST_STORED {
@@ -388,8 +390,39 @@ unsafe fn keep(memory: &InMemory) {
         tag: memory.tag.to_owned(),
         address: memory.address,
         len: memory.len,
+        original,
         redrawn,
     });
+}
+
+/// Clears cached key-cap prompt movies and redraws any stored originals
+/// after live keybinding edits so newly served prompts reflect the changes.
+pub(crate) fn invalidate_key_caps() {
+    if STYLE.get() != Some(&Style::KeyCaps) {
+        return;
+    }
+    let originals: Vec<Arc<[u8]>> = {
+        let mut kept = kept();
+        kept.drawn.clear();
+        kept.refused.clear();
+        let mut seen: Vec<Arc<[u8]>> = Vec::with_capacity(kept.stored.len());
+        for stored in &kept.stored {
+            if !seen.iter().any(|existing| existing == &stored.original) {
+                seen.push(Arc::clone(&stored.original));
+            }
+        }
+        seen
+    };
+    for original in originals {
+        let _ = redrawn(original);
+    }
+    let mut kept = kept();
+    let Kept { drawn, stored, .. } = &mut *kept;
+    for entry in stored.iter_mut() {
+        if let Some(d) = drawn.iter().find(|d| d.original == entry.original) {
+            entry.redrawn = d.redrawn;
+        }
+    }
 }
 
 /// The redrawn copy of the movie the store keeps at `memory`.
