@@ -754,8 +754,72 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
 
 /// An active stream: its Opus decoder (decoding kinds) and its converter
 /// (converting kinds).
+enum Decoder {
+    Lib(larp_opus::Decoder),
+    Pure(OpusDecoder),
+}
+
+/// Whether `libopus 1.5.2` is used for Opus decoding (default ON;
+/// set `LARP_OPUS=pure` to fall back to `opus-pure`).
+fn use_libopus() -> bool {
+    static USE: OnceLock<bool> = OnceLock::new();
+    *USE.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_OPUS").as_deref().map(str::trim),
+            Ok("pure") | Ok("opus-pure") | Ok("0")
+        );
+        if on {
+            tracing::info!("audio decoder: Opus packets decoded with libopus 1.5.2 (set LARP_OPUS=pure for opus-pure)");
+        }
+        on
+    })
+}
+
+impl Decoder {
+    fn new(rate: u32, channels: usize) -> Result<Self, String> {
+        if use_libopus() {
+            larp_opus::Decoder::new(rate, channels)
+                .map(Self::Lib)
+                .map_err(|e| format!("libopus {}", e.0))
+        } else {
+            OpusDecoder::new(rate as i32, channels)
+                .map(Self::Pure)
+                .map_err(|e| format!("{e:?}"))
+        }
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Self::Lib(d) => d.channels(),
+            Self::Pure(d) => d.channels(),
+        }
+    }
+
+    fn reset_state(&mut self) {
+        match self {
+            Self::Lib(d) => {
+                let _ = d.reset_state();
+            }
+            Self::Pure(d) => {
+                let _ = d.reset_state();
+            }
+        }
+    }
+
+    fn decode(&mut self, packet: &[u8], max_frames: usize, pcm: &mut [f32]) -> Result<usize, String> {
+        match self {
+            Self::Lib(d) => d
+                .decode(packet, max_frames, pcm)
+                .map_err(|e| format!("libopus {}", e.0)),
+            Self::Pure(d) => d
+                .decode(packet, max_frames, pcm)
+                .map_err(|e| format!("{e:?}")),
+        }
+    }
+}
+
 struct Stream {
-    decoder: Option<OpusDecoder>,
+    decoder: Option<Decoder>,
     converter: Option<Converter>,
 }
 
@@ -767,7 +831,7 @@ impl Stream {
         let channels = channels as usize;
         let decoder = match process {
             CONVERT_PCM => None,
-            _ => Some(OpusDecoder::new(48_000, channels).ok()?),
+            _ => Some(Decoder::new(48_000, channels).ok()?),
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
         Some(Stream { decoder, converter })
@@ -793,7 +857,7 @@ impl Stream {
     /// `XApuCommandOptions::Decoder` the decoder only.
     fn reset(&mut self, decoder_only: bool) {
         if let Some(d) = &mut self.decoder {
-            let _ = d.reset_state();
+            d.reset_state();
         }
         if let Some(c) = &mut self.converter
             && !decoder_only
@@ -1044,7 +1108,7 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
 /// Decodes one Opus packet into `pcm`, returning the requested frame slice
 /// (`first_frame..`, at most `max_frames` frames), or `None` on a bad packet.
 fn decode_into_scratch<'a>(
-    decoder: &mut OpusDecoder,
+    decoder: &mut Decoder,
     packet: &[u8],
     pcm: &'a mut Vec<f32>,
     first_frame: u32,
@@ -1064,7 +1128,7 @@ fn decode_into_scratch<'a>(
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(
-    decoder: &mut OpusDecoder,
+    decoder: &mut Decoder,
     options: u32,
     command: &Process,
     pcm: &mut Vec<f32>,
@@ -1245,7 +1309,7 @@ mod tests {
         let mut packet = [0u8; 1500];
         let n = encoder.encode(&tone, 960, &mut packet).unwrap();
 
-        let mut decoder = OpusDecoder::new(48_000, 1).unwrap();
+        let mut decoder = Decoder::new(48_000, 1).unwrap();
         let mut scratch = Vec::new();
         let first_len = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, 0, 960)
             .expect("first decode")

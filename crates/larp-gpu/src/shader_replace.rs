@@ -198,6 +198,64 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
+/// Content identity of all loaded shader replacements (`pipeline::manifest`).
+pub(crate) fn identity() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    match FOLDER.get() {
+        Some(Ok(files)) => {
+            let mut entries: Vec<_> = files.iter().collect();
+            entries.sort_by_key(|((h, s), _)| (*s, h.as_str()));
+            hash.update(&(entries.len() as u64).to_le_bytes());
+            for ((h, s), file) in entries {
+                hash.update(&(h.len() as u64).to_le_bytes());
+                hash.update(h.as_bytes());
+                hash.update(&(s.len() as u64).to_le_bytes());
+                hash.update(s.as_bytes());
+                hash.update(&(file.bytes.len() as u64).to_le_bytes());
+                hash.update(&file.bytes);
+                hash.update(&[u8::from(file.heap)]);
+                hash.update(&(file.views.len() as u64).to_le_bytes());
+                for v in &file.views {
+                    hash.update(&[v.k, v.slot, u8::from(v.positions)]);
+                    hash.update(&v.dword.to_le_bytes());
+                }
+                match &file.interface {
+                    Some(iface) => {
+                        hash.update(&[1]);
+                        hash.update(&[u8::from(iface.strides)]);
+                        match iface.group_base {
+                            Some(b) => {
+                                hash.update(&[1]);
+                                hash.update(&b.to_le_bytes());
+                            }
+                            None => {
+                                hash.update(&[0]);
+                            }
+                        }
+                        hash.update(&(iface.samplers.len() as u64).to_le_bytes());
+                        for &(words, cmp) in &iface.samplers {
+                            for w in words {
+                                hash.update(&w.to_le_bytes());
+                            }
+                            hash.update(&[u8::from(cmp)]);
+                        }
+                    }
+                    None => {
+                        hash.update(&[0]);
+                    }
+                }
+            }
+        }
+        Some(Err(_)) => {
+            hash.update(b"err");
+        }
+        None => {
+            hash.update(b"none");
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
 /// first that exists of `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.

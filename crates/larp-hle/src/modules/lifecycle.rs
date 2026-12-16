@@ -317,6 +317,12 @@ pub fn ending() -> bool {
     ENDING.load(Ordering::SeqCst)
 }
 
+/// Stop accepting async saves and drain pending commits while the save
+/// workers are still running. Call only when the title is ending.
+pub fn drain_saves() {
+    super::xgamesave::shutdown();
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
@@ -332,6 +338,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!("title: ending ({how})");
         if let Some(then) = then.take() {
+            // Suspend routines can submit saves. Drain before relaunch or
+            // termination even when the suspend deadline won the race.
+            drain_saves();
             then();
         }
         end();
