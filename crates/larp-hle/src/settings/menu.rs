@@ -966,6 +966,26 @@ fn rule() -> Row {
     row(Band::Rule, Vec::new())
 }
 
+fn cas_slider_text(text: &str) -> String {
+    let val = text
+        .trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.')
+        .trim_end_matches(')')
+        .parse::<f32>()
+        .unwrap_or(0.5)
+        .clamp(0.0, 1.0);
+    let filled = (val * 10.0).round() as usize;
+    let empty = 10usize.saturating_sub(filled);
+    format!("[{}{}] {:.1}", "|".repeat(filled), "-".repeat(empty), val)
+}
+
+fn format_option_value(opt: &super::Opt, text: String) -> String {
+    if opt.def.target == Target::CasSharpness {
+        cas_slider_text(&text)
+    } else {
+        text
+    }
+}
+
 fn when_text(when: When) -> (&'static str, Tone) {
     match when {
         When::Now => (larp_core::i18n::text("menu.when.now"), Tone::Now),
@@ -1272,15 +1292,17 @@ fn show(s: &State) {
                 ));
             }
             (None, Some(e)) => {
-                let inner = fit_ellipsis(&opt.display_text(pick(e)), VALUE_W.saturating_sub(4));
+                let raw = format_option_value(opt, opt.display_text(pick(e)));
+                let inner = fit_ellipsis(&raw, VALUE_W.saturating_sub(4));
                 spans.push(span(VALUE_AT, format!("< {inner} >"), Tone::Heading));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, fit_ellipsis(w, WHEN_W), t));
             }
             (None, None) => {
+                let raw = format_option_value(opt, opt.display_current());
                 spans.push(span(
                     VALUE_AT,
-                    fit_ellipsis(&opt.display_current(), VALUE_W),
+                    fit_ellipsis(&raw, VALUE_W),
                     Tone::Value,
                 ));
                 let (w, t) = when_text(opt.when(s.live));
@@ -1394,6 +1416,14 @@ fn show(s: &State) {
             )],
         );
     }
+    rows.push(row(
+        Band::Card,
+        vec![span(
+            1,
+            fit_ellipsis(&larp_gpu::overlay::memory_rdna_status(), (COLUMNS - 2) as usize),
+            Tone::Dim,
+        )],
+    ));
     rows.push(rule());
     let hints = if s.menu.capturing.is_some() {
         larp_core::i18n::text("menu.hints.controls_capture")

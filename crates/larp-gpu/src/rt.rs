@@ -343,6 +343,7 @@ fn make_ready() -> Option<Ready> {
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
+    let _ = crate::ray_regen::evaluate();
     Some(Ready {
         device,
         decode,

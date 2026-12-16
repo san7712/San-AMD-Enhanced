@@ -256,6 +256,22 @@ public class SanLauncherWindow : Window
     private bool hardwareGuardrailWarned = false;
     private bool weatherFixSaveBackedUp = false;
 
+    // Wave 1-6 settings
+    private string anisotropyLevel = "Auto"; // "Auto", "2", "4", "8", "16"
+    private string sharpenMode = "auto"; // "auto", "cas", "nis", "off"
+    private double casSharpness = 0.5; // 0.0-1.0
+    private bool lightingFilter = true; // On / Off
+    private bool interiorPeakLimiter = true; // On / Off
+    private string ultrawideSplit8 = "Auto"; // "Auto", "On", "Off"
+    private bool recordLean = true; // On / Off
+    private string audioLeadMs = "100"; // "100", "150", "200", "250"
+    private string frameSpinMarginUs = "1500"; // "500", "1000", "1500", "2000", "2500", "3000"
+    private string gpuUploadHeaps = "Auto"; // "Auto", "On", "Off"
+    private string cardGiveBack = "Auto"; // "Auto", "On", "Off"
+    private string streamThirdLive = "Auto"; // "Auto", "On", "Off"
+    private string directReads = "Auto"; // "Auto", "On", "Off"
+    private bool fsrRayRegen = false; // Off / On (Win11 + RDNA 4 / supported AMD)
+
     // Two-way synced controls.ini values
     private string mouseSensitivity = "1.0";
     private bool mouseInvertY = false;
@@ -777,6 +793,11 @@ public class SanLauncherWindow : Window
         new F10Option("picture", "upscaler", "Picture", "Upscaler", new string[] { "default", "off", "fsr", "xess" }),
         new F10Option("picture", "upscaler_mode", "Picture", "FSR Quality Mode", FsrQualityRawChoices),
         new F10Option("picture", "upscaler_sharpening", "Picture", "Upscaler Sharpening", new string[] { "default", "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1" }),
+        new F10Option("picture", "sharpen_mode", "Picture", "Sharpening Mode", new string[] { "default", "auto", "CAS", "NIS", "off" }),
+        new F10Option("picture", "cas_sharpness", "Picture", "CAS Sharpness", new string[] { "default", "0.0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1.0" }),
+        new F10Option("picture", "anisotropy", "Picture", "Anisotropic Filtering", new string[] { "default", "auto", "2x", "4x", "8x", "16x" }),
+        new F10Option("picture", "lighting_filter", "Picture", "Pre-Upscale Firefly Filter", OffOn),
+        new F10Option("picture", "interior_fix", "Picture", "Interior Peak Limiter", OffOn),
         new F10Option("picture", "exposure", "Picture", "Exposure (EV)", new string[] { "default", "-2.0", "-1.5", "-1.0", "-0.75", "-0.5", "-0.25", "0.0", "+0.25", "+0.5", "+0.75", "+1.0", "+1.5", "+2.0" }),
         new F10Option("picture", "borderless", "Picture", "Borderless Fullscreen (F10)", OffOn),
         new F10Option("picture", "hdr", "Picture", "HDR10 Output", OffOn),
@@ -1825,6 +1846,75 @@ public class SanLauncherWindow : Window
         {
             psi.EnvironmentVariables.Remove("LARP_NATIVE_WAVE32");
         }
+    }
+
+    private void ApplyWave1To6EnvVars(ProcessStartInfo psi)
+    {
+        if (psi == null) return;
+
+        if (string.Equals(anisotropyLevel, "Auto", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables.Remove("LARP_ANISOTROPY");
+        else
+            psi.EnvironmentVariables["LARP_ANISOTROPY"] = anisotropyLevel;
+
+        if (string.Equals(sharpenMode, "auto", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables.Remove("LARP_SHARPEN_MODE");
+        else
+            psi.EnvironmentVariables["LARP_SHARPEN_MODE"] = sharpenMode;
+
+        if (Math.Abs(casSharpness - 0.5) < 0.001)
+            psi.EnvironmentVariables.Remove("LARP_CAS_SHARPNESS");
+        else
+            psi.EnvironmentVariables["LARP_CAS_SHARPNESS"] = casSharpness.ToString("0.00", CultureInfo.InvariantCulture);
+
+        if (lightingFilter)
+            psi.EnvironmentVariables.Remove("LARP_LIGHTING_FILTER");
+        else
+            psi.EnvironmentVariables["LARP_LIGHTING_FILTER"] = "0";
+
+        if (interiorPeakLimiter)
+            psi.EnvironmentVariables.Remove("LARP_NORT_INTERIOR_FIX");
+        else
+            psi.EnvironmentVariables["LARP_NORT_INTERIOR_FIX"] = "0";
+
+        if (string.Equals(ultrawideSplit8, "On", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_SPLIT8"] = "1";
+        else if (string.Equals(ultrawideSplit8, "Off", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_SPLIT8"] = "0";
+        else
+            psi.EnvironmentVariables.Remove("LARP_SPLIT8");
+
+        psi.EnvironmentVariables["LARP_RECORD_LEAN"] = recordLean ? "1" : "0";
+        psi.EnvironmentVariables["LARP_AUDIO_LEAD_MS"] = audioLeadMs;
+        psi.EnvironmentVariables["LARP_FRAME_SPIN_MARGIN"] = frameSpinMarginUs;
+
+        if (string.Equals(gpuUploadHeaps, "Auto", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables.Remove("LARP_GPU_UPLOAD_HEAPS");
+        else
+            psi.EnvironmentVariables["LARP_GPU_UPLOAD_HEAPS"] = gpuUploadHeaps.ToLowerInvariant();
+
+        if (string.Equals(cardGiveBack, "Auto", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables.Remove("LARP_CARD_GIVE_BACK");
+        else
+            psi.EnvironmentVariables["LARP_CARD_GIVE_BACK"] = cardGiveBack.ToLowerInvariant();
+
+        if (string.Equals(streamThirdLive, "On", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_STREAM_THIRD_LIVE"] = "1";
+        else if (string.Equals(streamThirdLive, "Off", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_STREAM_THIRD_LIVE"] = "0";
+        else
+            psi.EnvironmentVariables.Remove("LARP_STREAM_THIRD_LIVE");
+
+        if (string.Equals(directReads, "Auto", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables.Remove("LARP_DIRECT_READS");
+        else
+            psi.EnvironmentVariables["LARP_DIRECT_READS"] = directReads.ToLowerInvariant();
+
+        bool rayRegenSupported = IsWindows11OrLater() && IsRdna4Gpu();
+        if (fsrRayRegen && rayRegenSupported)
+            psi.EnvironmentVariables["LARP_FSR_RAY_REGEN"] = "1";
+        else
+            psi.EnvironmentVariables.Remove("LARP_FSR_RAY_REGEN");
     }
 
     private string GetDetectedFsrLabel(out bool dllsReady, out string detail)
@@ -5034,6 +5124,31 @@ public class SanLauncherWindow : Window
                         delegate(bool b) { hwRt = b; SaveLauncherConfig(); RefreshAll(); }));
                     dispCount++;
                 }
+                if (MatchesFilter(filter, "FSR Ray Regeneration RT Denoiser Win11 RDNA 4", "LARP_FSR_RAY_REGEN", ""))
+                {
+                    bool rayRegenWin11 = IsWindows11OrLater();
+                    bool rayRegenGpu = IsRdna4Gpu();
+                    bool rayRegenSupported = rayRegenWin11 && rayRegenGpu;
+                    string rayRegenSub = rayRegenSupported
+                        ? "Enables FidelityFX Ray Regeneration on Windows 11 + RDNA 4 (default Off)."
+                        : "Requires Windows 11 (build 22000+) and AMD RDNA 4 hardware; falls back safely to standard RT denoising.";
+                    string rayRegenTip = rayRegenSupported
+                        ? "LARP_FSR_RAY_REGEN (Off / On)"
+                        : (!rayRegenWin11
+                            ? "Disabled: Windows 11 (build 22000+) is required for FSR Ray Regeneration."
+                            : "Disabled: Requires AMD RDNA 4 (RX 9000) or supported AMD GPU.");
+                    CheckBox cbRayRegen;
+                    UIElement rayRegenRow = MakeTitledToggleRow(
+                        "FSR Ray Regeneration",
+                        rayRegenSub,
+                        rayRegenTip,
+                        rayRegenSupported && fsrRayRegen,
+                        delegate(bool b) { fsrRayRegen = b; SaveLauncherConfig(); },
+                        out cbRayRegen);
+                    cbRayRegen.IsEnabled = rayRegenSupported;
+                    dispCard.Children.Add(rayRegenRow);
+                    dispCount++;
+                }
                 if (MatchesFilter(filter, "Upscaler FSR 3.1 FSR 4 Intel XeSS libxess", "upscaler LARP_FSR_VERSION", fsrVersion))
                 {
                     dispCard.Children.Add(MakeTitledComboRow(
@@ -5217,6 +5332,218 @@ public class SanLauncherWindow : Window
 
                     pnlSettingsContent.Children.Add(MakeCard(hudCard));
                 }
+
+                // ---- Card 1C: Visuals & Sharpening (Wave 2 & 4) ----
+                StackPanel visCard = new StackPanel();
+                visCard.Children.Add(MakeSectionLabel("VISUALS & SHARPENING"));
+                int visCount = 0;
+                if (MatchesFilter(filter, "Anisotropic Filtering Texture Filtering", "LARP_ANISOTROPY", anisotropyLevel))
+                {
+                    visCard.Children.Add(MakeTitledComboRow(
+                        "Anisotropic Filtering",
+                        "Overrides texture sampler anisotropy across the title (also live-toggleable in F10).",
+                        "LARP_ANISOTROPY (Auto / 2x / 4x / 8x / 16x)",
+                        new object[]
+                        {
+                            new ComboChoice("Auto", "Auto (Title Default)"),
+                            new ComboChoice("2", "2x"),
+                            new ComboChoice("4", "4x"),
+                            new ComboChoice("8", "8x"),
+                            new ComboChoice("16", "16x")
+                        },
+                        anisotropyLevel,
+                        delegate(string v) { anisotropyLevel = v; SaveLauncherConfig(); }));
+                    visCount++;
+                }
+                if (MatchesFilter(filter, "Sharpening Mode CAS NIS FidelityFX", "LARP_SHARPEN_MODE", sharpenMode))
+                {
+                    visCard.Children.Add(MakeTitledComboRow(
+                        "Sharpening Mode",
+                        "Selects post-upscale sharpener: Auto (FSR RCAS / DLSS NIS), AMD CAS, NVIDIA NIS, or Off.",
+                        "LARP_SHARPEN_MODE (Auto / CAS / NIS / Off)",
+                        new object[]
+                        {
+                            new ComboChoice("auto", "Auto"),
+                            new ComboChoice("cas", "CAS (AMD FidelityFX)"),
+                            new ComboChoice("nis", "NIS (NVIDIA Image Scaling)"),
+                            new ComboChoice("off", "Off")
+                        },
+                        sharpenMode,
+                        delegate(string v) { sharpenMode = v; SaveLauncherConfig(); }));
+                    visCount++;
+                }
+                if (MatchesFilter(filter, "CAS Sharpness Strength", "LARP_CAS_SHARPNESS", casSharpness.ToString("0.00", CultureInfo.InvariantCulture)))
+                {
+                    visCard.Children.Add(MakeTitledSliderRow(
+                        "CAS Sharpness",
+                        "Sharpening strength when CAS mode is active (0.0 to 1.0, default 0.5).",
+                        "LARP_CAS_SHARPNESS (0.0-1.0, default 0.5)",
+                        0.0,
+                        1.0,
+                        0.05,
+                        casSharpness,
+                        delegate(double val) { casSharpness = Math.Round(val, 2); SaveLauncherConfig(); }));
+                    visCount++;
+                }
+                if (MatchesFilter(filter, "Pre-Upscale Firefly Filter Lighting", "LARP_LIGHTING_FILTER", ""))
+                {
+                    visCard.Children.Add(MakeTitledToggleRow(
+                        "Pre-Upscale Firefly Filter",
+                        "Reduces single-frame specular fireflies ahead of upscaling (also live-toggleable in F10).",
+                        "LARP_LIGHTING_FILTER (On / Off, default On)",
+                        lightingFilter,
+                        delegate(bool b) { lightingFilter = b; SaveLauncherConfig(); }));
+                    visCount++;
+                }
+                if (MatchesFilter(filter, "Interior Peak Limiter Diffuse", "LARP_NORT_INTERIOR_FIX", ""))
+                {
+                    visCard.Children.Add(MakeTitledToggleRow(
+                        "Interior Peak Limiter",
+                        "Suppresses bright single-frame orange-dot diffuse peaks in dark interiors (live in F10).",
+                        "LARP_NORT_INTERIOR_FIX (On / Off, default On)",
+                        interiorPeakLimiter,
+                        delegate(bool b) { interiorPeakLimiter = b; SaveLauncherConfig(); }));
+                    visCount++;
+                }
+                if (MatchesFilter(filter, "Ultrawide 8-Part Split Indirect", "LARP_SPLIT8", ultrawideSplit8))
+                {
+                    visCard.Children.Add(MakeTitledComboRow(
+                        "Ultrawide 8-Part Split",
+                        "Expands indirect compute dispatch splits to 8 parts for >4K / super-ultrawide outputs.",
+                        "LARP_SPLIT8 (Auto / On / Off)",
+                        new object[]
+                        {
+                            new ComboChoice("Auto", "Auto (>4K / Ultrawide)"),
+                            new ComboChoice("On", "On (Force 8-Part)"),
+                            new ComboChoice("Off", "Off (4-Part Cap)")
+                        },
+                        ultrawideSplit8,
+                        delegate(string v) { ultrawideSplit8 = v; SaveLauncherConfig(); }));
+                    visCount++;
+                }
+                if (visCount > 0) pnlSettingsContent.Children.Add(MakeCard(visCard));
+
+                // ---- Card 1D: Performance & Audio (Wave 1 & 2) ----
+                StackPanel perfCard = new StackPanel();
+                perfCard.Children.Add(MakeSectionLabel("PERFORMANCE & AUDIO"));
+                int perfCount = 0;
+                if (MatchesFilter(filter, "Lean CPU Recording Command Lists", "LARP_RECORD_LEAN", ""))
+                {
+                    perfCard.Children.Add(MakeTitledToggleRow(
+                        "Lean CPU Recording",
+                        "Uses lock-free command recording fast paths for lower CPU overhead.",
+                        "LARP_RECORD_LEAN (On / Off, default On)",
+                        recordLean,
+                        delegate(bool b) { recordLean = b; SaveLauncherConfig(); }));
+                    perfCount++;
+                }
+                if (MatchesFilter(filter, "XMA Audio Lookahead Decode", "LARP_AUDIO_LEAD_MS", audioLeadMs))
+                {
+                    perfCard.Children.Add(MakeTitledComboRow(
+                        "XMA Audio Lookahead",
+                        "Milliseconds of decoded XMA audio kept ahead of playback to prevent crackles.",
+                        "LARP_AUDIO_LEAD_MS (100 / 150 / 200 / 250 ms)",
+                        new object[]
+                        {
+                            new ComboChoice("100", "100 ms (Default)"),
+                            new ComboChoice("150", "150 ms"),
+                            new ComboChoice("200", "200 ms"),
+                            new ComboChoice("250", "250 ms")
+                        },
+                        audioLeadMs,
+                        delegate(string v) { audioLeadMs = v; SaveLauncherConfig(); }));
+                    perfCount++;
+                }
+                if (MatchesFilter(filter, "Frame Spin Margin Pacing Wait", "LARP_FRAME_SPIN_MARGIN", frameSpinMarginUs))
+                {
+                    perfCard.Children.Add(MakeTitledComboRow(
+                        "Frame Spin Margin",
+                        "Microsecond spin-tail window before frame deadline to absorb OS sleep jitter.",
+                        "LARP_FRAME_SPIN_MARGIN (1500 us default)",
+                        new object[]
+                        {
+                            new ComboChoice("500", "500 us"),
+                            new ComboChoice("1000", "1000 us"),
+                            new ComboChoice("1500", "1500 us (Default)"),
+                            new ComboChoice("2000", "2000 us"),
+                            new ComboChoice("2500", "2500 us"),
+                            new ComboChoice("3000", "3000 us")
+                        },
+                        frameSpinMarginUs,
+                        delegate(string v) { frameSpinMarginUs = v; SaveLauncherConfig(); }));
+                    perfCount++;
+                }
+                if (perfCount > 0) pnlSettingsContent.Children.Add(MakeCard(perfCard));
+
+                // ---- Card 1E: Memory & 8 GB / ReBAR-Off (Wave 3 & 5) ----
+                StackPanel memCard = new StackPanel();
+                memCard.Children.Add(MakeSectionLabel("MEMORY & 8 GB / REBAR-OFF"));
+                int memCount = 0;
+                if (MatchesFilter(filter, "GPU_UPLOAD Heaps ReBAR BAR", "LARP_GPU_UPLOAD_HEAPS", gpuUploadHeaps))
+                {
+                    memCard.Children.Add(MakeTitledComboRow(
+                        "GPU_UPLOAD Heaps",
+                        "Auto enables CPU-visible VRAM heaps only on 12+ GiB GPUs with Resizable BAR active.",
+                        "LARP_GPU_UPLOAD_HEAPS (Auto / On / Off)",
+                        new object[]
+                        {
+                            new ComboChoice("Auto", "Auto (12+ GB + ReBAR)"),
+                            new ComboChoice("On", "On (Force if Supported)"),
+                            new ComboChoice("Off", "Off (System Upload)")
+                        },
+                        gpuUploadHeaps,
+                        delegate(string v) { gpuUploadHeaps = v; SaveLauncherConfig(); }));
+                    memCount++;
+                }
+                if (MatchesFilter(filter, "VRAM Give-Back Eviction", "LARP_CARD_GIVE_BACK", cardGiveBack))
+                {
+                    memCard.Children.Add(MakeTitledComboRow(
+                        "VRAM Give-Back",
+                        "Reclaims cold reconstructible textures/buffers under tight VRAM pressure.",
+                        "LARP_CARD_GIVE_BACK (Auto / On / Off)",
+                        new object[]
+                        {
+                            new ComboChoice("Auto", "Auto (<10 GB / Pressure)"),
+                            new ComboChoice("On", "On"),
+                            new ComboChoice("Off", "Off")
+                        },
+                        cardGiveBack,
+                        delegate(string v) { cardGiveBack = v; SaveLauncherConfig(); }));
+                    memCount++;
+                }
+                if (MatchesFilter(filter, "Live 1/3 Texture Throttle Streaming", "LARP_STREAM_THIRD_LIVE", streamThirdLive))
+                {
+                    memCard.Children.Add(MakeTitledComboRow(
+                        "Live 1/3 Texture Throttle",
+                        "Dynamically caps streamed texture budget to 1/3 during sustained VRAM pressure.",
+                        "LARP_STREAM_THIRD_LIVE (Auto / On / Off)",
+                        new object[]
+                        {
+                            new ComboChoice("Auto", "Auto (Pressure-Gated)"),
+                            new ComboChoice("On", "On"),
+                            new ComboChoice("Off", "Off")
+                        },
+                        streamThirdLive,
+                        delegate(string v) { streamThirdLive = v; SaveLauncherConfig(); }));
+                    memCount++;
+                }
+                if (MatchesFilter(filter, "Hybrid Direct Reads Zero-Copy", "LARP_DIRECT_READS", directReads))
+                {
+                    memCard.Children.Add(MakeTitledComboRow(
+                        "Hybrid Direct Reads",
+                        "Reads cold buffer objects directly from write-watched host memory when VRAM is tight.",
+                        "LARP_DIRECT_READS (Auto / On / Off)",
+                        new object[]
+                        {
+                            new ComboChoice("Auto", "Auto (When VRAM Tight)"),
+                            new ComboChoice("On", "On"),
+                            new ComboChoice("Off", "Off")
+                        },
+                        directReads,
+                        delegate(string v) { directReads = v; SaveLauncherConfig(); }));
+                    memCount++;
+                }
+                if (memCount > 0) pnlSettingsContent.Children.Add(MakeCard(memCard));
 
                 // ---- Card 2: Gameplay & Input ----
                 StackPanel inputCard = new StackPanel();
@@ -6134,6 +6461,20 @@ public class SanLauncherWindow : Window
         antiLag2Fg = false;
         disableWatchdog = false;
         silentAdvisor = false;
+        anisotropyLevel = "Auto";
+        sharpenMode = "auto";
+        casSharpness = 0.5;
+        lightingFilter = true;
+        interiorPeakLimiter = true;
+        ultrawideSplit8 = "Auto";
+        recordLean = true;
+        audioLeadMs = "100";
+        frameSpinMarginUs = "1500";
+        gpuUploadHeaps = "Auto";
+        cardGiveBack = "Auto";
+        streamThirdLive = "Auto";
+        directReads = "Auto";
+        fsrRayRegen = false;
 
         // Preserve user preferences: skipIntro, hdrEnabled, weather_fix, depthOfField, ultimatePack, viceCityPack, themeMode are NEVER touched.
         f10Values["resolution"] = targetRes;
@@ -6184,6 +6525,20 @@ public class SanLauncherWindow : Window
         dredEnabled = false;
         disableWatchdog = false;
         silentAdvisor = false;
+        anisotropyLevel = "Auto";
+        sharpenMode = "auto";
+        casSharpness = 0.5;
+        lightingFilter = true;
+        interiorPeakLimiter = true;
+        ultrawideSplit8 = "Auto";
+        recordLean = true;
+        audioLeadMs = "100";
+        frameSpinMarginUs = "1500";
+        gpuUploadHeaps = "Auto";
+        cardGiveBack = "Auto";
+        streamThirdLive = "Auto";
+        directReads = "Auto";
+        fsrRayRegen = false;
 
         SaveLauncherConfig();
         if (activeTab == "Settings")
@@ -7842,6 +8197,7 @@ public class SanLauncherWindow : Window
         if (disableWatchdog) psi.EnvironmentVariables["LARP_TITLE_WATCHDOG"] = "0";
         else psi.EnvironmentVariables.Remove("LARP_TITLE_WATCHDOG");
         ApplyAmdGpuGuardrails(psi);
+        ApplyWave1To6EnvVars(psi);
         if (string.IsNullOrEmpty(selectedAdapter) || string.Equals(selectedAdapter, "Auto", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables.Remove("LARP_ADAPTER");
         else
@@ -8713,6 +9069,7 @@ public class SanLauncherWindow : Window
             psi.EnvironmentVariables["LARP_ADAPTER"] = selectedAdapter;
         psi.EnvironmentVariables["LARP_DISPLAY_MODE"] = displayMode;
         ApplyAmdGpuGuardrails(psi);
+        ApplyWave1To6EnvVars(psi);
 
         // 4-Way Input Mode env vars (Auto | KBM | Xbox | PlayStation)
         psi.EnvironmentVariables.Remove("LARP_CONTROLS");
@@ -10801,7 +11158,21 @@ public class SanLauncherWindow : Window
                 "vice_city_pack=" + (viceCityPack ? "1" : "0"),
                 "auto_check_updates=" + (autoCheckUpdates ? "1" : "0"),
                 "hw_guardrail_warned=" + (hardwareGuardrailWarned ? "1" : "0"),
-                "weather_fix_save_backed_up=" + (weatherFixSaveBackedUp ? "1" : "0")
+                "weather_fix_save_backed_up=" + (weatherFixSaveBackedUp ? "1" : "0"),
+                "anisotropy=" + anisotropyLevel,
+                "sharpen_mode=" + sharpenMode,
+                "cas_sharpness=" + casSharpness.ToString("0.00", CultureInfo.InvariantCulture),
+                "lighting_filter=" + (lightingFilter ? "1" : "0"),
+                "interior_peak_limiter=" + (interiorPeakLimiter ? "1" : "0"),
+                "ultrawide_split8=" + ultrawideSplit8,
+                "record_lean=" + (recordLean ? "1" : "0"),
+                "audio_lead_ms=" + audioLeadMs,
+                "frame_spin_margin_us=" + frameSpinMarginUs,
+                "gpu_upload_heaps=" + gpuUploadHeaps,
+                "card_give_back=" + cardGiveBack,
+                "stream_third_live=" + streamThirdLive,
+                "direct_reads=" + directReads,
+                "fsr_ray_regen=" + (fsrRayRegen ? "1" : "0")
             }, new UTF8Encoding(false));
         }
         catch { }
@@ -10904,6 +11275,30 @@ public class SanLauncherWindow : Window
                 else if (k == "auto_check_updates") autoCheckUpdates = (v != "0");
                 else if (k == "hw_guardrail_warned") hardwareGuardrailWarned = (v == "1");
                 else if (k == "weather_fix_save_backed_up") weatherFixSaveBackedUp = (v == "1");
+                else if (k == "anisotropy" && (v == "Auto" || v == "2" || v == "4" || v == "8" || v == "16")) anisotropyLevel = v;
+                else if (k == "sharpen_mode" && (v == "auto" || v == "cas" || v == "nis" || v == "off")) sharpenMode = v;
+                else if (k == "cas_sharpness")
+                {
+                    double parsedCas;
+                    if (double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out parsedCas) && !double.IsNaN(parsedCas))
+                        casSharpness = Math.Max(0.0, Math.Min(1.0, Math.Round(parsedCas, 2)));
+                }
+                else if (k == "lighting_filter") lightingFilter = (v != "0");
+                else if (k == "interior_peak_limiter") interiorPeakLimiter = (v != "0");
+                else if (k == "ultrawide_split8" && (v == "Auto" || v == "On" || v == "Off")) ultrawideSplit8 = v;
+                else if (k == "record_lean") recordLean = (v != "0");
+                else if (k == "audio_lead_ms" && (v == "100" || v == "150" || v == "200" || v == "250")) audioLeadMs = v;
+                else if (k == "frame_spin_margin_us")
+                {
+                    int parsedUs;
+                    if (int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedUs) && parsedUs >= 0 && parsedUs <= 4000)
+                        frameSpinMarginUs = parsedUs.ToString(CultureInfo.InvariantCulture);
+                }
+                else if (k == "gpu_upload_heaps" && (v == "Auto" || v == "On" || v == "Off")) gpuUploadHeaps = v;
+                else if (k == "card_give_back" && (v == "Auto" || v == "On" || v == "Off")) cardGiveBack = v;
+                else if (k == "stream_third_live" && (v == "Auto" || v == "On" || v == "Off")) streamThirdLive = v;
+                else if (k == "direct_reads" && (v == "Auto" || v == "On" || v == "Off")) directReads = v;
+                else if (k == "fsr_ray_regen") fsrRayRegen = (v == "1");
             }
 
             if (!hasThemeMode && hasLegacyDark)
@@ -11038,6 +11433,68 @@ public class SanLauncherWindow : Window
         g.Children.Add(cb);
         Grid.SetColumn(cb, 1);
         checkBox = cb;
+        return g;
+    }
+
+    private UIElement MakeTitledSliderRow(string title, string subtitle, string tooltip, double min, double max, double step, double initial, Action<double> onChange)
+    {
+        Grid g = new Grid { Margin = new Thickness(0, 10, 0, 2) };
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(225) });
+        if (!string.IsNullOrEmpty(tooltip))
+        {
+            g.ToolTip = tooltip;
+            ToolTipService.SetInitialShowDelay(g, 180);
+        }
+
+        StackPanel textCol = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 14, 0) };
+        TextBlock tbTitle = new TextBlock { Text = title, FontSize = 13, FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap };
+        tbTitle.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        textCol.Children.Add(tbTitle);
+        if (!string.IsNullOrEmpty(subtitle))
+        {
+            TextBlock tbSub = new TextBlock { Text = subtitle, FontSize = 11.5, Margin = new Thickness(0, 2, 0, 0), TextWrapping = TextWrapping.Wrap };
+            tbSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+            textCol.Children.Add(tbSub);
+        }
+        g.Children.Add(textCol);
+
+        DockPanel rightCol = new DockPanel { VerticalAlignment = VerticalAlignment.Center };
+        TextBlock tbVal = new TextBlock
+        {
+            Text = initial.ToString("0.00", CultureInfo.InvariantCulture),
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Width = 38,
+            TextAlignment = TextAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 0, 0, 0)
+        };
+        tbVal.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        DockPanel.SetDock(tbVal, Dock.Right);
+        rightCol.Children.Add(tbVal);
+
+        Slider slider = new Slider
+        {
+            Minimum = min,
+            Maximum = max,
+            TickFrequency = step,
+            IsSnapToTickEnabled = true,
+            Value = Math.Max(min, Math.Min(max, initial)),
+            VerticalAlignment = VerticalAlignment.Center,
+            Cursor = Cursors.Hand
+        };
+        slider.SetResourceReference(Control.ForegroundProperty, "Accent");
+        slider.ValueChanged += delegate(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            double v = Math.Round(e.NewValue, 2);
+            tbVal.Text = v.ToString("0.00", CultureInfo.InvariantCulture);
+            if (!suppressSync) onChange(v);
+        };
+        rightCol.Children.Add(slider);
+
+        Grid.SetColumn(rightCol, 1);
+        g.Children.Add(rightCol);
         return g;
     }
 

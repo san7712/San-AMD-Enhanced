@@ -125,6 +125,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RENDER_SIZE_MOST",
     "LARP_SPLIT8",
     "LARP_INDIRECT_PARTS",
+    "LARP_FSR_RAY_REGEN",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];

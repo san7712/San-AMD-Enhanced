@@ -4,6 +4,7 @@
 //! Vendor-agnostic pre-upscale temporal firefly filter (`lighting.hlsl`),
 //! wired across FSR 3.1/4, Intel XeSS, and DLSS.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -110,6 +111,35 @@ impl Sample {
     }
 }
 
+static SETTING: AtomicBool = AtomicBool::new(true);
+
+pub fn forced() -> Option<bool> {
+    static FORCED: OnceLock<Option<bool>> = OnceLock::new();
+    *FORCED.get_or_init(|| {
+        let primary = std::env::var(SWITCH).ok();
+        let legacy = std::env::var(LEGACY_SWITCH).ok();
+        let chosen = primary.as_deref().or(legacy.as_deref()).map(str::trim);
+        match chosen.map(str::to_ascii_lowercase).as_deref() {
+            Some("0" | "off" | "false" | "no") => Some(false),
+            Some("1" | "on" | "true" | "yes") => Some(true),
+            _ => None,
+        }
+    })
+}
+
+pub fn set(on: Option<bool>) {
+    SETTING.store(on.unwrap_or(true), Ordering::Relaxed);
+}
+
+pub fn is_enabled() -> bool {
+    forced().unwrap_or_else(|| SETTING.load(Ordering::Relaxed))
+}
+
+pub fn status() -> String {
+    let state = if is_enabled() { "on" } else { "off" };
+    format!("Pre-upscale firefly filter: {state}.")
+}
+
 pub(crate) fn enabled_from(value: Option<&str>, legacy: Option<&str>, flags: u32, negated: bool) -> bool {
     let chosen = value.or(legacy).map(str::trim);
     let on = !matches!(
@@ -148,13 +178,17 @@ impl Filter {
         let legacy = LEGACY.get_or_init(|| std::env::var(LEGACY_SWITCH).ok());
         static MOTION: OnceLock<Option<String>> = OnceLock::new();
         let _motion = MOTION.get_or_init(|| std::env::var(MOTION_SWITCH).ok());
+        let can_run = flags & FFX_HDR != 0
+            && flags & FFX_DEPTH_INVERTED != 0
+            && !negated
+            && forced() != Some(false);
         let active = enabled_from(primary.as_deref(), legacy.as_deref(), flags, negated);
         tracing::info!(
             active,
             motion_checks = motion_on(_motion.as_deref()),
             "upscaler: pre-upscale temporal lighting filter ({SWITCH})"
         );
-        Self(active.then(|| Box::new(Mutex::new(State::default()))))
+        Self(can_run.then(|| Box::new(Mutex::new(State::default()))))
     }
 
     pub(crate) fn evaluate<R>(
@@ -170,6 +204,10 @@ impl Filter {
             return evaluate(original, false);
         };
         let mut state = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_enabled() {
+            state.previous = None;
+            return evaluate(original, false);
+        }
         let Some(now) = (!state.failed && compatible(inputs))
             .then(|| {
                 Sample::new(

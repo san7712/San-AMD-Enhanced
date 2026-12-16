@@ -108,33 +108,73 @@ impl Sharpener {
     }
 }
 
-fn forced_of(mode: Option<&str>, cas_env: Option<&str>) -> Option<Sharpener> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SharpenMode {
+    #[default]
+    Auto,
+    Cas,
+    Nis,
+    Off,
+}
+
+impl SharpenMode {
+    pub const ALL: [SharpenMode; 4] = [
+        SharpenMode::Auto,
+        SharpenMode::Cas,
+        SharpenMode::Nis,
+        SharpenMode::Off,
+    ];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            SharpenMode::Auto => "auto",
+            SharpenMode::Cas => "cas",
+            SharpenMode::Nis => "nis",
+            SharpenMode::Off => "off",
+        }
+    }
+
+    fn of_index(i: u8) -> SharpenMode {
+        SharpenMode::ALL.get(usize::from(i)).copied().unwrap_or_default()
+    }
+}
+
+fn forced_mode_of(mode: Option<&str>, cas_env: Option<&str>) -> Option<SharpenMode> {
     if let Some(cas) = cas_env.map(str::trim).filter(|v| !v.is_empty()) {
         match cas.to_ascii_lowercase().as_str() {
-            "1" | "on" | "true" | "yes" => return Some(Sharpener::Cas),
-            "0" | "off" | "false" | "no" => return Some(Sharpener::Nis),
+            "1" | "on" | "true" | "yes" => return Some(SharpenMode::Cas),
+            "0" | "off" | "false" | "no" => return Some(SharpenMode::Nis),
             _ => {}
         }
     }
     let value = mode?.trim();
-    if value == "0" {
-        return Some(Sharpener::Nis);
+    if value.eq_ignore_ascii_case("cas") {
+        Some(SharpenMode::Cas)
+    } else if value.eq_ignore_ascii_case("nis") || value == "0" {
+        Some(SharpenMode::Nis)
+    } else if value.eq_ignore_ascii_case("off") {
+        Some(SharpenMode::Off)
+    } else {
+        None
     }
-    Sharpener::of_word(value)
 }
 
-pub fn forced() -> Option<Sharpener> {
-    static FORCED: OnceLock<Option<Sharpener>> = OnceLock::new();
+pub fn forced_mode() -> Option<SharpenMode> {
+    static FORCED: OnceLock<Option<SharpenMode>> = OnceLock::new();
     *FORCED.get_or_init(|| {
         let mode = std::env::var(SWITCH).ok().filter(|v| !v.trim().is_empty());
         let cas = std::env::var(CAS_SWITCH).ok().filter(|v| !v.trim().is_empty());
-        let forced = forced_of(mode.as_deref(), cas.as_deref());
+        let forced = forced_mode_of(mode.as_deref(), cas.as_deref());
         match (&mode, &cas, forced) {
             (Some(v), None, None) if !v.eq_ignore_ascii_case("auto") => {
-                tracing::warn!("sharpening: {SWITCH}={v} is none of nis, cas, auto or 0; the default sharpener is used");
+                tracing::warn!("sharpening: {SWITCH}={v} is none of auto, cas, nis, off or 0; auto is used");
             }
-            (_, _, Some(s)) => {
-                tracing::info!(sharpener = s.word(), "sharpening: sharpener fixed by env ({SWITCH}/{CAS_SWITCH})");
+            (_, _, Some(m)) => {
+                tracing::info!(mode = m.word(), "sharpening: mode fixed by env ({SWITCH}/{CAS_SWITCH})");
             }
             _ => {}
         }
@@ -142,7 +182,43 @@ pub fn forced() -> Option<Sharpener> {
     })
 }
 
+fn forced_of(mode: Option<&str>, cas_env: Option<&str>) -> Option<Sharpener> {
+    match forced_mode_of(mode, cas_env) {
+        Some(SharpenMode::Cas) => Some(Sharpener::Cas),
+        Some(SharpenMode::Nis) => Some(Sharpener::Nis),
+        _ => None,
+    }
+}
+
+pub fn forced() -> Option<Sharpener> {
+    match forced_mode() {
+        Some(SharpenMode::Cas) => Some(Sharpener::Cas),
+        Some(SharpenMode::Nis) => Some(Sharpener::Nis),
+        _ => None,
+    }
+}
+
 static SETTING: AtomicU8 = AtomicU8::new(0);
+static MODE_SETTING: AtomicU8 = AtomicU8::new(0);
+static CAS_SHARPNESS_SETTING: AtomicU32 = AtomicU32::new(0x3F00_0000); // 0.5f32
+
+pub fn set_mode(mode: SharpenMode) {
+    MODE_SETTING.store(mode.index() as u8, Relaxed);
+    let legacy = match mode {
+        SharpenMode::Cas => Sharpener::Cas,
+        SharpenMode::Auto | SharpenMode::Nis | SharpenMode::Off => Sharpener::Nis,
+    };
+    SETTING.store(legacy.index() as u8, Relaxed);
+}
+
+pub fn active_mode() -> SharpenMode {
+    forced_mode().unwrap_or_else(|| SharpenMode::of_index(MODE_SETTING.load(Relaxed)))
+}
+
+pub fn set_cas_sharpness(strength: f64) {
+    let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.5 };
+    CAS_SHARPNESS_SETTING.store(s.to_bits(), Relaxed);
+}
 
 #[allow(dead_code)]
 pub fn set(sharpener: Sharpener) {
@@ -168,7 +244,10 @@ pub fn setting() -> Sharpener {
 }
 
 pub fn wanted() -> Sharpener {
-    forced().unwrap_or_else(setting)
+    match active_mode() {
+        SharpenMode::Cas => Sharpener::Cas,
+        SharpenMode::Auto | SharpenMode::Nis | SharpenMode::Off => Sharpener::Nis,
+    }
 }
 
 fn strength_override_of(val: Option<&str>) -> Option<f32> {
@@ -202,12 +281,18 @@ fn default_cas_strength(wanted: Sharpener, asked: f32) -> f32 {
 
 /// The strength asked for, 0 (off) to 1.
 pub fn strength() -> f32 {
-    default_cas_strength(wanted(), f32::from_bits(ASKED.load(Relaxed)))
+    match active_mode() {
+        SharpenMode::Off => 0.0,
+        SharpenMode::Cas => env_strength().unwrap_or_else(|| f32::from_bits(CAS_SHARPNESS_SETTING.load(Relaxed))),
+        SharpenMode::Auto | SharpenMode::Nis => {
+            default_cas_strength(wanted(), f32::from_bits(ASKED.load(Relaxed)))
+        }
+    }
 }
 
 /// Whether FSR should run its built-in RCAS pass instead of post-upscale CAS.
 pub(crate) fn fsr_uses_rcas() -> bool {
-    wanted() != Sharpener::Cas
+    matches!(active_mode(), SharpenMode::Auto | SharpenMode::Nis)
 }
 
 pub(crate) fn pass_for(by: u32, strength: f32, wanted: Sharpener) -> Option<Sharpener> {
@@ -656,6 +741,9 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
 
 /// For the settings menu: which sharpener runs, or why none.
 pub fn status() -> String {
+    if active_mode() == SharpenMode::Off {
+        return "Sharpening disabled (Off).".to_owned();
+    }
     let strength = strength();
     if strength <= 0.0 {
         return larp_core::i18n::text("status.sharpen_off").to_owned();
@@ -722,5 +810,24 @@ mod tests {
         assert_eq!(pass_for(crate::dlss::DLSS, 0.5, Sharpener::Cas), Some(Sharpener::Cas));
         assert_eq!(pass_for(crate::dlss::OWN, 0.5, Sharpener::Cas), Some(Sharpener::Cas));
         assert_eq!(pass_for(crate::dlss::DLSS, 0.0, Sharpener::Cas), None);
+
+        assert_eq!(forced_mode_of(Some("off"), None), Some(SharpenMode::Off));
+        assert_eq!(forced_mode_of(Some("auto"), None), None);
+        assert_eq!(forced_mode_of(Some("CAS"), None), Some(SharpenMode::Cas));
+        assert_eq!(forced_mode_of(Some("NIS"), None), Some(SharpenMode::Nis));
+
+        set_mode(SharpenMode::Off);
+        assert_eq!(strength(), 0.0);
+        assert!(!fsr_uses_rcas());
+
+        set_mode(SharpenMode::Cas);
+        set_cas_sharpness(0.75);
+        assert_eq!(wanted(), Sharpener::Cas);
+        assert!(!fsr_uses_rcas());
+        assert!((strength() - 0.75).abs() < 1e-6);
+
+        set_cas_sharpness(0.5);
+        set_mode(SharpenMode::Auto);
+        assert!(fsr_uses_rcas());
     }
 }

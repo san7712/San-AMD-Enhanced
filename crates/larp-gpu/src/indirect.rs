@@ -459,8 +459,10 @@ impl Parts {
 }
 
 pub(crate) fn parts_from(split8: Option<&str>, asked: Option<&str>) -> Parts {
-    if split8.map(str::trim) == Some("0") {
-        return Parts::Fixed(SPLIT);
+    match split8.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => return Parts::Fixed(SPLIT),
+        Some("1" | "on" | "true" | "yes") => return Parts::Fixed(SPLIT_WIDE),
+        _ => {}
     }
     match asked.map(str::trim) {
         Some("4" | "0") => Parts::Fixed(SPLIT),
@@ -990,6 +992,10 @@ mod tests {
         assert_eq!(split_parts_for_cap(OverKind::ByContent, 5120, 2160, SPLIT_WIDE), 8);
 
         assert_eq!(parts_from(Some("0"), None), Parts::Fixed(SPLIT));
+        assert_eq!(parts_from(Some("off"), None), Parts::Fixed(SPLIT));
+        assert_eq!(parts_from(Some("on"), None), Parts::Fixed(SPLIT_WIDE));
+        assert_eq!(parts_from(Some("1"), None), Parts::Fixed(SPLIT_WIDE));
+        assert_eq!(parts_from(Some("auto"), None), Parts::Auto);
         assert_eq!(parts_from(None, Some("6")), Parts::Fixed(SPLIT_SIX));
         assert_eq!(parts_from(None, Some("8")), Parts::Fixed(SPLIT_WIDE));
         assert_eq!(parts_from(None, None), Parts::Auto);

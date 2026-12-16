@@ -145,6 +145,14 @@ pub(crate) fn block_size() -> u64 {
     BLOCK_SIZE.get().copied().unwrap_or(BLOCK_LARGE)
 }
 
+pub(crate) fn status_short() -> String {
+    if ALLOCATOR.get().is_some_and(Option::is_some) {
+        format!("{}x{}M", POOL_COUNT, block_size() >> 20)
+    } else {
+        "Standby".to_owned()
+    }
+}
+
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any

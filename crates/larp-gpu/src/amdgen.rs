@@ -95,6 +95,13 @@ pub(crate) fn is_amd() -> bool {
     HOST_GEN.get().is_some_and(|&(is_amd, _, _)| is_amd)
 }
 
+/// True when the host GPU is an AMD RDNA 4 adapter (RX 9000 series).
+pub(crate) fn is_rdna4() -> bool {
+    HOST_GEN
+        .get()
+        .is_some_and(|&(is_amd, generation, _)| is_amd && matches!(generation, Some(AmdGen::Rdna4)))
+}
+
 /// True when the host GPU is an AMD RDNA 3 adapter (RX 7000).
 pub(crate) fn is_rdna3(vendor: u32, device: u32) -> bool {
     vendor == 0x1002 && matches!(generation(device), Some(AmdGen::Rdna3))

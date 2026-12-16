@@ -91,6 +91,17 @@ pub(crate) fn in_place_bytes() -> u64 {
     STATS[ALIVE_BYTES].load(Relaxed)
 }
 
+pub(crate) fn status_short() -> String {
+    let mb = in_place_bytes() >> 20;
+    match mode() {
+        Mode::Off => "Off".to_owned(),
+        Mode::Auto if mb > 0 => format!("Auto ({mb}M)"),
+        Mode::Auto => "Auto".to_owned(),
+        Mode::On if mb > 0 => format!("On ({mb}M)"),
+        Mode::On => "On".to_owned(),
+    }
+}
+
 fn refused(kind: usize, bytes: u64) {
     STATS[kind].fetch_add(1, Relaxed);
     STATS[kind + BYTES].fetch_add(bytes, Relaxed);

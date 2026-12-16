@@ -1,0 +1,165 @@
+//! Windows 11 FSR Ray Regeneration runtime gate (`LARP_FSR_RAY_REGEN`, default `Off`).
+//!
+//! Gates FidelityFX Ray Regeneration on Windows 11 (build >= 22000) and
+//! AMD RDNA 4 / supported AMD hardware with an available FSR 4 upscaler
+//! runtime, falling back cleanly to standard RT denoising if unavailable.
+
+use std::ffi::c_void;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(crate) const SWITCH: &str = "LARP_FSR_RAY_REGEN";
+const WIN11_BUILD: u32 = 22_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gate {
+    Disabled,
+    Enabled,
+    Fallback(&'static str),
+}
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static REASON: OnceLock<&'static str> = OnceLock::new();
+
+pub(crate) fn parse_requested(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+pub(crate) fn decide(
+    requested: bool,
+    win11: bool,
+    supported_amd_hw: bool,
+    fsr_ready: bool,
+) -> Gate {
+    if !requested {
+        return Gate::Disabled;
+    }
+    if !win11 {
+        return Gate::Fallback("requires Windows 11 (build >= 22000)");
+    }
+    if !supported_amd_hw {
+        return Gate::Fallback("requires AMD RDNA 4 / supported AMD hardware");
+    }
+    if !fsr_ready {
+        return Gate::Fallback("FidelityFX FSR 4 runtime unavailable");
+    }
+    Gate::Enabled
+}
+
+#[repr(C)]
+struct OsVersionInfoW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+}
+
+/// Queries Windows OS build via `ntdll.dll!RtlGetVersion` (unshimmed by app manifests).
+pub(crate) fn is_windows_11() -> bool {
+    static WIN11: OnceLock<bool> = OnceLock::new();
+    *WIN11.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        // SAFETY: `ntdll.dll` is always loaded in Win32 processes and `RtlGetVersion`
+        // accepts a sized `OSVERSIONINFOW` struct.
+        unsafe {
+            let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+            let module = GetModuleHandleW(ntdll.as_ptr());
+            if module.is_null() {
+                return false;
+            }
+            let Some(proc) = GetProcAddress(module, c"RtlGetVersion".as_ptr().cast()) else {
+                return false;
+            };
+            let rtl_get_version: unsafe extern "system" fn(*mut c_void) -> i32 =
+                std::mem::transmute(proc);
+            let mut info = OsVersionInfoW {
+                dw_os_version_info_size: size_of::<OsVersionInfoW>() as u32,
+                dw_major_version: 0,
+                dw_minor_version: 0,
+                dw_build_number: 0,
+                dw_platform_id: 0,
+                sz_csd_version: [0; 128],
+            };
+            if rtl_get_version((&raw mut info).cast()) != 0 {
+                return false;
+            }
+            info.dw_major_version > 10
+                || (info.dw_major_version == 10 && info.dw_build_number >= WIN11_BUILD)
+        }
+    })
+}
+
+fn has_fsr4_provider() -> bool {
+    crate::ffx::versions(crate::ffx::CREATE_UPSCALE)
+        .iter()
+        .any(|(_, name)| name.starts_with("4."))
+}
+
+/// Evaluates `LARP_FSR_RAY_REGEN` against OS, GPU architecture, and FidelityFX readiness.
+/// Falls back safely to standard RT denoising if any requirement is unmet.
+pub(crate) fn evaluate() -> bool {
+    let requested = parse_requested(std::env::var(SWITCH).ok().as_deref());
+    let win11 = is_windows_11();
+    let fsr4_listed = crate::fsr::ready() && has_fsr4_provider();
+    let supported_amd = crate::amdgen::is_rdna4() || (crate::amdgen::is_amd() && fsr4_listed);
+    let fsr_ready = crate::fsr::ready() && fsr4_listed;
+
+    let gate = decide(requested, win11, supported_amd, fsr_ready);
+    let enabled = gate == Gate::Enabled;
+    ACTIVE.store(enabled, Ordering::Relaxed);
+    let _ = REASON.get_or_init(|| match gate {
+        Gate::Disabled => {
+            tracing::debug!("ray regeneration: off ({SWITCH} unset/off; standard RT denoising)");
+            "off (standard RT denoising)"
+        }
+        Gate::Enabled => {
+            tracing::info!("ray regeneration: enabled (Win11 + AMD RDNA 4 / FSR 4)");
+            "enabled (Win11 + FSR 4)"
+        }
+        Gate::Fallback(why) => {
+            tracing::warn!(
+                reason = why,
+                "ray regeneration: unavailable ({why}); falling back to standard RT denoising"
+            );
+            why
+        }
+    });
+    enabled
+}
+
+#[allow(dead_code)]
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
+pub fn status() -> &'static str {
+    REASON.get().copied().unwrap_or("off (standard RT denoising)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_off_and_gates_on_win11_rdna4_and_fsr4() {
+        assert!(!parse_requested(None));
+        assert!(!parse_requested(Some("")));
+        assert!(!parse_requested(Some("0")));
+        assert!(!parse_requested(Some("off")));
+        assert!(parse_requested(Some("1")));
+        assert!(parse_requested(Some("on")));
+        assert!(parse_requested(Some("TRUE")));
+
+        assert_eq!(decide(false, true, true, true), Gate::Disabled);
+        assert!(matches!(decide(true, false, true, true), Gate::Fallback(_)));
+        assert!(matches!(decide(true, true, false, true), Gate::Fallback(_)));
+        assert!(matches!(decide(true, true, true, false), Gate::Fallback(_)));
+        assert_eq!(decide(true, true, true, true), Gate::Enabled);
+    }
+}

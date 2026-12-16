@@ -94,10 +94,24 @@ pub fn set(level: Level) {
             ),
             None => tracing::info!(
                 level = level.word(),
-                "anisotropic filtering: updated, from the next present"
+                "anisotropic filtering: updated, remaking samplers"
             ),
         }
     }
+    if crate::host::host().is_some() {
+        presented();
+    }
+}
+
+pub fn status() -> String {
+    let label = match in_force() {
+        Level::Auto => "auto (title default)",
+        Level::X2 => "2x",
+        Level::X4 => "4x",
+        Level::X8 => "8x",
+        Level::X16 => "16x",
+    };
+    format!("Anisotropic filtering: {label}.")
 }
 
 pub fn setting() -> Level {

@@ -94,6 +94,10 @@ fn card(device: &ID3D12Device) -> Card {
 
 static CHOSEN: OnceLock<bool> = OnceLock::new();
 
+pub(crate) fn active() -> Option<bool> {
+    CHOSEN.get().copied()
+}
+
 pub(crate) fn on(device: &ID3D12Device) -> bool {
     *CHOSEN.get_or_init(|| {
         let value = std::env::var("LARP_GPU_UPLOAD_HEAPS").ok();

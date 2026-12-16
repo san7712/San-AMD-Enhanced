@@ -5,6 +5,7 @@
 //! accumulation to eliminate night/interior orange-dot artifacts.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_shader::{ResourceType, RootType};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -34,18 +35,37 @@ pub(crate) fn requested(value: Option<&str>, rt_fallback_on: bool) -> bool {
     }
 }
 
-fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+static SETTING: AtomicBool = AtomicBool::new(true);
+
+pub fn forced() -> Option<bool> {
+    static FORCED: OnceLock<Option<bool>> = OnceLock::new();
+    *FORCED.get_or_init(|| {
         let raw = std::env::var(SWITCH).ok();
-        let on = requested(raw.as_deref(), false);
+        let forced = match raw.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("0" | "off" | "false" | "no") => Some(false),
+            Some("1" | "on" | "true" | "yes") => Some(true),
+            _ => None,
+        };
         tracing::info!(
-            on,
+            on = forced.unwrap_or(true),
             override_env = raw.as_deref().unwrap_or("auto"),
             "interior: diffuse resolve peak limiter ({SWITCH})"
         );
-        on
+        forced
     })
+}
+
+pub fn set(on: Option<bool>) {
+    SETTING.store(on.unwrap_or(true), Ordering::Relaxed);
+}
+
+pub fn status() -> String {
+    let state = if enabled() { "on" } else { "off" };
+    format!("Interior peak limiter: {state}.")
+}
+
+fn enabled() -> bool {
+    forced().unwrap_or_else(|| SETTING.load(Ordering::Relaxed))
 }
 
 fn eligible(hash: &str, replaced: bool) -> bool {
