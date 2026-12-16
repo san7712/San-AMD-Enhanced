@@ -762,7 +762,7 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
 
-            let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+            let groups = crate::cardmem::video_memory_groups();
             let [busy, copied, prep_ms] =
                 [&BUSY, &COPIED, &PREP_MS].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();

@@ -1363,6 +1363,20 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     retired.push_back((started, bytes, Box::new(object)));
 }
 
+/// Retire a release-only batch after in-flight submissions (#6291).
+pub(crate) fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usize, object: Vec<T>) {
+    debug_assert_eq!(entries, object.len());
+    if STARTED.load(Ordering::Acquire) <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(entries as u64, Ordering::Relaxed);
+        drop(object);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(entries as u64, Ordering::Relaxed);
+    let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+    let started = STARTED.load(Ordering::Acquire);
+    retired.push_back((started, bytes, Box::new(object)));
+}
+
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
     static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
         OnceLock::new();
@@ -15036,7 +15050,6 @@ impl Meter {
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         crate::record_lean::line(frames);
-        crate::record_workers::log(frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
@@ -15054,6 +15067,7 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        pgo_maybe_reset_after_compile(draws, dropped, crate::pipeline::making());
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -15317,8 +15331,6 @@ impl Meter {
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
-            #[cfg(feature = "pgo-gen")]
-            pgo_maybe_reset_after_compile(draws, dropped, crate::pipeline::making());
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
@@ -15372,36 +15384,102 @@ impl Meter {
     }
 }
 
-#[cfg(feature = "pgo-gen")]
-fn pgo_maybe_reset_after_compile(draws: f64, dropped: f64, making: u64) {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+/// Optional zero-feature LLVM PGO counter reset hook registered by `larp-hle`.
+static ON_PGO_RESET: OnceLock<fn() -> bool> = OnceLock::new();
 
-    static PGO_RESET_DONE: AtomicBool = AtomicBool::new(false);
-    static PGO_STEADY_TICKS: AtomicU32 = AtomicU32::new(0);
+/// Registers the LLVM PGO counter reset callback (backed by COFF `/ALTERNATENAME`).
+pub fn on_pgo_reset(reset: fn() -> bool) {
+    let _ = ON_PGO_RESET.set(reset);
+}
 
-    if PGO_RESET_DONE.load(Ordering::Relaxed) {
-        return;
+/// State machine gating the one-shot post-compile PGO counter reset.
+struct PgoResetGate {
+    steady_ticks: std::sync::atomic::AtomicU32,
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl PgoResetGate {
+    const fn new() -> Self {
+        Self {
+            steady_ticks: std::sync::atomic::AtomicU32::new(0),
+            done: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
-    if draws >= 500.0 && dropped < 1.0 && making <= 4 {
-        let ticks = PGO_STEADY_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-        if ticks >= 2 && !PGO_RESET_DONE.swap(true, Ordering::SeqCst) {
-            unsafe extern "C" {
-                fn __llvm_profile_reset_counters();
-            }
-            // SAFETY: Linked by `-Cprofile-generate` (`compiler-rt` profile runtime).
-            // Resets all block/edge and value-profiling counters to zero once startup
-            // shader & pipeline compilation has finished and 3D gameplay is steady.
-            unsafe { __llvm_profile_reset_counters() };
-            tracing::info!(
-                draws = draws as u64,
-                making,
-                dropped = dropped as u64,
-                "PGO: startup/shader compile finished & gameplay steady -> RESET LLVM PGO COUNTERS TO 0! Gameplay profiling is now active."
-            );
+    /// Returns `true` exactly once when `draws >= 500.0 && dropped < 1.0 && making <= 4`
+    /// has held for 2 consecutive report ticks.
+    fn should_trigger(&self, draws: f64, dropped: f64, making: u64) -> bool {
+        if self.done.load(Ordering::Relaxed) {
+            return false;
         }
-    } else {
-        PGO_STEADY_TICKS.store(0, Ordering::Relaxed);
+        if draws >= 500.0 && dropped < 1.0 && making <= 4 {
+            let ticks = self.steady_ticks.fetch_add(1, Ordering::Relaxed) + 1;
+            ticks >= 2 && !self.done.swap(true, Ordering::SeqCst)
+        } else {
+            self.steady_ticks.store(0, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+fn pgo_reset_after_compile_enabled() -> bool {
+    static ARMED: OnceLock<bool> = OnceLock::new();
+    *ARMED.get_or_init(|| {
+        std::env::var_os("LARP_PGO_RESET_AFTER_COMPILE")
+            .and_then(|v| {
+                v.to_str()
+                    .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            })
+            .unwrap_or(false)
+    })
+}
+
+static PGO_RESET_GATE: PgoResetGate = PgoResetGate::new();
+
+fn emit_pgo_reset(draws: u64, dropped: u64, making: u64) {
+    match ON_PGO_RESET.get().map(|f| f()) {
+        Some(true) => tracing::info!(
+            draws,
+            making,
+            dropped,
+            "pgo-reset: startup/shader compile finished & gameplay steady -> reset LLVM PGO counters to 0"
+        ),
+        Some(false) => tracing::info!(
+            draws,
+            making,
+            dropped,
+            "pgo-reset: noop, this build is not instrumented"
+        ),
+        None => tracing::warn!(
+            "pgo-reset: LARP_PGO_RESET_AFTER_COMPILE=1 armed but reset hook not registered"
+        ),
+    }
+}
+
+fn pgo_maybe_reset_after_compile(draws: f64, dropped: f64, making: u64) {
+    if !pgo_reset_after_compile_enabled() {
+        return;
+    }
+    if !PGO_RESET_GATE.should_trigger(draws, dropped, making) {
+        return;
+    }
+    emit_pgo_reset(draws as u64, dropped as u64, making);
+}
+
+#[cfg(test)]
+mod pgo_reset_gate_tests {
+    use super::PgoResetGate;
+
+    #[test]
+    fn pgo_reset_gate_requires_two_consecutive_steady_ticks_and_fires_once() {
+        let gate = PgoResetGate::new();
+        assert!(!gate.should_trigger(600.0, 0.0, 0));
+        // Dip resets streak.
+        assert!(!gate.should_trigger(200.0, 0.0, 0));
+        assert!(!gate.should_trigger(600.0, 0.0, 4));
+        assert!(gate.should_trigger(600.0, 0.5, 4));
+        // One-shot: never fires again.
+        assert!(!gate.should_trigger(600.0, 0.0, 0));
     }
 }
 

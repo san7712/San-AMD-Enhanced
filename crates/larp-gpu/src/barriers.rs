@@ -81,7 +81,7 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL,
     D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
     ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
@@ -1679,55 +1679,6 @@ struct Buffer {
     size: u64,
 }
 const _: () = assert!(size_of::<Buffer>() == size_of::<D3D12_BUFFER_BARRIER>());
-
-/// Records the wait after an indirect-argument clamp on `list`'s scratch
-/// buffer `dst`, scoped strictly to `dst` instead of a global pipeline barrier
-/// so unrelated GPU work can overlap.
-pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
-    #[cfg(feature = "diagnostics")]
-    {
-        list.note_op(|| {
-            format!(
-                "wait (ours, after a clamp): buffer ({:#x}) compute:uav -> execute-indirect:indirect-argument",
-                dst.as_raw() as usize,
-            )
-        });
-        recorded(list, stats::SITE_CLAMP_AFTER);
-        crate::passes::by(stats::SITE_CLAMP_AFTER);
-    }
-    list.mark_non_state_cmd();
-    let barrier = Buffer {
-        sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
-        access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
-        resource: dst.as_raw(),
-        offset: 0,
-        size: u64::MAX,
-    };
-    let group = D3D12_BARRIER_GROUP {
-        Type: D3D12_BARRIER_TYPE_BUFFER,
-        NumBarriers: 1,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: (&barrier as *const Buffer).cast() },
-    };
-    // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
-    // `barrier` outlives the call, and `dst` is borrowed from the caller.
-    unsafe { list.list7.Barrier(&[group]) };
-}
-
-/// Records a compute-to-compute UAV global barrier on `list`.
-/// Used before `214cae4f6e1ef745` (exposure histogram sums) which the title
-/// dispatches right after clearing the histograms without a barrier.
-pub(crate) fn compute_uav(list: &HostList) {
-    flush_for_dispatch(list);
-    list.mark_non_state_cmd();
-    record(
-        &list.list7,
-        &[Global {
-            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
-            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
-        }],
-        &[],
-    );
-}
 
 /// Records a single global barrier on `list`, flushing any pending barriers first.
 pub(crate) fn global(list: &HostList, barrier: Global) {

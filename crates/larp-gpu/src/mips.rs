@@ -2073,6 +2073,11 @@ pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
 }
 
+/// Trims kept mip textures immediately when VRAM pressure warrants it (off-thread spill guard).
+pub(crate) fn trim_if_needed() {
+    with_mips(|m| m.store.trim());
+}
+
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
 /// answered from the store is still read and detiled as before, and the
 /// hash of each piece it detiles is compared with the hash of what filled

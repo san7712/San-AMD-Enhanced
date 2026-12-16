@@ -1694,44 +1694,81 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    let_go_idle_from(&LOOSE, &CARDED, idle_window_test, retire_idle);
+}
+
+fn idle_window_test() -> impl Fn(&Shadow) -> bool {
     const IDLE_FRAMES: u64 = 4;
-    let gone: Vec<Arc<Shadow>> = {
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    // Not taken from upstream 8265eab: letting a window in the card's memory go after 2 s
+    // when the card is at its target. An RX 6800 XT on 4.5 faulted in a freed heap of placed
+    // buffers right after loading a save (larp-amd issue 236); 4.5.1 waits as 4.4 did.
+    move |s| {
+        !s.owned
+            && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+            && crate::host::references(&s.buffer) == 1
+    }
+}
+
+fn let_go_idle_from<T, F: Fn(&T) -> bool>(
+    loose: &Mutex<BTreeMap<(u64, u64), Arc<T>>>,
+    carded: &Mutex<Vec<std::sync::Weak<T>>>,
+    prepare: impl FnOnce() -> F,
+    retire: impl FnOnce(Vec<Arc<T>>),
+) {
+    // Skip memory queries on an empty sweep and keep them outside the map lock.
+    if loose.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        if let Ok(mut carded) = carded.try_lock() {
+            carded.retain(|weak| weak.strong_count() > 0);
+        }
+        return;
+    }
+    let idle = prepare();
+    let gone: Vec<_> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            return;
-        }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // Not taken from upstream 8265eab: letting a window in the card's memory go after 2 s
-        // when the card is at its target. An RX 6800 XT on 4.5 faulted in a freed heap of placed
-        // buffers right after loading a save (larp-amd issue 236); 4.5.1 waits as 4.4 did.
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let mut map = loose.lock().unwrap_or_else(|e| e.into_inner());
+        map.extract_if(.., |_, s| Arc::strong_count(s) == 1 && idle(s))
+            .map(|(_, s)| s)
+            .collect()
     };
     if !gone.is_empty() {
-        let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
-        crate::host::trail(|| {
-            format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
-        });
+        retire(gone);
     }
-    for shadow in gone {
-        LET_GO[0].fetch_add(1, Ordering::Relaxed);
-        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Hand off release-only Shadow drop to bounded larp-reaper once
-        // in-flight submissions complete (never blocks the submit thread).
-        crate::host::retire_release(shadow.len as usize, shadow);
+    if let Ok(mut carded) = carded.try_lock() {
+        carded.retain(|weak| weak.strong_count() > 0);
+    }
+}
+
+fn retire_idle(gone: Vec<Arc<Shadow>>) {
+    let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+    crate::host::trail(|| {
+        format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
+    });
+    LET_GO[0].fetch_add(went as u64, Ordering::Relaxed);
+    LET_GO[1].fetch_add(bytes, Ordering::Relaxed);
+    batch_shadow_chunks(gone, |s| s.len, |bytes, batch| {
+        crate::host::retire_release_many(batch.len(), bytes, batch);
+    });
+}
+
+const IDLE_SHADOW_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Keep oversized windows intact in their own batch.
+fn batch_shadow_chunks<T>(items: Vec<T>, len_of: impl Fn(&T) -> u64, mut emit: impl FnMut(usize, Vec<T>)) {
+    let mut batch = Vec::new();
+    let mut bytes = 0usize;
+    for item in items {
+        let len = usize::try_from(len_of(&item)).unwrap_or(usize::MAX);
+        if !batch.is_empty() && bytes.saturating_add(len) > IDLE_SHADOW_BATCH_BYTES {
+            emit(bytes, std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(len);
+        batch.push(item);
+    }
+    if !batch.is_empty() {
+        emit(bytes, batch);
     }
 }
 
@@ -5834,5 +5871,75 @@ mod promotion_cooldown_tests {
         });
         assert!(!can_demote_after_promotion(second, 1_000));
         assert!(!can_demote_after_promotion(second, 1_000_000));
+    }
+}
+
+#[cfg(test)]
+mod batch_idle_shadow_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn batch_shadow_chunks_splits_at_16_mib_and_keeps_oversized_intact() {
+        let items = vec![
+            (1u32, 6u64 << 20),
+            (2, 6 << 20),
+            (3, 6 << 20),
+            (4, 24 << 20),
+            (5, 2 << 20),
+        ];
+        let mut batches = Vec::new();
+        batch_shadow_chunks(items, |x| x.1, |bytes, batch| {
+            batches.push((bytes, batch.into_iter().map(|x| x.0).collect::<Vec<_>>()));
+        });
+        assert_eq!(
+            batches,
+            vec![
+                (12 << 20, vec![1, 2]),
+                (6 << 20, vec![3]),
+                (24 << 20, vec![4]),
+                (2 << 20, vec![5]),
+            ]
+        );
+    }
+
+    #[test]
+    fn let_go_idle_from_skips_prepare_when_empty_and_extracts_unique_idle_entries() {
+        let loose: Mutex<BTreeMap<(u64, u64), Arc<(u64, bool)>>> = Mutex::new(BTreeMap::new());
+        let carded: Mutex<Vec<std::sync::Weak<(u64, bool)>>> = Mutex::new(Vec::new());
+        let prepared = AtomicBool::new(false);
+        let_go_idle_from(
+            &loose,
+            &carded,
+            || {
+                prepared.store(true, Ordering::Relaxed);
+                |_| true
+            },
+            |_| panic!("empty loose should not retire"),
+        );
+        assert!(!prepared.load(Ordering::Relaxed));
+
+        let idle = Arc::new((100, true));
+        let held = Arc::new((200, true));
+        let held_extra = Arc::clone(&held);
+        let busy = Arc::new((300, false));
+        {
+            let mut m = loose.lock().unwrap();
+            m.insert((0, 100), idle);
+            m.insert((100, 200), held);
+            m.insert((200, 300), busy);
+        }
+        let mut retired = Vec::new();
+        let_go_idle_from(
+            &loose,
+            &carded,
+            || |entry: &(u64, bool)| entry.1,
+            |gone| retired = gone.into_iter().map(|a| a.0).collect(),
+        );
+        assert_eq!(retired, vec![100]);
+        let m = loose.lock().unwrap();
+        assert!(m.contains_key(&(100, 200)));
+        assert!(m.contains_key(&(200, 300)));
+        drop(held_extra);
     }
 }

@@ -60,23 +60,6 @@ impl Written {
         self.note(page, asking, mode() != 0)
     }
 
-    /// Clears tracked pages and chunk marks overlapping `[first, last)` in tests.
-    #[cfg(test)]
-    pub(crate) fn clear_range(&mut self, first: usize, last: usize) {
-        if first >= last {
-            return;
-        }
-        let keys: Vec<usize> = self.pages.range(first..last).map(|(&p, _)| p).collect();
-        for p in keys {
-            self.pages.remove(&p);
-        }
-        let chunks = first / CHUNK_PAGES..last.div_ceil(CHUNK_PAGES);
-        let mark_keys: Vec<usize> = self.marks.range(chunks).map(|(&c, _)| c).collect();
-        for c in mark_keys {
-            self.marks.remove(&c);
-        }
-    }
-
     fn note(&mut self, page: usize, asking: u64, mark: bool) -> Option<u64> {
         if mark {
             self.notes += 1;

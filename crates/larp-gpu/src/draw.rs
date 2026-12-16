@@ -518,12 +518,6 @@ pub(crate) struct State {
     /// [`DRAWN`] / [`DISPATCHED`], avoiding a global atomic RMW per draw.
     local_drawn: u64,
     local_dispatched: u64,
-    /// Monotonic generation bumped when `set_constants` actually changes values
-    /// (graphics [0], compute [1]).
-    consts_gen: [u64; 2],
-    /// Fast-bind cache for consecutive draws/dispatches where pipeline, heaps,
-    /// descriptor tables, and root views have not changed (graphics [0], compute [1]).
-    bind_cache: [BindCache; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -596,36 +590,6 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
         .take_while(|(a, b)| a == b)
         .count();
     first..new.len() - tail
-}
-
-#[derive(Default)]
-struct BindCache {
-    valid: bool,
-    pso: usize,
-    root: usize,
-    heaps: [usize; 2],
-    quad_bits: u32,
-    list_id: u64,
-    refresh_key: (u64, u64),
-    texture_writes: u64,
-    live_serial: u64,
-    moved: u64,
-    opened: u64,
-    seq: u64,
-    table_writes: u64,
-    frame: u64,
-    consts_gen: u64,
-    stage_values: [Vec<u32>; 2],
-}
-
-fn fast_bind_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_FAST_BIND").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -2824,8 +2788,6 @@ impl State {
             host_input,
             local_drawn,
             local_dispatched,
-            consts_gen: _,
-            bind_cache: _,
         } = self;
         if *local_drawn != 0 {
             DRAWN.0.fetch_add(*local_drawn, Ordering::Relaxed);
@@ -2873,7 +2835,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
-        let _ = noted;
+        noted.clear();
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -2995,6 +2957,7 @@ impl State {
         }
         self.quad_mask = None;
         self.quad_classed = None;
+        self.quad_bits = 0;
     }
 
     /// The title's quad sample mask (slot 142, vt+0x470): sixteen bits of
@@ -3006,6 +2969,7 @@ impl State {
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
         self.quad_mask = Some(mask);
         self.quad_classed = None;
+        self.quad_bits = 0;
         #[cfg(feature = "diagnostics")]
         {
             quad_count(QuadN::Set, 1);
@@ -3077,6 +3041,7 @@ impl State {
             self.quad_used();
         }
         let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
+            self.quad_bits = 0;
             return p;
         };
         #[cfg(feature = "diagnostics")]
@@ -3097,6 +3062,7 @@ impl State {
             _ => {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Whole, 1);
+                self.quad_bits = 0;
                 p
             }
         }
@@ -3537,10 +3503,8 @@ impl State {
             return memory.map_or(0, |m| m.base);
         }
         if kind == USER_VIEW_BIAS {
-            // ([`view_bias`]; a bind takes it with the list's memo,
-            // `State::bind`.)
             return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
-                crate::descriptor::host::find_in_list(a, 1).map(|s| shadow_bias(&s, a))
+                crate::shadow::find(a, 1).map(|s| shadow_bias(&s, a))
             });
         }
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {
@@ -3864,8 +3828,9 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
+        let slot = usize::from(compute);
         let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        if self.host_roots[slot] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -3874,17 +3839,24 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
+            self.host_roots[slot] = root;
             self.sent.begin(compute);
         }
+        let pso = p.pso.as_raw() as usize;
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != pso {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            self.host_pipeline = pso;
             // The title may release the pipeline before it submits the list.
-            list.keep_pipeline(&p.pso, &p.root, &p.name);
+            if !crate::perf_flags::bind_fast()
+                || self.noted.first(list.id(), pso, root, &p.name)
+            {
+                list.keep_pipeline(&p.pso, &p.root, &p.name);
+            } else if crate::record_lean::on(crate::record_lean::Piece::Subrender) {
+                crate::record_lean::count(crate::record_lean::Count::SubrenderHit);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -4878,7 +4850,6 @@ impl State {
                 list.list.SetComputeRoot32BitConstant(param, 0, dword);
             }
             self.sent.forget(true, param);
-            self.bind_cache[1].valid = false;
         } else {
             // SAFETY: an open list with everything set.
             unsafe { list.list.Dispatch(x, y, z) };
@@ -5755,7 +5726,6 @@ impl State {
     pub(crate) fn invalidate_compute_state(&mut self) {
         self.host_roots[1] = 0;
         self.host_pipeline = 0;
-        self.bind_cache[1].valid = false;
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {

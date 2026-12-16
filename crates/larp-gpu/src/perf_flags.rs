@@ -8,8 +8,10 @@ use std::sync::OnceLock;
 fn flag_on(val: Option<&std::ffi::OsStr>) -> bool {
     val.is_none_or(|v| {
         let s = v.to_string_lossy();
-        let t = s.trim();
-        t != "0" && !t.eq_ignore_ascii_case("off")
+        !matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
     })
 }
 
@@ -240,6 +242,42 @@ pub(crate) fn pieces_copy_unordered() -> bool {
         "LARP_PIECES_COPY_UNORDERED",
         "unordered copy-queue piece uploads",
     )
+}
+
+#[inline]
+pub(crate) fn memory_look_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_MEMORY_LOOK_ASIDE",
+        "1 Hz background DXGI QueryVideoMemoryInfo look-aside",
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpillTrimMode {
+    Auto,
+    On,
+    Off,
+}
+
+pub(crate) fn parse_spill_trim_mode(raw: Option<&str>) -> SpillTrimMode {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("") | Some("auto") => SpillTrimMode::Auto,
+        Some("1" | "on" | "true" | "yes") => SpillTrimMode::On,
+        Some("0" | "off" | "false" | "no") => SpillTrimMode::Off,
+        _ => SpillTrimMode::Auto,
+    }
+}
+
+#[inline]
+pub(crate) fn spill_trim_mode() -> SpillTrimMode {
+    static MODE: OnceLock<SpillTrimMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_spill_trim_mode(std::env::var("LARP_SPILL_TRIM").ok().as_deref());
+        tracing::info!(?mode, "perf: off-thread WDDM VRAM spill cache trim guard (LARP_SPILL_TRIM)");
+        mode
+    })
 }
 
 #[inline]

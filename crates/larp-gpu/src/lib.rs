@@ -39,7 +39,6 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 pub mod record_lean;
-mod record_workers;
 mod cold_skip;
 mod cullfirst;
 mod ownedslab;
@@ -161,7 +160,7 @@ mod writers;
 
 pub use host::{
     alt_enter, ask_borderless, borderless_status, on_background_thread, on_every_report, on_failure, on_frame_thread,
-    on_report, set_frame_threads,
+    on_pgo_reset, on_report, set_frame_threads,
 };
 
 /// Whether the host GPU adapter is an AMD device (`VendorId == 0x1002`).

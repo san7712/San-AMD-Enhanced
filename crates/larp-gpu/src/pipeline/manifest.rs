@@ -126,6 +126,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SPLIT8",
     "LARP_INDIRECT_PARTS",
     "LARP_FSR_RAY_REGEN",
+    "LARP_BIND_FAST",
+    "LARP_FAST_BIND",
+    "LARP_MEMORY_LOOK_ASIDE",
+    "LARP_SPILL_TRIM",
+    "LARP_DSTORAGE_PRIORITY",
+    "LARP_DSTORAGE_YIELD_MS",
+    "LARP_PGO_RESET_AFTER_COMPILE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
