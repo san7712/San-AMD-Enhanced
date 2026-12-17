@@ -169,6 +169,14 @@ static FINISHED: Aligned<std::sync::atomic::AtomicU64> = Aligned(std::sync::atom
 static IN_SUBMIT: Aligned<std::sync::atomic::AtomicUsize> = Aligned(std::sync::atomic::AtomicUsize::new(0));
 /// Highest submission number whose host queue fence signal has been emitted.
 static LAST_SIGNALLED_SUB: Aligned<std::sync::atomic::AtomicU64> = Aligned(std::sync::atomic::AtomicU64::new(0));
+/// Cached GPU completion state refreshed once per `Host::submit` / landing boundary
+/// so hot-path checks never invoke COM `ID3D12Fence::GetCompletedValue()`.
+static COMPLETED_SUBMISSION: Aligned<std::sync::atomic::AtomicU64> =
+    Aligned(std::sync::atomic::AtomicU64::new(0));
+static COMPLETED_GFX_FENCE: Aligned<std::sync::atomic::AtomicU64> =
+    Aligned(std::sync::atomic::AtomicU64::new(0));
+static COMPLETED_CMP_FENCE: Aligned<std::sync::atomic::AtomicU64> =
+    Aligned(std::sync::atomic::AtomicU64::new(0));
 
 struct InSubmitGuard;
 
@@ -191,6 +199,13 @@ pub(crate) struct GpuWatermark {
     pub(crate) submission: u64,
     pub(crate) graphics_fence: u64,
     pub(crate) compute_fence: u64,
+}
+
+#[inline]
+pub(crate) fn watermarks_reached(done: GpuWatermark, target: GpuWatermark) -> bool {
+    done.submission >= target.submission
+        && done.graphics_fence >= target.graphics_fence
+        && done.compute_fence >= target.compute_fence
 }
 
 /// Host submissions started so far, and the number up to which they have
@@ -1088,6 +1103,12 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
+/// Whether a `Host::submit` call is currently inside `InSubmitGuard`.
+#[inline]
+pub(crate) fn in_submit() -> bool {
+    IN_SUBMIT.load(Ordering::Acquire) > 0
+}
+
 /// Samples the current submission and host queue fence watermarks.
 /// When a `Host::submit` call is mid-preparation (`IN_SUBMIT > 0`), the
 /// submission watermark includes that in-progress submission so work
@@ -1114,32 +1135,57 @@ pub(crate) fn gpu_watermark() -> GpuWatermark {
     }
 }
 
-/// Reads the currently completed submission count and non-blocking hardware
-/// fence values (`ID3D12Fence::GetCompletedValue`) on both host queues.
-pub(crate) fn gpu_completed() -> GpuWatermark {
+/// Samples the watermark to wait on when retiring or deferring work; when
+/// `pending` is true (`thin_busy` / `has_held_runs` / unguarded submit),
+/// advances the submission target by 1 so the next submission's completion
+/// must land before the slot is reused.
+#[inline]
+pub(crate) fn conservative_watermark(pending: bool) -> GpuWatermark {
+    let mut wm = gpu_watermark();
+    if pending {
+        wm.submission = wm.submission.saturating_add(1);
+    }
+    wm
+}
+
+/// Samples `FINISHED` and hardware `ID3D12Fence::GetCompletedValue()` on both
+/// host queues once per submission/landing boundary into lock-free atomics.
+pub(crate) fn refresh_gpu_completed() {
     let submission = FINISHED.load(Ordering::Acquire);
-    let (graphics_fence, compute_fence) = match host() {
-        Some(h) => (
-            // SAFETY: plain non-blocking D3D12 fence queries on live host fences.
-            unsafe { h.fences[crate::queues::GRAPHICS].GetCompletedValue() },
-            unsafe { h.fences[crate::queues::COMPUTE].GetCompletedValue() },
-        ),
-        None => (u64::MAX, u64::MAX),
-    };
-    GpuWatermark {
-        submission,
-        graphics_fence,
-        compute_fence,
+    COMPLETED_SUBMISSION.fetch_max(submission, Ordering::AcqRel);
+    if let Some(h) = host() {
+        // SAFETY: plain non-blocking D3D12 fence queries on live host fences.
+        let gfx = unsafe { h.fences[crate::queues::GRAPHICS].GetCompletedValue() };
+        let cmp = unsafe { h.fences[crate::queues::COMPUTE].GetCompletedValue() };
+        COMPLETED_GFX_FENCE.fetch_max(gfx, Ordering::AcqRel);
+        COMPLETED_CMP_FENCE.fetch_max(cmp, Ordering::AcqRel);
     }
 }
 
-/// Whether `target` has finished on both the submission tracker and the host
-/// graphics/compute queue fences without blocking.
+/// Lock-free read of the cached completed submission count and host queue
+/// fence values (zero COM calls / kernel transitions on hot paths).
+#[inline]
+pub(crate) fn gpu_completed() -> GpuWatermark {
+    let submission = FINISHED.load(Ordering::Acquire).max(COMPLETED_SUBMISSION.load(Ordering::Acquire));
+    if host().is_none() {
+        return GpuWatermark {
+            submission,
+            graphics_fence: u64::MAX,
+            compute_fence: u64::MAX,
+        };
+    }
+    GpuWatermark {
+        submission,
+        graphics_fence: COMPLETED_GFX_FENCE.load(Ordering::Acquire),
+        compute_fence: COMPLETED_CMP_FENCE.load(Ordering::Acquire),
+    }
+}
+
+/// Whether `target` has finished on both the submission tracker and the cached
+/// host graphics/compute queue fences without blocking or COM calls.
+#[inline]
 pub(crate) fn gpu_watermark_completed(target: GpuWatermark) -> bool {
-    let done = gpu_completed();
-    done.submission >= target.submission
-        && done.graphics_fence >= target.graphics_fence
-        && done.compute_fence >= target.compute_fence
+    watermarks_reached(gpu_completed(), target)
 }
 
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
@@ -10430,6 +10476,7 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
+            refresh_gpu_completed();
             presents_landed(last);
         }
         self.log_messages();
@@ -11310,6 +11357,7 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let _in_submit = InSubmitGuard::enter();
+        refresh_gpu_completed();
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
@@ -11916,6 +11964,7 @@ impl Host {
         crate::cardzones::layers_unread();
         LAST_SIGNALLED_SUB.fetch_max(this_submission, Ordering::Release);
         FINISHED.store(this_submission, Ordering::Release);
+        refresh_gpu_completed();
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);

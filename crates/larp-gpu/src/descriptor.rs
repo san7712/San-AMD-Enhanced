@@ -259,7 +259,7 @@ pub fn view_slot_freed(handle: u64) {
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && (host.keeps(index) || host.is_made(index) || host.is_buffer_slot(index))
+        && (host.is_made(index) || host.is_buffer_slot(index) || host.keeps(index))
     {
         mirror_now(handle);
     }
@@ -1378,24 +1378,25 @@ fn wait_for(resource: usize, handle: u64) {
     }
 }
 
-/// Title slots whose `V# -> T#` overwrite was deferred until the GPU fence
-/// covering prior buffer-slot readers has completed.
-static DEFERRED_TEXTURE_WRITES: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
-    std::sync::Mutex::new(None);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeferredTextureWrite {
+    handle: u64,
+    target: crate::host::GpuWatermark,
+}
+
+/// FIFO queue of title slots whose `V# -> T#` overwrite was deferred until the
+/// GPU fence watermark covering prior buffer-slot readers has completed.
+static DEFERRED_TEXTURE_WRITES: std::sync::Mutex<std::collections::VecDeque<DeferredTextureWrite>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
 static DEFERRED_TEXTURE_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Queues `handle` to retry mirroring its texture descriptor once its slot's
-/// prior buffer-use GPU fence completes.
-pub(crate) fn defer_texture_write(handle: u64) {
-    if DEFERRED_TEXTURE_WRITES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(Default::default)
-        .insert(handle)
-    {
-        DEFERRED_TEXTURE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
-    }
+/// Queues `handle` to retry mirroring its texture descriptor once `target`
+/// completes. Callers deduplicate per-slot via `HostHeap::set_deferred_texture_slot`.
+pub(crate) fn defer_texture_write(handle: u64, target: crate::host::GpuWatermark) {
+    let mut queue = DEFERRED_TEXTURE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    queue.push_back(DeferredTextureWrite { handle, target });
+    DEFERRED_TEXTURE_COUNT.store(queue.len(), std::sync::atomic::Ordering::Release);
 }
 
 /// Removes `handle` from [`DEFERRED_TEXTURE_WRITES`] (e.g. overwritten by a buffer view).
@@ -1403,50 +1404,60 @@ pub(crate) fn cancel_deferred_texture_write(handle: u64) {
     if DEFERRED_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
-    if DEFERRED_TEXTURE_WRITES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .is_some_and(|set| set.remove(&handle))
-    {
-        DEFERRED_TEXTURE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    let mut queue = DEFERRED_TEXTURE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let before = queue.len();
+    if before == 0 {
+        return;
+    }
+    queue.retain(|entry| entry.handle != handle);
+    if queue.len() != before {
+        DEFERRED_TEXTURE_COUNT.store(queue.len(), std::sync::atomic::Ordering::Release);
     }
 }
 
-/// Retries any deferred `V# -> T#` overwrites whose GPU fences have completed
-/// without blocking.
+/// Pops the ready prefix from `queue` in O(ready) time, stopping at the first
+/// entry whose target watermark has not completed.
+fn take_ready_deferred_textures(
+    queue: &mut std::collections::VecDeque<DeferredTextureWrite>,
+    completed: crate::host::GpuWatermark,
+) -> Vec<u64> {
+    let mut ready = Vec::new();
+    while let Some(front) = queue.front() {
+        if !crate::host::watermarks_reached(completed, front.target) {
+            break;
+        }
+        ready.push(front.handle);
+        queue.pop_front();
+    }
+    ready
+}
+
+/// Retries any deferred `V# -> T#` overwrites whose GPU watermarks have
+/// completed without blocking, in O(ready) FIFO order.
 pub(crate) fn drain_deferred_textures() {
     if DEFERRED_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
-    let ready: Vec<u64> = {
-        let mut guard = DEFERRED_TEXTURE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(set) = guard.as_mut() else {
-            return;
-        };
-        let mut ready = Vec::new();
-        set.retain(|&handle| {
-            let can_run = match shader_slot(handle) {
-                Some((heap, index)) => match heap.host.get() {
-                    Some(Some(host)) => host.ready_to_unblock_texture(index),
-                    _ => true,
-                },
-                None => true,
-            };
-            if can_run {
-                ready.push(handle);
-                false
-            } else {
-                true
-            }
-        });
+    let completed = crate::host::gpu_completed();
+    let ready = {
+        let mut queue = DEFERRED_TEXTURE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        let ready = take_ready_deferred_textures(&mut queue, completed);
         if !ready.is_empty() {
-            DEFERRED_TEXTURE_COUNT.fetch_sub(ready.len(), std::sync::atomic::Ordering::Release);
+            DEFERRED_TEXTURE_COUNT.store(queue.len(), std::sync::atomic::Ordering::Release);
         }
         ready
     };
     for handle in ready {
-        mirror_now(handle);
+        let should_mirror = match shader_slot(handle) {
+            Some((heap, index)) => match heap.host.get() {
+                Some(Some(host)) => host.take_deferred_texture_slot(index),
+                _ => true,
+            },
+            None => false,
+        };
+        if should_mirror {
+            mirror_now(handle);
+        }
     }
 }
 
@@ -2330,5 +2341,27 @@ mod tests {
         let reused_gen = list.reuse(idx0, super::View::Constant(0x3000, 128));
         assert_eq!(reused_gen, 2);
         assert!(matches!(list.get(idx0), Some((super::View::Constant(0x3000, 128), 2))));
+    }
+
+    #[test]
+    fn deferred_textures_drain_fifo_stopping_at_unready_watermark() {
+        use std::collections::VecDeque;
+        let wm = |s: u64, g: u64, c: u64| crate::host::GpuWatermark {
+            submission: s,
+            graphics_fence: g,
+            compute_fence: c,
+        };
+        let mut q = VecDeque::from([
+            super::DeferredTextureWrite { handle: 1, target: wm(5, 10, 2) },
+            super::DeferredTextureWrite { handle: 2, target: wm(6, 11, 2) },
+            super::DeferredTextureWrite { handle: 3, target: wm(8, 12, 3) },
+        ]);
+        assert!(super::take_ready_deferred_textures(&mut q, wm(4, 10, 2)).is_empty());
+        assert_eq!(q.len(), 3);
+        assert_eq!(super::take_ready_deferred_textures(&mut q, wm(6, 11, 2)), vec![1, 2]);
+        assert_eq!(q.len(), 1);
+        assert!(super::take_ready_deferred_textures(&mut q, wm(8, 12, 2)).is_empty());
+        assert_eq!(super::take_ready_deferred_textures(&mut q, wm(8, 12, 3)), vec![3]);
+        assert!(q.is_empty());
     }
 }

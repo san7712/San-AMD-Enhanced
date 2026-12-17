@@ -327,11 +327,16 @@ pub(crate) struct HostHeap {
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
+    /// Lock-free 1-bit-per-slot shadow of `retired_buffer_fences` membership so
+    /// normal descriptor writes skip locking `retired_buffer_fences`.
+    is_retired_buffer: Box<[std::sync::atomic::AtomicU64]>,
+    /// Lock-free 1-bit-per-slot shadow of slots queued in
+    /// `crate::descriptor::DEFERRED_TEXTURE_WRITES`.
+    is_deferred_texture: Box<[std::sync::atomic::AtomicU64]>,
     /// Buffer slots recently cleared or transitioning to a texture view while
-    /// GPU work (or pending `thin` / `queue::held` lists) may still read them
-    /// as buffers: `None` while `thin`/`held` still has unsubmitted work, or
-    /// `Some(watermark)` once latched.
-    retired_buffer_fences: Mutex<std::collections::HashMap<u32, Option<crate::host::GpuWatermark>>>,
+    /// GPU work may still read them as buffers, mapped to the target watermark
+    /// that must complete before a `T#` texture descriptor overwrites them.
+    retired_buffer_fences: Mutex<std::collections::HashMap<u32, crate::host::GpuWatermark>>,
     /// Lock-free count of entries in [`Self::retired_buffer_fences`].
     retired_buffer_count: std::sync::atomic::AtomicUsize,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
@@ -778,6 +783,20 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             changed: Mutex::default(),
+            is_retired_buffer: if sampler {
+                Box::new([])
+            } else {
+                (0..(count as usize).div_ceil(64))
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect()
+            },
+            is_deferred_texture: if sampler {
+                Box::new([])
+            } else {
+                (0..(count as usize).div_ceil(64))
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect()
+            },
             retired_buffer_fences: Mutex::default(),
             retired_buffer_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "diagnostics")]
@@ -1484,94 +1503,117 @@ impl HostHeap {
             .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0)
     }
 
+    #[inline]
+    fn bitmap_has(bits: &[std::sync::atomic::AtomicU64], index: u32) -> bool {
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        bits.get(word).is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
+    #[inline]
+    fn bitmap_set(bits: &[std::sync::atomic::AtomicU64], index: u32) -> bool {
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        bits.get(word)
+            .is_some_and(|w| (w.fetch_or(bit, std::sync::atomic::Ordering::AcqRel) & bit) != 0)
+    }
+
+    #[inline]
+    fn bitmap_clear(bits: &[std::sync::atomic::AtomicU64], index: u32) -> bool {
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        bits.get(word)
+            .is_some_and(|w| (w.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel) & bit) != 0)
+    }
+
+    #[inline]
+    fn is_retired_buffer_slot(&self, index: u32) -> bool {
+        !self.sampler && Self::bitmap_has(&self.is_retired_buffer, index)
+    }
+
+    #[inline]
+    fn set_deferred_texture_slot(&self, index: u32) -> bool {
+        Self::bitmap_set(&self.is_deferred_texture, index)
+    }
+
+    #[inline]
+    fn clear_deferred_texture_slot(&self, index: u32) -> bool {
+        !self.sampler
+            && Self::bitmap_has(&self.is_deferred_texture, index)
+            && Self::bitmap_clear(&self.is_deferred_texture, index)
+    }
+
+    #[inline]
+    pub(crate) fn take_deferred_texture_slot(&self, index: u32) -> bool {
+        !self.sampler && Self::bitmap_clear(&self.is_deferred_texture, index)
+    }
+
     fn note_buffer_retired(&self, index: u32) {
         if self.sampler {
             return;
         }
-        let pending = crate::list::thin_busy() || crate::queue::has_held_runs();
-        let wm = crate::host::gpu_watermark();
-        if !pending && crate::host::gpu_watermark_completed(wm) {
+        let pending = crate::list::thin_busy()
+            || crate::queue::has_held_runs()
+            || (!crate::host::in_submit() && crate::queue::submitting());
+        let target = crate::host::conservative_watermark(pending);
+        let completed = crate::host::gpu_completed();
+        if crate::host::watermarks_reached(completed, target) {
             return;
         }
-        let target = (!pending).then_some(wm);
         let mut map = self.retired_buffer_fences.lock().unwrap_or_else(|e| e.into_inner());
+        Self::bitmap_set(&self.is_retired_buffer, index);
         if map.insert(index, target).is_none() {
             self.retired_buffer_count.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 
     fn clear_buffer_retired(&self, index: u32) {
-        if self.retired_buffer_count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        if !self.is_retired_buffer_slot(index) {
             return;
         }
         let mut map = self.retired_buffer_fences.lock().unwrap_or_else(|e| e.into_inner());
+        Self::bitmap_clear(&self.is_retired_buffer, index);
         if map.remove(&index).is_some() {
             self.retired_buffer_count.fetch_sub(1, std::sync::atomic::Ordering::Release);
         }
     }
 
-    /// Returns `true` if writing a `T#` texture descriptor into slot `index`
-    /// must be deferred until in-flight GPU work finishes reading it as a buffer.
-    fn should_defer_texture_write(&self, index: u32) -> bool {
-        let pending = crate::list::thin_busy() || crate::queue::has_held_runs();
-        let wm = crate::host::gpu_watermark();
-        let completed = crate::host::gpu_completed();
-        let has_retired = self.retired_buffer_count.load(std::sync::atomic::Ordering::Acquire) > 0;
+    /// Returns `Some(target)` if writing a `T#` texture descriptor into slot
+    /// `index` must be deferred until `target` completes on the GPU; `None`
+    /// when safe now (lock-free fast path for non-buffer slots).
+    fn should_defer_texture_write(&self, index: u32) -> Option<crate::host::GpuWatermark> {
+        let is_retired = self.is_retired_buffer_slot(index);
         let is_buf = self.is_buffer_slot(index);
-        if !has_retired && !is_buf {
-            return false;
+        if !is_retired && !is_buf {
+            return None;
         }
+        let completed = crate::host::gpu_completed();
         let mut map = self.retired_buffer_fences.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get_mut(&index) {
-            let unblock = match *entry {
-                None if !pending => {
-                    *entry = Some(wm);
-                    watermarks_reached(completed, wm)
-                }
-                None => false,
-                Some(target) => watermarks_reached(completed, target),
-            };
-            if unblock {
+        if let Some(&target) = map.get(&index) {
+            if crate::host::watermarks_reached(completed, target) {
                 map.remove(&index);
+                Self::bitmap_clear(&self.is_retired_buffer, index);
                 self.retired_buffer_count.fetch_sub(1, std::sync::atomic::Ordering::Release);
-                return false;
+                return None;
             }
-            return true;
+            return Some(target);
         }
         if is_buf {
-            if !pending && watermarks_reached(completed, wm) {
-                return false;
+            let pending = crate::list::thin_busy()
+                || crate::queue::has_held_runs()
+                || (!crate::host::in_submit() && crate::queue::submitting());
+            let target = crate::host::conservative_watermark(pending);
+            if crate::host::watermarks_reached(completed, target) {
+                return None;
             }
-            let target = (!pending).then_some(wm);
+            Self::bitmap_set(&self.is_retired_buffer, index);
             if map.insert(index, target).is_none() {
                 self.retired_buffer_count.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
-            return true;
+            return Some(target);
         }
-        false
-    }
-
-    /// Non-blocking check used by `drain_deferred_textures` to test whether a
-    /// deferred `V# -> T#` overwrite at `index` is now safe on the GPU.
-    pub(crate) fn ready_to_unblock_texture(&self, index: u32) -> bool {
-        if self.retired_buffer_count.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            return true;
-        }
-        let pending = crate::list::thin_busy() || crate::queue::has_held_runs();
-        let wm = crate::host::gpu_watermark();
-        let completed = crate::host::gpu_completed();
-        let mut map = self.retired_buffer_fences.lock().unwrap_or_else(|e| e.into_inner());
-        match map.get_mut(&index) {
-            None => true,
-            Some(entry) => match *entry {
-                None if !pending => {
-                    *entry = Some(wm);
-                    watermarks_reached(completed, wm)
-                }
-                None => false,
-                Some(target) => watermarks_reached(completed, target),
-            },
-        }
+        Self::bitmap_clear(&self.is_retired_buffer, index);
+        None
     }
 
     /// Runs `f`, a write of a slot's record, under the lock every making
@@ -1667,12 +1709,7 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32, queue_change: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        let in_buffers = if queue_change {
-            self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
-        } else {
-            self.is_buffer_slot(index)
-        };
-        if in_buffers {
+        if self.is_buffer_slot(index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             if queue_change {
                 self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
@@ -2165,7 +2202,10 @@ impl HostHeap {
         // Keep freed buffer and non-registry slots showing their valid host
         // descriptor, kept resource, and stride entry while waiting in
         // `slotfree` for in-flight GPU submissions to finish.
-        if view.is_none() && crate::slotfree::waits(handle) {
+        if view.is_none()
+            && (prev_made != 0 || self.is_buffer_slot(index) || !for_draw)
+            && crate::slotfree::waits(handle)
+        {
             return None;
         }
         let Some(view) = view else {
@@ -2257,6 +2297,9 @@ impl HostHeap {
                 if was_buffer {
                     self.note_buffer_retired(index);
                 }
+                if self.clear_deferred_texture_slot(index) {
+                    crate::descriptor::cancel_deferred_texture_write(handle);
+                }
                 crate::texevents::not_shown(handle);
             } else {
                 if for_draw || by == By::Drain {
@@ -2266,6 +2309,9 @@ impl HostHeap {
                         self.note_buffer_retired(index);
                     }
                     self.note_buffer(index, None);
+                    if self.clear_deferred_texture_slot(index) {
+                        crate::descriptor::cancel_deferred_texture_write(handle);
+                    }
                 }
                 if !for_draw {
                     // (A slot made null meanwhile whose record names no view now:
@@ -2287,14 +2333,19 @@ impl HostHeap {
             // (including pending `thin` / `queue::held` lists) completes.
             let is_texture_like = !self.sampler && view_stride(&view).is_none() && !view.is_buffer();
             if is_texture_like {
-                if self.should_defer_texture_write(index) {
+                if let Some(target) = self.should_defer_texture_write(index) {
                     self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
-                    crate::descriptor::defer_texture_write(handle);
+                    if !self.set_deferred_texture_slot(index) {
+                        crate::descriptor::defer_texture_write(handle, target);
+                    }
                     return Some(view);
                 }
+                self.clear_deferred_texture_slot(index);
             } else if !self.sampler {
                 self.clear_buffer_retired(index);
-                crate::descriptor::cancel_deferred_texture_write(handle);
+                if self.clear_deferred_texture_slot(index) {
+                    crate::descriptor::cancel_deferred_texture_write(handle);
+                }
             }
             // A record of `crate::texevents` whose texture's copy may not
             // have run before a list that reads this slot: the slot keeps
@@ -4365,13 +4416,6 @@ fn freed_null_target(sampler: bool, was: u64, was_buffer: bool, saved_kind: u8) 
     }
 }
 
-#[inline]
-fn watermarks_reached(done: crate::host::GpuWatermark, target: crate::host::GpuWatermark) -> bool {
-    done.submission >= target.submission
-        && done.graphics_fence >= target.graphics_fence
-        && done.compute_fence >= target.compute_fence
-}
-
 /// Orders `t255` stride-table updates relative to descriptor/shift writes:
 /// - When publishing a non-zero stride (`publishes_stride == true`), write the
 ///   descriptor and `set_shift` first, then publish `t255[index]`.
@@ -5599,7 +5643,7 @@ mod tests {
 
     #[test]
     fn buffer_to_texture_overwrite_defers_until_gpu_watermarks_complete() {
-        let mut retired: std::collections::HashMap<u32, Option<crate::host::GpuWatermark>> =
+        let mut retired: std::collections::HashMap<u32, crate::host::GpuWatermark> =
             std::collections::HashMap::new();
         let slot = 42u32;
         let target = crate::host::GpuWatermark {
@@ -5618,18 +5662,12 @@ mod tests {
             compute_fence: 4,
         };
 
-        // Simulates a V# -> T# overwrite while thin/held work is still unsubmitted (`None`).
-        retired.insert(slot, None);
-        assert!(retired.get(&slot).is_some());
-
-        // Once thin/held drains, target watermark is latched; still deferred while GPU fence lags.
-        if let Some(entry) = retired.get_mut(&slot) {
-            *entry = Some(target);
-        }
-        assert!(!watermarks_reached(in_flight, retired[&slot].unwrap()));
+        // Latches concrete target watermark immediately (never None/stalled on thin_busy).
+        retired.insert(slot, target);
+        assert!(!crate::host::watermarks_reached(in_flight, retired[&slot]));
 
         // Once graphics + compute fences and submission count complete, overwrite is unblocked.
-        assert!(watermarks_reached(completed, retired[&slot].unwrap()));
+        assert!(crate::host::watermarks_reached(completed, retired[&slot]));
         retired.remove(&slot);
         assert!(!retired.contains_key(&slot));
     }
