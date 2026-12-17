@@ -142,6 +142,8 @@ pub(crate) struct Shadow {
     /// Last frame this buffer object's shadow was asked for and a 64-frame activity bitmap.
     asked_frame: AtomicU64,
     asked_mask: AtomicU64,
+    /// Last frame this unwatched copy was refreshed whole by the heap views pass.
+    whole_refresh_frame: AtomicU64,
     /// Whether this shadow's residency priority was lowered by `give_back_pass`.
     lowered: std::sync::atomic::AtomicBool,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
@@ -1935,6 +1937,34 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Marks `frame` as the last frame this unwatched copy was refreshed by
+    /// the heap views pass (at most once per frame). Returns `true` if the
+    /// refresh should proceed, `false` if already refreshed in `frame`.
+    pub(crate) fn try_mark_whole_frame(&self, frame: u64) -> bool {
+        let last = self.whole_refresh_frame.load(Ordering::Relaxed);
+        if last != u64::MAX && frame < last.saturating_add(1) {
+            return false;
+        }
+        self.whole_refresh_frame.store(frame, Ordering::Relaxed);
+        true
+    }
+
+    /// The buffer object backing an uploaded copy, if any.
+    pub(crate) fn uploaded_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref()
+    }
+
+    /// Clamps `asked` bytes at `address` to the copy's bounds.
+    pub(crate) fn clamp_len(&self, address: u64, asked: u64) -> u64 {
+        asked.min(self.start + self.len - address)
+    }
+
+    /// Whether this copy is the fed graphics heap (`crate::heapfeed`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn is_fed(&self) -> bool {
+        self.fed
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -2132,6 +2162,7 @@ impl Shadow {
             direct: None,
             asked_frame: AtomicU64::new(u64::MAX),
             asked_mask: AtomicU64::new(0),
+            whole_refresh_frame: AtomicU64::new(u64::MAX),
             lowered: std::sync::atomic::AtomicBool::new(false),
             readback: None,
             slab: None,
@@ -2351,7 +2382,7 @@ impl Shadow {
         self.uploaded.as_ref()
     }
 
-    fn note_asked(&self) {
+    pub(crate) fn note_asked(&self) {
         if self.uploaded.is_none() || !crate::direct_reads::on() {
             return;
         }

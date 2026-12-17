@@ -125,6 +125,27 @@ pub(crate) fn heap_pass_claim() -> bool {
 }
 
 #[inline]
+pub(crate) fn fast_heap_pass() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_FAST_HEAP_PASS",
+        "incremental Picks tracking (by_entry, WatchIndex, spans_vec)",
+    )
+}
+
+#[inline]
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) fn heap_held_snap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_HEAP_HELD_SNAP",
+        "64-bucket COW HeapHeldSet snapshot in heap_buffers",
+    )
+}
+
+#[inline]
 pub(crate) fn wddm_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(
