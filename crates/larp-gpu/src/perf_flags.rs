@@ -5,7 +5,7 @@
 use std::sync::OnceLock;
 
 #[inline]
-fn flag_on(val: Option<&std::ffi::OsStr>) -> bool {
+pub(crate) fn flag_on(val: Option<&std::ffi::OsStr>) -> bool {
     val.is_none_or(|v| {
         let s = v.to_string_lossy();
         !matches!(
@@ -493,6 +493,56 @@ pub(crate) fn proxy_compat() -> bool {
             }
         }
     })
+}
+
+/// Deferred command-list recording (`crate::list::thin`): title command lists
+/// append calls into word streams and `larp-list-*` workers translate them onto
+/// host command lists in parallel (`LARP_THIN_LISTS=0` disables it).
+#[inline]
+pub(crate) fn thin_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_THIN_LISTS",
+        "deferred command-list recording on larp-list workers",
+    )
+}
+
+/// Parses `LARP_THIN_PRIORITY`: default ON (`ABOVE_NORMAL` = 1), `0`/`off`/`normal`
+/// disables priority boost, `2`/`highest` uses `HIGHEST` (2).
+pub(crate) fn parse_thin_priority(raw: Option<&str>) -> Option<(i32, &'static str)> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("" | "1" | "on" | "true" | "yes" | "above" | "above_normal") => {
+            Some((1, "above normal"))
+        }
+        Some("2" | "highest") => Some((2, "highest")),
+        _ => None,
+    }
+}
+
+/// Priority setting for `larp-list-*` translator workers during active drain waits (`LARP_THIN_PRIORITY`).
+#[inline]
+pub(crate) fn thin_priority_level() -> Option<(i32, &'static str)> {
+    static LEVEL: OnceLock<Option<(i32, &'static str)>> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = parse_thin_priority(std::env::var("LARP_THIN_PRIORITY").ok().as_deref());
+        tracing::info!(
+            priority = level.map_or("normal", |p| p.1),
+            "perf: deferred list worker drain-wait priority & EcoQoS opt-out (LARP_THIN_PRIORITY)"
+        );
+        level
+    })
+}
+
+/// Post-hitch sawtooth rebound damping (`LARP_PACING_SMOOTH`, default ON).
+#[inline]
+pub(crate) fn pacing_smooth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_PACING_SMOOTH",
+        "post-hitch rebound frame pacing smoothing",
+    )
 }
 
 #[cfg(test)]

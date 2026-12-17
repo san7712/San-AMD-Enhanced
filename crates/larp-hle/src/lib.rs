@@ -73,6 +73,7 @@ pub use larp_gpu::pager;
 pub use larp_gpu::pieces;
 pub use larp_gpu::streamed;
 pub use larp_gpu::tablefill;
+pub use larp_gpu::list::thin_drain;
 pub use larp_gpu::texevents;
 pub use larp_gpu::wcheap;
 pub use larp_gpu::fence::wait_on_address;

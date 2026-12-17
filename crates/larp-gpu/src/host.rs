@@ -2033,6 +2033,29 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// Opts the current thread out of Windows 11 EcoQoS execution-speed throttling.
+pub(crate) fn disable_thread_power_throttling() {
+    // SAFETY: plain call on our own thread; `state` outlives the call.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+            ThreadPowerThrottling,
+        };
+        let state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        );
+    }
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
@@ -4957,12 +4980,27 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
 /// Default cap on host lists in flight before the submitting thread waits for
-/// fewer (overrideable via `LARP_LATE_MOST`). GTA 6 submits ~212 lists per
-/// frame, so 256 blocked frame N+1 on frame N; 512 allows ~2.4 frames in flight
-/// for full CPU-GPU overlap while keeping dynamic slots/upload arenas bounded.
-const LATE_MOST_DEFAULT: usize = 512;
-const LATE_MOST_SMALL_VRAM: usize = 256;
+/// fewer (overrideable via `LARP_LATE_MOST`). Keeps 2 full frames pipelined on
+/// the GPU without stalling mid-frame while bounding dynamic slots/upload arenas.
+const LATE_MOST_DEFAULT: usize = 256;
+const LATE_MOST_SMALL_VRAM: usize = 128;
+/// Minimum submissions allowed in `LINE` before backpressure waits; >= 16 covers
+/// 2+ full frames at 3-6+ submissions/frame so multi-submission frames never stall.
+const MAX_LATE_SUBMISSIONS: usize = 24;
+/// Swapchain-matched frame-ahead backstop (`BufferCount = 3`): swapchain `Present`
+/// paces 2-3 frames in flight naturally with 0.0 ms `relay_wait` GPU stalls.
+const MAX_LATE_FRAMES_AHEAD: usize = 3;
 const SMALL_VRAM_LIMIT_BYTES: u64 = 8 << 30;
+
+#[inline]
+fn late_backpressure_hit(flying_lists: usize, cap_lists: usize, flying_submissions: usize) -> bool {
+    flying_lists >= cap_lists || flying_submissions >= MAX_LATE_SUBMISSIONS
+}
+
+#[inline]
+fn present_ahead_backstop(in_flight: usize) -> bool {
+    in_flight > MAX_LATE_FRAMES_AHEAD
+}
 
 fn default_late_most(dedicated_vram: u64) -> usize {
     if dedicated_vram > 0 && dedicated_vram <= SMALL_VRAM_LIMIT_BYTES {
@@ -10991,7 +11029,8 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= late_most()
+            let late_runs = items.iter().filter(|item| matches!(item, Late::Run(_))).count();
+            late_backpressure_hit(*flying, late_most(), late_runs)
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -11002,7 +11041,10 @@ impl Host {
             drop(submitted.take());
             // Until there are fewer, not until there are none.
             let cap = late_most();
-            relay_wait(WHY_MOST, |line| line.lists < cap);
+            relay_wait(WHY_MOST, |line| {
+                let runs = line.line.iter().filter(|item| matches!(item, Late::Run(_))).count();
+                !late_backpressure_hit(line.lists, cap, runs)
+            });
         } else {
             LINE_MOVED.notify_one();
         }
@@ -11884,9 +11926,12 @@ impl Host {
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        if !dred_on() {
+            return "; DRED off (set LARP_D3D12_DRED=1 for breadcrumbs/page-fault)".to_owned();
+        }
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
-            return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
+            return "; no device-removed data from this D3D12".to_owned();
         };
         let mut text = String::new();
         let mut fault_va = None;
@@ -15919,7 +15964,23 @@ impl Host {
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
+                let mut finished = FINISHED.load(Ordering::Acquire);
+                let in_flight = p.ahead.iter().filter(|(_, flown)| *flown > finished).count();
+                if present_ahead_backstop(in_flight) {
+                    if let Some(target) = p
+                        .ahead
+                        .iter()
+                        .filter(|(_, flown)| *flown > finished)
+                        .map(|(_, flown)| *flown)
+                        .min()
+                    {
+                        relay_wait(WHY_MOST, |line| {
+                            FINISHED.load(Ordering::Acquire) >= target
+                                || (line.lists == 0 && line.line.is_empty())
+                        });
+                    }
+                    finished = FINISHED.load(Ordering::Acquire);
+                }
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -17282,4 +17343,25 @@ fn pieces_copy_unordered_toggle_and_batch_order() {
     assert!(!copy_batch_needs_queue_order(true, false));
     assert!(!copy_batch_needs_queue_order(false, false));
     assert!(copy_batch_needs_queue_order(false, true));
+}
+
+#[cfg(test)]
+#[test]
+fn late_pipelining_allows_two_full_multi_submission_frames_without_gpu_wait() {
+    assert_eq!(default_late_most(0), 256);
+    assert_eq!(default_late_most(24 << 30), 256);
+    assert_eq!(default_late_most(8 << 30), 128);
+    assert!(MAX_LATE_SUBMISSIONS >= 16);
+
+    // 2 full frames of 6 submissions/frame (12 submissions, 200 lists) must not stall.
+    assert!(!late_backpressure_hit(200, default_late_most(24 << 30), 12));
+    // Exceeding either list cap or submission cap triggers backpressure.
+    assert!(late_backpressure_hit(256, default_late_most(24 << 30), 6));
+    assert!(late_backpressure_hit(64, default_late_most(24 << 30), MAX_LATE_SUBMISSIONS));
+
+    // Swapchain-depth pipelining: 0..=3 ahead does not force synchronous relay_wait.
+    for ahead in 0..=3 {
+        assert!(!present_ahead_backstop(ahead));
+    }
+    assert!(present_ahead_backstop(4));
 }

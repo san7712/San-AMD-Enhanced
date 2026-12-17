@@ -94,14 +94,18 @@ pub(crate) fn decide(
     Gate::Enabled
 }
 
+pub(crate) fn has_denoiser_dll() -> bool {
+    !crate::ffx::versions(crate::ffx::CREATE_DENOISER).is_empty()
+}
+
 pub(crate) fn compute_status(
     requested: bool,
     win11: bool,
     supported_amd_hw: bool,
     fsr4_ready: bool,
     rt_active: bool,
-    last_active_stamp: u64,
-    current_frame: u64,
+    denoiser_dispatched: bool,
+    denoiser_dll_present: bool,
 ) -> RuntimeStatus {
     let gate_reason = if !win11 {
         Some("Win11")
@@ -111,15 +115,17 @@ pub(crate) fn compute_status(
         Some("FSR 4")
     } else if !rt_active {
         Some("RT off")
+    } else if !denoiser_dispatched {
+        if denoiser_dll_present {
+            Some("lighting.hlsl only (FFX denoiser unused)")
+        } else {
+            Some("lighting.hlsl only (no denoiser DLL)")
+        }
     } else {
         None
     };
     let eligible = gate_reason.is_none();
-    let current_stamp = current_frame.saturating_add(1);
-    let active = requested
-        && eligible
-        && last_active_stamp != 0
-        && current_stamp.saturating_sub(last_active_stamp) <= ACTIVE_FRAME_WINDOW;
+    let active = requested && eligible && denoiser_dispatched;
     RuntimeStatus {
         requested,
         eligible,
@@ -219,22 +225,16 @@ pub(crate) fn evaluate() -> bool {
     enabled
 }
 
-/// Lock-free per-frame hook invoked after a successful FSR dispatch.
+/// Per-frame hook invoked after an FSR dispatch.
+/// `amd_fidelityfx_denoiser_dx12.dll` (`FFX_API_EFFECT_ID_DENOISER`) is not dispatched
+/// in `ffx.rs`/`fsr.rs` (only the `lighting.hlsl` filter runs), so `LAST_ACTIVE_STAMP`
+/// remains 0 rather than falsely reporting active FidelityFX Ray Regeneration.
 pub(crate) fn on_fsr_dispatch() -> bool {
-    let status = runtime_status_with_stamp(crate::queue::presented().saturating_add(1));
-    if status.requested && status.eligible {
-        LAST_ACTIVE_STAMP.store(
-            crate::queue::presented().saturating_add(1),
-            Ordering::Relaxed,
-        );
-        true
-    } else {
-        LAST_ACTIVE_STAMP.store(0, Ordering::Relaxed);
-        false
-    }
+    LAST_ACTIVE_STAMP.store(0, Ordering::Relaxed);
+    false
 }
 
-fn runtime_status_with_stamp(frame_stamp: u64) -> RuntimeStatus {
+fn runtime_status_with_stamp(_frame_stamp: u64) -> RuntimeStatus {
     let requested = is_requested();
     let win11 = is_windows_11();
     let fsr4_listed = FSR4_LISTED.load(Ordering::Relaxed);
@@ -243,14 +243,16 @@ fn runtime_status_with_stamp(frame_stamp: u64) -> RuntimeStatus {
     let fsr4_ready = crate::fsr::ready() && (fsr4_context || fsr4_listed);
     let (rt_builds, rt_ready) = crate::rt::activity();
     let rt_active = rt_ready && rt_builds > 0;
+    let _ = ACTIVE_FRAME_WINDOW;
+    let denoiser_dispatched = LAST_ACTIVE_STAMP.load(Ordering::Relaxed) != 0;
     compute_status(
         requested,
         win11,
         supported_amd,
         fsr4_ready,
         rt_active,
-        LAST_ACTIVE_STAMP.load(Ordering::Relaxed),
-        frame_stamp.saturating_sub(1),
+        denoiser_dispatched,
+        has_denoiser_dll(),
     )
 }
 
@@ -270,14 +272,12 @@ pub fn status() -> String {
     if !s.requested {
         "Ray Regeneration: off (standard RT denoising).".to_owned()
     } else if s.active {
-        "Ray Regeneration: active (Win11 + RDNA 4 + FSR 4).".to_owned()
-    } else if !s.eligible {
-        format!(
-            "Ray Regeneration: gated ({}; standard RT denoising).",
-            s.gate_reason.unwrap_or("unavailable")
-        )
+        "Ray Regeneration: active (FidelityFX Denoiser DLL).".to_owned()
     } else {
-        "Ray Regeneration: armed (waiting for FSR 4 + RT dispatch).".to_owned()
+        format!(
+            "Ray Regeneration: inactive ({}; standard/lighting.hlsl filtering).",
+            s.gate_reason.unwrap_or("denoiser not dispatched")
+        )
     }
 }
 
@@ -303,19 +303,19 @@ mod tests {
     }
 
     #[test]
-    fn runtime_status_tracks_off_gated_idle_and_active_transitions() {
-        let off = compute_status(false, true, true, true, true, 10, 10);
+    fn runtime_status_never_fakes_active_without_denoiser_dispatch() {
+        let off = compute_status(false, true, true, true, true, false, false);
         assert_eq!(
             off,
             RuntimeStatus {
                 requested: false,
-                eligible: true,
+                eligible: false,
                 active: false,
-                gate_reason: None,
+                gate_reason: Some("lighting.hlsl only (no denoiser DLL)"),
             }
         );
 
-        let gated_rt = compute_status(true, true, true, true, false, 10, 10);
+        let gated_rt = compute_status(true, true, true, true, false, false, false);
         assert_eq!(
             gated_rt,
             RuntimeStatus {
@@ -326,17 +326,22 @@ mod tests {
             }
         );
 
-        let gated_hw = compute_status(true, true, false, true, true, 10, 10);
+        let gated_hw = compute_status(true, true, false, true, true, false, false);
         assert_eq!(gated_hw.gate_reason, Some("RDNA 4"));
         assert!(!gated_hw.eligible);
         assert!(!gated_hw.active);
 
-        let idle_no_stamp = compute_status(true, true, true, true, true, 0, 10);
-        assert!(idle_no_stamp.requested);
-        assert!(idle_no_stamp.eligible);
-        assert!(!idle_no_stamp.active);
+        let no_dispatch_dll = compute_status(true, true, true, true, true, false, true);
+        assert!(!no_dispatch_dll.eligible);
+        assert!(!no_dispatch_dll.active);
+        assert_eq!(no_dispatch_dll.gate_reason, Some("lighting.hlsl only (FFX denoiser unused)"));
 
-        let active = compute_status(true, true, true, true, true, 11, 10);
+        let no_dispatch_no_dll = compute_status(true, true, true, true, true, false, false);
+        assert!(!no_dispatch_no_dll.eligible);
+        assert!(!no_dispatch_no_dll.active);
+        assert_eq!(no_dispatch_no_dll.gate_reason, Some("lighting.hlsl only (no denoiser DLL)"));
+
+        let active = compute_status(true, true, true, true, true, true, true);
         assert_eq!(
             active,
             RuntimeStatus {
@@ -346,9 +351,6 @@ mod tests {
                 gate_reason: None,
             }
         );
-
-        let expired = compute_status(true, true, true, true, true, 5, 10);
-        assert!(expired.requested && expired.eligible && !expired.active);
     }
 
     #[test]

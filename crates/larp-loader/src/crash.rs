@@ -52,11 +52,15 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
+fn write_stderr(bytes: &[u8]) {
+    let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), bytes);
+}
+
 pub fn log_crash(text: &str) {
     larp_core::logging::flush();
     let text = format!("{text}\n{}", title_output());
     append_to_log(&text);
-    eprint!("{text}");
+    write_stderr(text.as_bytes());
 }
 
 fn append_to_log(text: &str) {
@@ -490,7 +494,8 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // lines before it), and kept for the file.
     let mut text = String::new();
     let mut line = |l: String| {
-        eprintln!("{l}");
+        write_stderr(l.as_bytes());
+        write_stderr(b"\n");
         text.push_str(&l);
         text.push('\n');
     };
@@ -548,7 +553,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     }
     if to_file {
         let said = title_output();
-        eprint!("{said}");
+        write_stderr(said.as_bytes());
         text.push_str(&said);
         append_to_log(&text);
     }

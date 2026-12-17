@@ -317,15 +317,15 @@ mod sampler {
         if !status.requested {
             ("RR: OFF".to_owned(), Tone::Dim)
         } else if status.active {
-            ("RR: ON [ACTIVE]".to_owned(), Tone::Rgb(GENERATED))
+            ("RR: ON [DENOISER]".to_owned(), Tone::Rgb(GENERATED))
         } else if !status.eligible {
             let text = match status.gate_reason {
-                Some(why) => format!("RR: ON [GATED: {why}]"),
-                None => "RR: ON [GATED]".to_owned(),
+                Some(why) => format!("RR: OFF [{why}]"),
+                None => "RR: OFF [GATED]".to_owned(),
             };
             (text, Tone::Rgb(crate::overlay::ROSE_SOFT))
         } else {
-            ("RR: ON [IDLE]".to_owned(), Tone::Value)
+            ("RR: OFF [STANDBY]".to_owned(), Tone::Value)
         }
     }
 
@@ -1090,7 +1090,7 @@ mod sampler {
         }
 
         #[test]
-        fn ray_regen_indicator_formats_off_gated_idle_and_active() {
+        fn ray_regen_indicator_formats_off_gated_standby_and_denoiser_active() {
             assert_eq!(
                 ray_regen_indicator(RuntimeStatus {
                     requested: false,
@@ -1107,7 +1107,7 @@ mod sampler {
                     active: false,
                     gate_reason: Some("RT off"),
                 }),
-                ("RR: ON [GATED: RT off]".to_owned(), super::Tone::Rgb(crate::overlay::ROSE_SOFT))
+                ("RR: OFF [RT off]".to_owned(), super::Tone::Rgb(crate::overlay::ROSE_SOFT))
             );
             assert_eq!(
                 ray_regen_indicator(RuntimeStatus {
@@ -1116,7 +1116,7 @@ mod sampler {
                     active: false,
                     gate_reason: None,
                 }),
-                ("RR: ON [IDLE]".to_owned(), super::Tone::Value)
+                ("RR: OFF [STANDBY]".to_owned(), super::Tone::Value)
             );
             assert_eq!(
                 ray_regen_indicator(RuntimeStatus {
@@ -1125,7 +1125,7 @@ mod sampler {
                     active: true,
                     gate_reason: None,
                 }),
-                ("RR: ON [ACTIVE]".to_owned(), super::Tone::Rgb(GENERATED))
+                ("RR: ON [DENOISER]".to_owned(), super::Tone::Rgb(GENERATED))
             );
         }
     }

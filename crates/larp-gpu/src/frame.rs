@@ -10,6 +10,7 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -60,7 +61,62 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
     sleep_spin_split_with(wait, spin_margin())
 }
 
-/// Hybrid sleep + tighter `spin_margin()` spin tail wait for sub-millisecond frame pacing.
+/// Thread-local high-resolution waitable timer (`CreateWaitableTimerExW` with
+/// `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, Windows 10 1803+). Falls back to `None`
+/// on environments that refuse it so [`sleep_until`] degrades cleanly.
+struct HighResTimer(windows_sys::Win32::Foundation::HANDLE);
+
+impl HighResTimer {
+    fn open() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        // SAFETY: creating an unnamed, auto-reset high-resolution waitable timer.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        if handle.is_null() { None } else { Some(Self(handle)) }
+    }
+
+    fn wait(&self, dur: Duration) -> bool {
+        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
+        let ticks_100ns = dur.as_nanos() / 100;
+        let Ok(ticks) = i64::try_from(ticks_100ns) else {
+            return false;
+        };
+        if ticks <= 0 {
+            return true;
+        }
+        let due = -ticks;
+        // SAFETY: `self.0` is a valid waitable timer handle owned by this thread.
+        unsafe {
+            if SetWaitableTimer(self.0, &due, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            WaitForSingleObject(self.0, INFINITE) == 0
+        }
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `CreateWaitableTimerExW` and is non-null.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+thread_local! {
+    static WAIT_TIMER: RefCell<Option<Option<HighResTimer>>> = const { RefCell::new(None) };
+}
+
+/// Hybrid high-res waitable timer + tighter `spin_margin()` spin tail wait for sub-50 us pacing.
 /// Never busy-spins if `deadline` is already in the past.
 fn sleep_until(deadline: Instant) {
     let now = Instant::now();
@@ -70,12 +126,32 @@ fn sleep_until(deadline: Instant) {
     if wait.is_zero() {
         return;
     }
-    let (coarse, _) = sleep_spin_split(wait);
+    let margin = spin_margin();
+    let (coarse, _) = sleep_spin_split_with(wait, margin);
     if !coarse.is_zero() {
-        std::thread::sleep(coarse);
+        let waited = WAIT_TIMER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let timer = slot.get_or_insert_with(HighResTimer::open);
+            timer.as_ref().is_some_and(|t| t.wait(coarse))
+        });
+        if !waited {
+            if coarse > Duration::from_millis(2) {
+                std::thread::sleep(coarse - Duration::from_millis(1));
+            } else {
+                std::thread::sleep(wait);
+                return;
+            }
+        }
     }
-    while Instant::now() < deadline {
-        std::hint::spin_loop();
+    let spin_cap = margin.max(Duration::from_micros(500)) * 2;
+    let mut now = Instant::now();
+    if deadline.saturating_duration_since(now) <= spin_cap {
+        while now < deadline {
+            std::hint::spin_loop();
+            now = Instant::now();
+        }
+    } else if now < deadline {
+        std::thread::sleep(deadline - now);
     }
 }
 
@@ -106,8 +182,59 @@ static TITLE_INTERVAL_US: AtomicU64 = AtomicU64::new(0);
 /// Per event kind (origin, vblank, flip), when the last blocking wait for it
 /// ended, for even pacing ([`even_pacing`]).
 static LAST_BEGIN: [Mutex<Option<Instant>>; 3] = [const { Mutex::new(None) }; 3];
-/// When the last non-FG `Present` finished presenting, to prevent catch-up snaps before `Present(0)`.
+/// When `LARP_EVEN_PACING=1` and `LARP_PACING_SMOOTH` is on, clamps only extreme
+/// post-hitch rebound bursts (e.g. a `16.8 ms` double-present right after a `>45 ms` hitch)
+/// without holding normal steady frames back to a trailing EMA floor.
+#[derive(Default)]
+struct EvenPresentFloor {
+    last_sample: Option<Instant>,
+    rebound_us: f64,
+    cap_us: u64,
+}
+
+impl EvenPresentFloor {
+    fn floor_interval(&mut self, now: Instant, cap: Duration) -> Duration {
+        self.floor_interval_with(now, cap, crate::perf_flags::pacing_smooth())
+    }
+
+    fn floor_interval_with(&mut self, now: Instant, cap: Duration, smooth_on: bool) -> Duration {
+        const HITCH_TRIGGER_US: f64 = 45_000.0;
+        const HITCH_MAX_US: f64 = 250_000.0;
+        const MAX_FLOOR_US: f64 = 75_000.0;
+        const REBOUND_RATIO: f64 = 0.60;
+
+        let cap_us_u64 = (cap.as_nanos() / 1_000).max(1) as u64;
+        let cap_us = cap_us_u64 as f64;
+        if self.cap_us != cap_us_u64 || !smooth_on {
+            self.cap_us = cap_us_u64;
+            self.rebound_us = cap_us;
+            self.last_sample = Some(now);
+            return cap;
+        }
+        let Some(prev) = self.last_sample else {
+            self.rebound_us = cap_us;
+            self.last_sample = Some(now);
+            return cap;
+        };
+        let work_us = now.saturating_duration_since(prev).as_nanos() as f64 / 1_000.0;
+        self.last_sample = Some(now);
+        let trigger_us = HITCH_TRIGGER_US.max(cap_us * 1.5);
+        self.rebound_us = if work_us > trigger_us && work_us <= HITCH_MAX_US {
+            (work_us * REBOUND_RATIO).clamp(cap_us, MAX_FLOOR_US.max(cap_us))
+        } else {
+            cap_us
+        };
+        Duration::from_micros(self.rebound_us.max(cap_us).round() as u64)
+    }
+}
+
 static LAST_PRESENT: Mutex<Option<Instant>> = Mutex::new(None);
+static EVEN_FLOOR: Mutex<EvenPresentFloor> = Mutex::new(EvenPresentFloor {
+    last_sample: None,
+    rebound_us: 0.0,
+    cap_us: 0,
+});
+static PACED_INTERVAL_US: AtomicU64 = AtomicU64::new(0);
 /// When the last `LARP_PRESENT_PACING=1` present was handed to the swap chain.
 static LAST_PACED_PRESENT: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -251,9 +378,15 @@ pub(crate) fn pace_before_present() {
     if interval.is_zero() {
         return;
     }
+    let floor = if even_pacing() && !(crate::dlssfg::active_or_asked() || crate::xefg::presents()) {
+        let paced = PACED_INTERVAL_US.load(Ordering::Relaxed);
+        Duration::from_micros(paced).max(interval)
+    } else {
+        interval
+    };
     let deadline = {
         let last = *LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
-        last.map(|prev| prev + interval)
+        last.map(|prev| prev + floor)
     };
     if let Some(deadline) = deadline {
         sleep_until(deadline);
@@ -261,7 +394,7 @@ pub(crate) fn pace_before_present() {
 }
 
 /// Records completion of `Present` for [`pace_before_present`].
-/// Uses even-pacing anchor smoothing only when even pacing is enabled and FG is inactive;
+/// Uses even-pacing anchor + smoothed minimum interval when even pacing is enabled and FG is inactive;
 /// otherwise anchors to `now` for hard FPS cap enforcement.
 pub(crate) fn note_presented() {
     if present_pacing() || (!even_pacing() && !cap_active()) {
@@ -273,9 +406,17 @@ pub(crate) fn note_presented() {
     }
     let fg = crate::dlssfg::active_or_asked() || crate::xefg::presents();
     let now = Instant::now();
+    let smoothed = if even_pacing() && !fg {
+        let floor = EVEN_FLOOR.lock().unwrap_or_else(|e| e.into_inner()).floor_interval(now, interval);
+        PACED_INTERVAL_US.store(floor.as_micros().max(1) as u64, Ordering::Relaxed);
+        floor
+    } else {
+        PACED_INTERVAL_US.store(0, Ordering::Relaxed);
+        interval
+    };
     let mut last = LAST_PRESENT.lock().unwrap_or_else(|e| e.into_inner());
     *last = Some(if even_pacing() && !fg {
-        next_present_anchor(*last, now, interval)
+        next_present_anchor(*last, now, smoothed)
     } else {
         now
     });
@@ -365,13 +506,15 @@ pub(crate) extern "system" fn wait(
     let even = even_pacing() && limit >= interval;
     let last_begin = &LAST_BEGIN[(kind as usize).min(LAST_BEGIN.len() - 1)];
     if even {
-        // Even pacing (`LARP_EVEN_PACING=1`): a frame begins one interval after the last one
-        // began, or at once if it is late, but never sooner. On the grid a late frame is
-        // followed by one begun at once to catch up (presents 14 ms apart after 45 ms ones at a
-        // 33 ms cap), which frame generation shows as a judder.
+        // Even pacing (`LARP_EVEN_PACING=1`): a frame begins at least one smoothed interval
+        // after the last one began (preventing catch-up bursts after 45–60 ms frames).
+        let effective = {
+            let paced = PACED_INTERVAL_US.load(Ordering::Relaxed);
+            Duration::from_micros(paced).max(interval)
+        };
         let begun = *last_begin.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        wait = begun.map_or(Duration::ZERO, |b| (b + interval).saturating_duration_since(now));
+        wait = begun.map_or(Duration::ZERO, |b| (b + effective).saturating_duration_since(now));
     } else if (limit >= wait || !limit.is_zero())
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -388,9 +531,13 @@ pub(crate) extern "system" fn wait(
         if even {
             // The begin kept on the even schedule when on time (the sleep's few hundred
             // microseconds over do not add up), moved to now when late.
+            let effective = {
+                let paced = PACED_INTERVAL_US.load(Ordering::Relaxed);
+                Duration::from_micros(paced).max(interval)
+            };
             let now = Instant::now();
             let mut begun = last_begin.lock().unwrap_or_else(|e| e.into_inner());
-            let target = begun.map_or(now, |b| b + interval);
+            let target = begun.map_or(now, |b| b + effective);
             *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
         }
         S_OK
@@ -545,5 +692,35 @@ mod tests {
         let t0 = Instant::now();
         sleep_until(past_last + interval);
         assert!(t0.elapsed() < Duration::from_millis(2));
+    }
+
+    #[test]
+    fn even_present_floor_prevents_burst_after_slow_frames() {
+        let cap = Duration::from_micros(16_667);
+        let mut floor = EvenPresentFloor::default();
+        let mut now = Instant::now();
+        assert_eq!(floor.floor_interval_with(now, cap, true), cap);
+
+        // Normal steady frames below cap (30 ms <= 45 ms) never build a trailing floor.
+        for _ in 0..8 {
+            now += Duration::from_millis(30);
+            assert_eq!(floor.floor_interval_with(now, cap, true), cap);
+        }
+
+        // An extreme >45 ms hitch (50 ms) clamps the immediate next-frame rebound burst.
+        now += Duration::from_millis(50);
+        let f = floor.floor_interval_with(now, cap, true);
+        assert!(f > Duration::from_millis(24), "expected rebound floor >24 ms, got {f:?}");
+        assert!(f <= Duration::from_millis(75), "expected bounded floor <=75 ms, got {f:?}");
+        let burst = present_wait_from(Some(now), now + Duration::from_micros(16_800), f);
+        assert!(burst >= Duration::from_millis(7), "expected non-trivial wait against 16.8 ms burst, got {burst:?}");
+
+        // As soon as a non-hitch frame arrives, floor clears back to cap immediately.
+        now += Duration::from_millis(30);
+        assert_eq!(floor.floor_interval_with(now, cap, true), cap);
+
+        // Kill switch (`LARP_PACING_SMOOTH=0`) disables rebound clamping even after >45 ms hitches.
+        now += Duration::from_millis(50);
+        assert_eq!(floor.floor_interval_with(now, cap, false), cap);
     }
 }

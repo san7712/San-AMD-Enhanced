@@ -1678,15 +1678,14 @@ fn progress() {
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
     let drawn = hold_drawn();
-    let (counted, done, passed) = if drawn {
-        (&FIRST_WAITING, &FIRST_FINISHED, &FIRST_PASSED_OVER)
+    let (counted, done) = if drawn {
+        (&FIRST_WAITING, &FIRST_FINISHED)
     } else {
-        (&WAITING, &FINISHED, &super::blobs::PASSED_OVER)
+        (&WAITING, &FINISHED)
     };
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = done.load(Ordering::Relaxed);
-        let mut skipped_from = passed.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
         // After a `drawn` hold: when it ended, and all that was finished then.
@@ -1751,8 +1750,7 @@ fn progress() {
                 );
             }
             let waiting = counted.load(Ordering::Relaxed);
-            let skipped_batch = passed.load(Ordering::Relaxed).saturating_sub(skipped_from);
-            let made = done.load(Ordering::Relaxed).saturating_sub(batch_from).saturating_sub(skipped_batch);
+            let made = done.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
@@ -1789,7 +1787,6 @@ fn progress() {
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = done.load(Ordering::Relaxed);
-                    skipped_from = passed.load(Ordering::Relaxed);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -2192,17 +2189,18 @@ fn spawn_worker(i: usize, workers: usize) -> bool {
             let mut lowest: Option<bool> = Some(false);
             loop {
                 let asked = Instant::now();
-                let Some((p, of_rest)) = next(i, workers) else {
+                let Some((p, _of_rest)) = next(i, workers) else {
                     WORKERS.fetch_sub(1, Ordering::Relaxed);
                     tracing::debug!(worker = i, "host pipeline workers: one ends after the drawn hold");
                     return;
                 };
                 p.maker.store(worker_id(i), Ordering::Release);
-                if boost_on_pop(prio_lock, prio_mark, &p, || set_own_thread_priority(true)) {
+                let in_game = !HOLD.load(Ordering::Relaxed) || DRAWN_RELEASED.load(Ordering::Relaxed);
+                if boost_on_pop(prio_lock, prio_mark, &p, || set_own_thread_priority(!in_game)) {
                     BOOSTS.fetch_add(1, Ordering::Relaxed);
                     lowest = None;
                 }
-                let low = !HOLD.load(Ordering::Relaxed) || (of_rest && DRAWN_RELEASED.load(Ordering::Relaxed));
+                let low = in_game;
                 lowest = set_own_priority(prio_lock, prio_mark, lowest, low, |is_low| {
                     let priority = if is_low { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                     // SAFETY: as above.
@@ -2527,10 +2525,14 @@ fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: i
 fn boost_maker(p: &Pending) {
     let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
         let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
+        let in_game = !HOLD.load(Ordering::Relaxed) || DRAWN_RELEASED.load(Ordering::Relaxed);
         handle != 0
             && unsafe {
-                use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
-                SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0
+                use windows_sys::Win32::System::Threading::{
+                    SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+                };
+                let prio = if in_game { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL };
+                SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, prio) != 0
             }
     });
     if raised {
@@ -2963,5 +2965,22 @@ mod tests {
         assert_eq!(default_used_resident_cap(Some(15 << 30), Some(32 << 30)), USED_RESIDENT_CAP_HIGH_VRAM);
         assert_eq!(default_used_resident_cap(Some(16 << 30), Some(16 << 30)), USED_RESIDENT_CAP_SMALL_RAM);
         assert_eq!(default_used_resident_cap(None, Some(16 << 30)), USED_RESIDENT_CAP_SMALL_RAM);
+    }
+
+    #[test]
+    fn batch_progress_denominator_does_not_shrink_when_cached_pipelines_skip() {
+        let total = 20_000u64;
+        let mut done = 1_000u64;
+        let batch_from = done;
+        let mut waiting = total;
+        let initial_of = (done - batch_from) + waiting;
+        // Cached/passed-over items advance `done` and decrement `waiting` together.
+        for _ in 0..8_000 {
+            done += 1;
+            waiting -= 1;
+            let made = done.saturating_sub(batch_from);
+            assert_eq!(made + waiting, initial_of);
+        }
+        assert_eq!(done - batch_from, 8_000);
     }
 }
