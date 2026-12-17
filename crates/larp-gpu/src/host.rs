@@ -15521,6 +15521,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            crate::list::record_priority_line();
             meter_log(MeterLog::MemoryLine);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
