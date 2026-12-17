@@ -481,22 +481,40 @@ fn clamped_title_priority(asked: i32, max: Option<i32>) -> i32 {
     }
 }
 
-/// Clamps title-requested `SetThreadPriority` calls according to
-/// `LARP_TITLE_PRIORITY_MAX` (`-1..=2`, default `1`, `"off"`/`"none"` disables),
-/// while explicitly preserving `THREAD_PRIORITY_TIME_CRITICAL` (15).
+fn resolve_thread_priority(
+    thread: *mut c_void,
+    priority: i32,
+    entry_prio: bool,
+    title_max: Option<i32>,
+) -> i32 {
+    if entry_prio {
+        super::placement::classify_thread_priority(thread, priority)
+    } else {
+        clamped_title_priority(priority, title_max)
+    }
+}
+
+/// Routes title `SetThreadPriority` calls: when `LARP_ENTRY_PRIO=1`, delegates
+/// to `placement`'s entry-aware classifier; when `LARP_ENTRY_PRIO=0` (default),
+/// clamps according to `LARP_TITLE_PRIORITY_MAX` (`-1..=2`, default `1`,
+/// `"off"`/`"none"` disables) while preserving `THREAD_PRIORITY_TIME_CRITICAL` (15).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    let given = clamped_title_priority(priority, title_priority_max());
-    static SEEN: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
-    {
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        if !seen.contains(&(priority, given)) {
-            seen.push((priority, given));
-            tracing::info!(
-                asked = priority,
-                given,
-                max = ?title_priority_max(),
-                "SetThreadPriority: {priority} -> {given} (LARP_TITLE_PRIORITY_MAX)"
-            );
+    let entry_prio = super::placement::entry_prio_enabled();
+    let title_max = (!entry_prio).then(title_priority_max).flatten();
+    let given = resolve_thread_priority(thread, priority, entry_prio, title_max);
+    if !entry_prio {
+        static SEEN: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
+        {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&(priority, given)) {
+                seen.push((priority, given));
+                tracing::info!(
+                    asked = priority,
+                    given,
+                    max = ?title_max,
+                    "SetThreadPriority: {priority} -> {given} (LARP_TITLE_PRIORITY_MAX)"
+                );
+            }
         }
     }
     host::set_thread_priority(thread, given)
@@ -684,5 +702,50 @@ mod host {
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
         names.join(" < ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_prio_off_uses_title_priority_max_and_skips_entry_map() {
+        let fake = 0xDEAD_0001usize as *mut c_void;
+        crate::modules::placement::set_test_thread_entry(fake, Some(0x43c_4140));
+        // With `entry_prio = false`, Subrender (`0x43c4140`) is NOT boosted and
+        // `priority = 2` is still clamped to `LARP_TITLE_PRIORITY_MAX` (`Some(1)`).
+        assert_eq!(resolve_thread_priority(fake, 0, false, Some(1)), 0);
+        assert_eq!(resolve_thread_priority(fake, 2, false, Some(1)), 1);
+        assert_eq!(resolve_thread_priority(fake, 15, false, Some(1)), 15);
+        assert_eq!(resolve_thread_priority(fake, 2, false, None), 2);
+        crate::modules::placement::set_test_thread_entry(fake, None);
+    }
+
+    #[test]
+    fn entry_prio_on_delegates_to_placement_classifier() {
+        let subrender = 0xDEAD_0002usize as *mut c_void;
+        let render = 0xDEAD_0003usize as *mut c_void;
+        let worker = 0xDEAD_0004usize as *mut c_void;
+        let unknown = 0xDEAD_0005usize as *mut c_void;
+
+        crate::modules::placement::set_test_thread_entry(subrender, Some(0x43c_4140));
+        crate::modules::placement::set_test_thread_entry(render, Some(0x23c_efe0));
+        crate::modules::placement::set_test_thread_entry(worker, Some(0x221_c1f0));
+
+        assert_eq!(resolve_thread_priority(subrender, 0, true, Some(1)), 2);
+        assert_eq!(resolve_thread_priority(render, 1, true, Some(1)), 2);
+        if std::env::var_os("LARP_AUDIO_PRIO").is_none() {
+            assert_eq!(resolve_thread_priority(worker, 15, true, Some(1)), 0);
+        }
+        if std::env::var_os("LARP_JOB_PRIO").is_none() {
+            assert_eq!(resolve_thread_priority(worker, 2, true, Some(1)), 0);
+        }
+        // Unknown thread passes through without `LARP_TITLE_PRIORITY_MAX` clamping.
+        assert_eq!(resolve_thread_priority(unknown, 2, true, Some(1)), 2);
+
+        crate::modules::placement::set_test_thread_entry(subrender, None);
+        crate::modules::placement::set_test_thread_entry(render, None);
+        crate::modules::placement::set_test_thread_entry(worker, None);
     }
 }
