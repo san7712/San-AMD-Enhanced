@@ -525,7 +525,7 @@ fn ours_status(target: Target) -> String {
         Target::Anisotropy => larp_gpu::sampler::status(),
         Target::LightingFilter => larp_gpu::lighting::status(),
         Target::InteriorFix => larp_gpu::interior::status(),
-        Target::RayRegen => larp_gpu::ray_regen::status(),
+        Target::RayRegen => String::new(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::Borderless => larp_gpu::borderless_status(),
@@ -618,6 +618,10 @@ pub fn load(path: PathBuf) {
         );
     }
     for e in file.entries() {
+        // Legacy key removed from the F10 Picture menu; silently ignore on disk.
+        if e.key == "fsr_ray_regeneration" {
+            continue;
+        }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
@@ -1320,7 +1324,7 @@ mod tests {
         assert_eq!(parse(cas_s, "0.5"), Some(Some(5)));
         assert_eq!(from_env("cas_sharpness", "LARP_TEST_W6_CAS", "0.75"), Some(0.75));
 
-        for key in ["lighting_filter", "interior_fix", "fsr_ray_regeneration"] {
+        for key in ["lighting_filter", "interior_fix"] {
             let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!(parse(s, "off"), Some(Some(0)));
             assert_eq!(parse(s, "on"), Some(Some(1)));
@@ -1328,5 +1332,6 @@ mod tests {
             assert_eq!(from_env(key, "LARP_TEST_W6_BOOL", "0"), Some(0.0));
             assert_eq!(from_env(key, "LARP_TEST_W6_BOOL", "1"), Some(1.0));
         }
+        assert!(SETTINGS.iter().all(|s| s.key != "fsr_ray_regeneration"));
     }
 }

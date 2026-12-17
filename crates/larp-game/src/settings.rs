@@ -542,16 +542,6 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_NORT_INTERIOR_FIX"),
     },
     Setting {
-        key: "fsr_ray_regeneration",
-        page: Page::Picture,
-        label: "Ray Regeneration",
-        about: "FidelityFX Ray Regeneration RT denoiser on Windows 11 + RDNA 4 with FSR 4 (falls back to standard RT denoising otherwise).",
-        target: Target::RayRegen,
-        choices: SWITCH,
-        when: When::Now,
-        env: Some("LARP_FSR_RAY_REGEN"),
-    },
-    Setting {
         key: "exposure",
         page: Page::Picture,
         label: "Exposure (EV)",

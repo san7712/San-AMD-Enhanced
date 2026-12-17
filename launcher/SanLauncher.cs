@@ -26,8 +26,8 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("San AMD-Enhanced Launcher")]
 [assembly: System.Reflection.AssemblyProduct("San AMD-Enhanced")]
-[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.1.0")]
 
 public sealed class F10Option
 {
@@ -190,7 +190,7 @@ public class SanLauncherWindow : Window
                (physGb <= LowRamPagefileTriggerGb && pagefileGb < MinRecommendedPagefileGb);
     }
 
-    private const string DefaultAppVersion = "1.5.0";
+    private const string DefaultAppVersion = "1.5.1";
 
     private readonly string baseDir;
     private readonly string cfgPath;
@@ -233,6 +233,7 @@ public class SanLauncherWindow : Window
     private string dsTriggers = "0"; // "0"=Off, "1"=Weak, "2"=Medium, "3"=Strong
     private string dsLightbar = "dynamic"; // "dynamic" or 6-hex-digit RGB
     private string fsrVersion = "auto"; // "auto", "3.1", "4"
+    private string fsrFgVersion = "auto"; // "auto", "3.1", "4.0"
     private bool antiLag2Fg = false; // opt-in LARP_ANTILAG2_FG (default OFF)
     private string bvhFences = "Auto";
     private bool hwRt = true;
@@ -270,7 +271,6 @@ public class SanLauncherWindow : Window
     private string cardGiveBack = "Auto"; // "Auto", "On", "Off"
     private string streamThirdLive = "Auto"; // "Auto", "On", "Off"
     private string directReads = "Auto"; // "Auto", "On", "Off"
-    private bool fsrRayRegen = false; // Off / On (Win11 + RDNA 4 / supported AMD)
 
     // Two-way synced controls.ini values
     private string mouseSensitivity = "1.0";
@@ -687,6 +687,10 @@ public class SanLauncherWindow : Window
     private ComboBox cmbQuickFsr;
     private ComboBox cmbQuickFsrVersion;
     private ComboBox cmbQuickFrameGen;
+    private ComboBoxItem cbiQuickFsr4Fg;
+    private TextBlock lblQuickFgWarn;
+    private ComboBox cmbQuickSharpen;
+    private ComboBox cmbQuickCasStrength;
     private ComboBox cmbQuickFps;
     private TextBox txtSettingsCustomRes;
     private Button btnPlayPreset;
@@ -697,6 +701,7 @@ public class SanLauncherWindow : Window
     private TextBlock lblPlayWarmupEta;
     private CheckBox chkPlayViseMenu;
     private CheckBox chkPlaySpotifyRadio;
+    private CheckBox chkPlaySkipIntro;
     private long? cachedCacheMb = null;
     private bool cacheScanRunning = false;
     private bool startupDiscoveryPending = true;
@@ -798,7 +803,6 @@ public class SanLauncherWindow : Window
         new F10Option("picture", "anisotropy", "Picture", "Anisotropic Filtering", new string[] { "default", "auto", "2x", "4x", "8x", "16x" }),
         new F10Option("picture", "lighting_filter", "Picture", "Pre-Upscale Firefly Filter", OffOn),
         new F10Option("picture", "interior_fix", "Picture", "Interior Peak Limiter", OffOn),
-        new F10Option("picture", "fsr_ray_regeneration", "Picture", "Ray Regeneration", OffOn),
         new F10Option("picture", "exposure", "Picture", "Exposure (EV)", new string[] { "default", "-2.0", "-1.5", "-1.0", "-0.75", "-0.5", "-0.25", "0.0", "+0.25", "+0.5", "+0.75", "+1.0", "+1.5", "+2.0" }),
         new F10Option("picture", "borderless", "Picture", "Borderless Fullscreen (F10)", OffOn),
         new F10Option("picture", "hdr", "Picture", "HDR10 Output", OffOn),
@@ -1732,7 +1736,7 @@ public class SanLauncherWindow : Window
             return true;
         if (!string.IsNullOrEmpty(detectedGpuName) && IsAmdGpu())
         {
-            string[] tokens = new string[] { "RX 7", "7900", "7800", "7700", "7600" };
+            string[] tokens = new string[] { "RX 7", "7900", "7800", "7700", "7600", "RDNA 3", "RDNA3", "GFX11" };
             for (int i = 0; i < tokens.Length; i++)
             {
                 if (detectedGpuName.IndexOf(tokens[i], StringComparison.OrdinalIgnoreCase) >= 0)
@@ -1747,11 +1751,44 @@ public class SanLauncherWindow : Window
         if (detectedDeviceId >= 0x7500 && detectedDeviceId <= 0x75FF && (detectedVendorId == 0x1002 || detectedVendorId == 0))
             return true;
         if (!string.IsNullOrEmpty(detectedGpuName) &&
-            (detectedGpuName.IndexOf("RX 90", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            (detectedVendorId == 0x1002 || detectedVendorId == 0 || IsAmdGpu()) &&
+            (detectedGpuName.IndexOf("RX 9", StringComparison.OrdinalIgnoreCase) >= 0 ||
              detectedGpuName.IndexOf("9070", StringComparison.OrdinalIgnoreCase) >= 0 ||
-             detectedGpuName.IndexOf("9060", StringComparison.OrdinalIgnoreCase) >= 0))
+             detectedGpuName.IndexOf("9060", StringComparison.OrdinalIgnoreCase) >= 0 ||
+             detectedGpuName.IndexOf("RDNA 4", StringComparison.OrdinalIgnoreCase) >= 0 ||
+             detectedGpuName.IndexOf("RDNA4", StringComparison.OrdinalIgnoreCase) >= 0 ||
+             detectedGpuName.IndexOf("GFX12", StringComparison.OrdinalIgnoreCase) >= 0))
             return true;
         return false;
+    }
+
+    private bool IsGpuIdentityKnown()
+    {
+        if (detectedVendorId != 0 || detectedDeviceId != 0)
+            return true;
+        if (string.IsNullOrEmpty(detectedGpuName))
+            return false;
+        if (string.Equals(detectedGpuName, "DirectX 12 GPU", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(detectedGpuName, "Microsoft Basic Render Driver", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return true;
+    }
+
+    private bool IsWindows11 { get { return IsWindows11OrLater(); } }
+    private bool IsRdna4 { get { return IsRdna4Gpu(); } }
+    private bool IsRdna3 { get { return IsRdna3Gpu(); } }
+
+    /// <summary>
+    /// RDNA 4 + Windows 11 capability check with a safe fallback when the GPU cannot be identified
+    /// so RDNA 4 users are never falsely locked out.
+    /// </summary>
+    private bool IsRdna4FeatureSupported()
+    {
+        if (!IsWindows11)
+            return false;
+        if (!IsGpuIdentityKnown())
+            return true;
+        return IsRdna4;
     }
 
     private bool IsNonRdna4AmdGpu()
@@ -1806,25 +1843,26 @@ public class SanLauncherWindow : Window
     {
         if (psi == null) return;
         if (string.Equals(fsrVersion, "3.1", StringComparison.OrdinalIgnoreCase))
-        {
             psi.EnvironmentVariables["LARP_FSR_VERSION"] = "3.1";
-            psi.EnvironmentVariables["LARP_FSR_FG_VERSION"] = "3.1";
-        }
         else if (string.Equals(fsrVersion, "4", StringComparison.OrdinalIgnoreCase))
-        {
             psi.EnvironmentVariables["LARP_FSR_VERSION"] = "4";
-            psi.EnvironmentVariables["LARP_FSR_FG_VERSION"] = "4.0";
-        }
         else if (IsNonRdna4AmdGpu())
-        {
             psi.EnvironmentVariables["LARP_FSR_VERSION"] = "3.1";
-            psi.EnvironmentVariables["LARP_FSR_FG_VERSION"] = "3.1";
-        }
         else
-        {
             psi.EnvironmentVariables.Remove("LARP_FSR_VERSION");
+
+        if (!IsRdna4FeatureSupported())
+            psi.EnvironmentVariables["LARP_FSR_FG_VERSION"] = "3.1";
+        else if (string.Equals(fsrFgVersion, "3.1", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_FSR_FG_VERSION"] = "3.1";
+        else if (string.Equals(fsrFgVersion, "4.0", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_FSR_FG_VERSION"] = "4.0";
+        else if (string.Equals(fsrVersion, "3.1", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_FSR_FG_VERSION"] = "3.1";
+        else if (string.Equals(fsrVersion, "4", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_FSR_FG_VERSION"] = "4.0";
+        else
             psi.EnvironmentVariables.Remove("LARP_FSR_FG_VERSION");
-        }
 
         if (IsRdna2Gpu())
         {
@@ -2422,8 +2460,36 @@ public class SanLauncherWindow : Window
         return true;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct OSVERSIONINFOEXW
+    {
+        public int dwOSVersionInfoSize;
+        public int dwMajorVersion;
+        public int dwMinorVersion;
+        public int dwBuildNumber;
+        public int dwPlatformId;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string szCSDVersion;
+        public ushort wServicePackMajor;
+        public ushort wServicePackMinor;
+        public ushort wSuiteMask;
+        public byte wProductType;
+        public byte wReserved;
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int RtlGetVersion(ref OSVERSIONINFOEXW versionInfo);
+
     private static bool IsWindows11OrLater()
     {
+        try
+        {
+            OSVERSIONINFOEXW info = new OSVERSIONINFOEXW();
+            info.dwOSVersionInfoSize = Marshal.SizeOf(typeof(OSVERSIONINFOEXW));
+            if (RtlGetVersion(ref info) == 0 && info.dwBuildNumber > 0)
+                return info.dwBuildNumber >= 22000;
+        }
+        catch { }
         try
         {
             using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
@@ -4001,7 +4067,7 @@ public class SanLauncherWindow : Window
             Margin = new Thickness(0),
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto
         };
-        Border pageWrap = new Border { Padding = new Thickness(28, 18, 28, 16) };
+        Border pageWrap = new Border { Padding = new Thickness(28, 18, 28, 20) };
         StackPanel sp = new StackPanel();
 
         // Compact Header: Title + Version Badge
@@ -4112,10 +4178,18 @@ public class SanLauncherWindow : Window
         pnlPlayStatusPills = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
         heroStack.Children.Add(pnlPlayStatusPills);
 
-        // Primary Hero Actions Row
-        WrapPanel heroActions = new WrapPanel { Margin = new Thickness(0) };
-        btnPlayPrimary = MakeButton("Play GTA VI", "Accent", "AccentFg", 188, 42, 14.5, true);
-        btnPlayPrimary.Margin = new Thickness(0, 0, 10, 0);
+        // Primary Hero Actions Row (full-width aligned Grid: 1.35* | 1* | 1* | 1*, 12px gaps, 42px height)
+        Grid heroActions = new Grid { Margin = new Thickness(0) };
+        heroActions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.35, GridUnitType.Star) });
+        heroActions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        heroActions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+        heroActions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        heroActions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+        heroActions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        heroActions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+
+        btnPlayPrimary = MakeButton("Play GTA VI", "Accent", "AccentFg", 0, 42, 14.5, true);
+        btnPlayPrimary.Padding = new Thickness(10, 0, 10, 0);
         btnPlayPrimary.Click += delegate
         {
             if (startupDiscoveryPending || isLaunchingGame) return;
@@ -4126,164 +4200,113 @@ public class SanLauncherWindow : Window
             }
             LaunchGame();
         };
+        Grid.SetColumn(btnPlayPrimary, 0);
         heroActions.Children.Add(btnPlayPrimary);
 
-        btnPlayPreset = MakeButton("Apply Recommended", "BgInput", "FgPrimary", 162, 42, 12.5, true);
-        btnPlayPreset.Margin = new Thickness(0, 0, 10, 0);
+        btnPlayPreset = MakeButton("Apply Recommended", "BgInput", "FgPrimary", 0, 42, 12.5, true);
+        btnPlayPreset.Padding = new Thickness(10, 0, 10, 0);
         btnPlayPreset.ToolTip = "Automatically tune settings for your detected GPU, VRAM, and CPU core count.";
         btnPlayPreset.IsEnabled = !startupDiscoveryPending;
         btnPlayPreset.Click += delegate { ApplyRecommendedPreset(); };
+        Grid.SetColumn(btnPlayPreset, 2);
         heroActions.Children.Add(btnPlayPreset);
 
-        btnPlayWarmup = MakeButton("Shader Warmup", "BgInput", "FgPrimary", 138, 42, 12.5, true);
-        btnPlayWarmup.Margin = new Thickness(0, 0, 10, 0);
+        btnPlayWarmup = MakeButton("Shader Warmup", "BgInput", "FgPrimary", 0, 42, 12.5, true);
+        btnPlayWarmup.Padding = new Thickness(10, 0, 10, 0);
         btnPlayWarmup.ToolTip = "Precompile shaders and pipelines into cache\\ to reduce in-game hitching.";
         btnPlayWarmup.IsEnabled = !startupDiscoveryPending;
         btnPlayWarmup.Click += delegate { ToggleShaderWarmup(); };
+        Grid.SetColumn(btnPlayWarmup, 4);
         heroActions.Children.Add(btnPlayWarmup);
 
-        Button btnLog = MakeButton("Crash Log", "BgInput", "FgPrimary", 96, 42, 12.5, false);
-        btnLog.Margin = new Thickness(0);
+        Button btnLog = MakeButton("Crash Log", "BgInput", "FgPrimary", 0, 42, 12.5, false);
+        btnLog.Padding = new Thickness(10, 0, 10, 0);
         btnLog.Click += delegate { OpenCrashLog(); };
+        Grid.SetColumn(btnLog, 6);
         heroActions.Children.Add(btnLog);
 
         heroStack.Children.Add(heroActions);
 
-        // Subtle divider + Compact Bottom Toggles (Col 0) + Right-Aligned Active Preset Summary (Col 1)
+        // Subtle divider + Aligned 3-Toggle Row + Dedicated Full-Width Active-Config Summary Strip
         Border heroDiv = MakeDivider();
         heroDiv.Margin = new Thickness(0, 10, 0, 9);
         heroStack.Children.Add(heroDiv);
 
-        Grid bottomToggleGrid = new Grid();
-        bottomToggleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        bottomToggleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid toggleRowGrid = new Grid { Margin = new Thickness(0) };
+        toggleRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        toggleRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        toggleRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        toggleRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        toggleRowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        StackPanel quickTogglesWrap = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-
-        StackPanel viseMenuRow = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 16, 0),
-            ToolTip = "Enable VISE Mod Menu overlay (In-game: F7; F10 remains larp settings)."
-        };
-        ToolTipService.SetInitialShowDelay(viseMenuRow, 150);
-        chkPlayViseMenu = MakeSwitch(viseModMenu);
-        chkPlayViseMenu.Checked += delegate
-        {
-            if (!suppressSync)
+        UIElement viseCell = MakeHeroToggleCell(
+            "VISE Mod Menu",
+            "In-game: F7",
+            "Enable VISE Mod Menu overlay (In-game: F7; F10 remains larp settings).",
+            viseModMenu,
+            delegate(bool b)
             {
-                viseModMenu = true;
+                viseModMenu = b;
                 SaveLauncherConfig();
                 ApplyViseRuntimeState(System.IO.Path.Combine(baseDir, "bin"), false);
                 RefreshAll();
-            }
-        };
-        chkPlayViseMenu.Unchecked += delegate
-        {
-            if (!suppressSync)
-            {
-                viseModMenu = false;
-                SaveLauncherConfig();
-                ApplyViseRuntimeState(System.IO.Path.Combine(baseDir, "bin"), false);
-                RefreshAll();
-            }
-        };
-        viseMenuRow.Children.Add(chkPlayViseMenu);
-        StackPanel viseLabelStack = new StackPanel
-        {
-            Orientation = Orientation.Vertical,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(9, 0, 0, 0),
-            Cursor = Cursors.Hand
-        };
-        TextBlock lblViseMenu = new TextBlock
-        {
-            Text = "VISE Mod Menu",
-            FontSize = 12.5,
-            FontWeight = FontWeights.Medium
-        };
-        lblViseMenu.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
-        TextBlock lblViseMenuSub = new TextBlock
-        {
-            Text = "In-game: F7",
-            FontSize = 10.5
-        };
-        lblViseMenuSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
-        viseLabelStack.Children.Add(lblViseMenu);
-        viseLabelStack.Children.Add(lblViseMenuSub);
-        viseLabelStack.MouseLeftButtonUp += delegate { chkPlayViseMenu.IsChecked = !(chkPlayViseMenu.IsChecked == true); };
-        viseMenuRow.Children.Add(viseLabelStack);
-        quickTogglesWrap.Children.Add(viseMenuRow);
+            },
+            out chkPlayViseMenu);
+        Grid.SetColumn(viseCell, 0);
+        toggleRowGrid.Children.Add(viseCell);
 
-        StackPanel spotifyRadioRow = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0),
-            ToolTip = "Enable Spotify integration in the in-game radio wheel (requires Spotify Desktop app). D-pad Left + X/B (or Square/Circle) skips tracks."
-        };
-        ToolTipService.SetInitialShowDelay(spotifyRadioRow, 150);
-        chkPlaySpotifyRadio = MakeSwitch(spotifyRadio);
-        chkPlaySpotifyRadio.Checked += delegate
-        {
-            if (!suppressSync)
+        UIElement spotifyCell = MakeHeroToggleCell(
+            "Spotify",
+            "Background music",
+            "Enable Spotify integration in the in-game radio wheel (requires Spotify Desktop app). D-pad Left + X/B (or Square/Circle) skips tracks.",
+            spotifyRadio,
+            delegate(bool b)
             {
-                spotifyRadio = true;
+                spotifyRadio = b;
                 SaveLauncherConfig();
                 ApplySpotifyRadioRuntimeState(baseDir, false);
                 RefreshAll();
-            }
-        };
-        chkPlaySpotifyRadio.Unchecked += delegate
-        {
-            if (!suppressSync)
+            },
+            out chkPlaySpotifyRadio);
+        Grid.SetColumn(spotifyCell, 2);
+        toggleRowGrid.Children.Add(spotifyCell);
+
+        UIElement skipIntroCell = MakeHeroToggleCell(
+            "Skip Intro Video",
+            "Boot straight to menu",
+            "Passes -skipToIIS to skip startup intro videos.",
+            skipIntro,
+            delegate(bool b)
             {
-                spotifyRadio = false;
+                skipIntro = b;
                 SaveLauncherConfig();
-                ApplySpotifyRadioRuntimeState(baseDir, false);
                 RefreshAll();
-            }
-        };
-        spotifyRadioRow.Children.Add(chkPlaySpotifyRadio);
-        TextBlock lblSpotifyRadio = new TextBlock
+            },
+            out chkPlaySkipIntro);
+        Grid.SetColumn(skipIntroCell, 4);
+        toggleRowGrid.Children.Add(skipIntroCell);
+
+        heroStack.Children.Add(toggleRowGrid);
+
+        Border summaryStrip = new Border
         {
-            Text = "Spotify",
-            FontSize = 12.5,
-            FontWeight = FontWeights.Medium,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(9, 0, 0, 0),
-            Cursor = Cursors.Hand
+            BorderThickness = new Thickness(0, 1, 0, 0),
+            Margin = new Thickness(0, 10, 0, 0),
+            Padding = new Thickness(0, 8, 0, 0)
         };
-        lblSpotifyRadio.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
-        lblSpotifyRadio.MouseLeftButtonUp += delegate { chkPlaySpotifyRadio.IsChecked = !(chkPlaySpotifyRadio.IsChecked == true); };
-        spotifyRadioRow.Children.Add(lblSpotifyRadio);
-        quickTogglesWrap.Children.Add(spotifyRadioRow);
-
-        Grid.SetColumn(quickTogglesWrap, 0);
-        bottomToggleGrid.Children.Add(quickTogglesWrap);
-
+        summaryStrip.SetResourceReference(Border.BorderBrushProperty, "Divider");
         lblPlaySummary = new TextBlock
         {
             FontSize = 12,
-            Margin = new Thickness(18, 0, 0, 0),
+            Margin = new Thickness(0),
             VerticalAlignment = VerticalAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            TextWrapping = TextWrapping.Wrap,
-            TextAlignment = TextAlignment.Right
+            HorizontalAlignment = HorizontalAlignment.Left,
+            TextWrapping = TextWrapping.NoWrap,
+            TextTrimming = TextTrimming.CharacterEllipsis
         };
         lblPlaySummary.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
-        Grid.SetColumn(lblPlaySummary, 1);
-        bottomToggleGrid.Children.Add(lblPlaySummary);
-
-        heroStack.Children.Add(bottomToggleGrid);
+        summaryStrip.Child = lblPlaySummary;
+        heroStack.Children.Add(summaryStrip);
 
         Border heroCard = MakeCard(heroStack);
         heroCard.Padding = new Thickness(18, 13, 18, 12);
@@ -4314,31 +4337,31 @@ public class SanLauncherWindow : Window
         cardPlayWarmup.Visibility = Visibility.Collapsed;
         sp.Children.Add(cardPlayWarmup);
 
-        // Quick Tuning Card (Exactly 3 Clean Rows)
+        // Quick Tuning Card (4 Symmetrical Rows, 38px controls, 16px gutters)
         StackPanel qStack = new StackPanel();
         qStack.Children.Add(MakeSectionLabel("QUICK TUNING"));
 
-        // Row 1 (3 columns): Graphics Profile | Ray Tracing | Frame Rate Cap
-        Grid row1 = new Grid { Margin = new Thickness(0, 8, 0, 10) };
-        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
-        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        // Row 1 (3 columns: 1* | 1* | 1*): Graphics Profile | Ray Tracing | Frame Rate Cap
+        Grid row1 = new Grid { Margin = new Thickness(0, 10, 0, 12) };
         row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
-        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
         row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 
         // Graphics Profile
         StackPanel colConsole = new StackPanel();
         colConsole.Children.Add(MakeFieldLabel("Graphics Profile"));
-        Grid cRow = new Grid { Margin = new Thickness(0, 4, 0, 0) };
+        Grid cRow = new Grid { Margin = new Thickness(0) };
         cRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        cRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+        cRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
         cRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         string[] cVals = new string[] { "series-x", "series-s" };
         string[] cLabs = new string[] { "Series X", "Series S" };
         for (int i = 0; i < cVals.Length; i++)
         {
             string cv = cVals[i];
-            Button cb = MakeButton(cLabs[i], "BgInput", "FgPrimary", 0, 32, 12, true);
+            Button cb = MakeButton(cLabs[i], "BgInput", "FgPrimary", 0, 38, 12, true);
             cb.Padding = new Thickness(10, 0, 10, 0);
             cb.Tag = cv;
             cb.Click += delegate { consoleMode = cv; SaveLauncherConfig(); RefreshAll(); };
@@ -4352,16 +4375,16 @@ public class SanLauncherWindow : Window
         // Ray Tracing
         StackPanel colRt = new StackPanel();
         colRt.Children.Add(MakeFieldLabel("Ray Tracing"));
-        Grid rtRow = new Grid { Margin = new Thickness(0, 4, 0, 0) };
+        Grid rtRow = new Grid { Margin = new Thickness(0) };
         rtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        rtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+        rtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
         rtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         bool[] rtVals = new bool[] { true, false };
         string[] rtLabs = new string[] { "RT On", "RT Off" };
         for (int i = 0; i < rtVals.Length; i++)
         {
             bool rv = rtVals[i];
-            Button rb = MakeButton(rtLabs[i], "BgInput", "FgPrimary", 0, 32, 12, true);
+            Button rb = MakeButton(rtLabs[i], "BgInput", "FgPrimary", 0, 38, 12, true);
             rb.Padding = new Thickness(10, 0, 10, 0);
             rb.Tag = rv ? "1" : "0";
             rb.Click += delegate { hwRt = rv; SaveLauncherConfig(); RefreshAll(); };
@@ -4377,7 +4400,8 @@ public class SanLauncherWindow : Window
         StackPanel colFps = new StackPanel();
         colFps.Children.Add(MakeFieldLabel("Frame Rate Cap"));
         cmbQuickFps = MakeCombo(FpsChoices);
-        cmbQuickFps.Margin = new Thickness(0, 4, 0, 0);
+        cmbQuickFps.Height = 38;
+        cmbQuickFps.Margin = new Thickness(0);
         cmbQuickFps.SelectionChanged += delegate
         {
             if (suppressSync || cmbQuickFps.SelectedItem == null) return;
@@ -4391,16 +4415,17 @@ public class SanLauncherWindow : Window
 
         qStack.Children.Add(row1);
 
-        // Row 2 (2 columns): Output Resolution | FSR Quality
-        Grid row2 = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+        // Row 2 (2 columns: 1* | 1*): Output Resolution | Upscaler Quality
+        Grid row2 = new Grid { Margin = new Thickness(0, 0, 0, 12) };
         row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
         row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         StackPanel colRes = new StackPanel();
         colRes.Children.Add(MakeFieldLabel("Output Resolution"));
         cmbQuickRes = MakeCombo(BuildResolutionChoices(GetF10Value("resolution")));
-        cmbQuickRes.Margin = new Thickness(0, 4, 0, 0);
+        cmbQuickRes.Height = 38;
+        cmbQuickRes.Margin = new Thickness(0);
         cmbQuickRes.SelectionChanged += delegate
         {
             if (suppressSync || cmbQuickRes.SelectedItem == null) return;
@@ -4414,7 +4439,8 @@ public class SanLauncherWindow : Window
         lblFsrQuality.ToolTip = "Internal render resolution scale for AMD FSR / Intel XeSS";
         colFsr.Children.Add(lblFsrQuality);
         cmbQuickFsr = MakeCombo(BuildFsrQualityChoices());
-        cmbQuickFsr.Margin = new Thickness(0, 4, 0, 0);
+        cmbQuickFsr.Height = 38;
+        cmbQuickFsr.Margin = new Thickness(0);
         cmbQuickFsr.ToolTip = "Internal render resolution scale for AMD FSR / Intel XeSS";
         cmbQuickFsr.SelectionChanged += delegate
         {
@@ -4431,21 +4457,25 @@ public class SanLauncherWindow : Window
 
         qStack.Children.Add(row2);
 
-        // Row 3 (2 columns): FSR Version | Frame Generation
-        Grid row3 = new Grid { Margin = new Thickness(0) };
+        // Row 3 (2 columns: 1* | 1*): FSR Version | Frame Generation
+        Grid row3 = new Grid { Margin = new Thickness(0, 0, 0, 12) };
         row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
         row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         StackPanel colFsrVer = new StackPanel();
-        colFsrVer.Children.Add(MakeFieldLabel("FSR Version"));
+        TextBlock lblFsrVer = MakeFieldLabel("FSR Version");
+        lblFsrVer.ToolTip = "Select AMD FSR 3.1 or FSR 4 (4.1.2) upscaling (enabled on RDNA 3 & RDNA 4).";
+        colFsrVer.Children.Add(lblFsrVer);
         cmbQuickFsrVersion = MakeCombo(new object[]
         {
             new ComboChoice("auto", "Auto"),
             new ComboChoice("3.1", "FSR 3.1"),
             new ComboChoice("4", "FSR 4")
         });
-        cmbQuickFsrVersion.Margin = new Thickness(0, 4, 0, 0);
+        cmbQuickFsrVersion.Height = 38;
+        cmbQuickFsrVersion.Margin = new Thickness(0);
+        cmbQuickFsrVersion.ToolTip = "Select AMD FSR 3.1 or FSR 4 (4.1.2) upscaling (enabled on RDNA 3 & RDNA 4).";
         cmbQuickFsrVersion.SelectionChanged += delegate
         {
             if (suppressSync || cmbQuickFsrVersion.SelectedItem == null) return;
@@ -4458,23 +4488,111 @@ public class SanLauncherWindow : Window
 
         StackPanel colFrameGen = new StackPanel();
         colFrameGen.Children.Add(MakeFieldLabel("Frame Generation"));
+        bool rdna4Win11Init = IsRdna4FeatureSupported();
+        cbiQuickFsr4Fg = new ComboBoxItem
+        {
+            Content = new ComboChoice("fsr_40", "FSR 4.0 FG (RDNA 4)"),
+            Tag = "fsr_40",
+            IsEnabled = rdna4Win11Init,
+            ToolTip = "Requires AMD RDNA 4 (RX 9000) + Windows 11"
+        };
         cmbQuickFrameGen = MakeCombo(new object[]
         {
-            new ComboChoice("off", "Off"),
-            new ComboChoice("fsr", "FSR FG"),
-            new ComboChoice("xess", "XeSS FG")
+            new ComboBoxItem { Content = new ComboChoice("off", "Off"), Tag = "off" },
+            new ComboBoxItem { Content = new ComboChoice("fsr_31", "FSR 3.1.6 FG"), Tag = "fsr_31" },
+            cbiQuickFsr4Fg,
+            new ComboBoxItem { Content = new ComboChoice("xess", "XeSS FG"), Tag = "xess" }
         });
-        cmbQuickFrameGen.Margin = new Thickness(0, 4, 0, 0);
+        cmbQuickFrameGen.Height = 38;
+        cmbQuickFrameGen.Margin = new Thickness(0);
         cmbQuickFrameGen.SelectionChanged += delegate
         {
             if (suppressSync || cmbQuickFrameGen.SelectedItem == null) return;
             ApplyQuickFrameGenChoice(GetComboRawValue(cmbQuickFrameGen));
         };
         colFrameGen.Children.Add(cmbQuickFrameGen);
+        lblQuickFgWarn = new TextBlock
+        {
+            Text = "Requires AMD RDNA 4 (RX 9000) + Windows 11",
+            FontSize = 10.5,
+            Margin = new Thickness(0, 4, 0, 0),
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = rdna4Win11Init ? Visibility.Collapsed : Visibility.Visible
+        };
+        lblQuickFgWarn.SetResourceReference(TextBlock.ForegroundProperty, "WarnAmber");
+        colFrameGen.Children.Add(lblQuickFgWarn);
         Grid.SetColumn(colFrameGen, 2);
         row3.Children.Add(colFrameGen);
 
         qStack.Children.Add(row3);
+
+        // Row 4 (2 columns: 1* | 1*): Sharpening (CAS) | CAS Sharpness
+        Grid row4 = new Grid { Margin = new Thickness(0) };
+        row4.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row4.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+        row4.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        StackPanel colSharpen = new StackPanel();
+        TextBlock lblQuickSharpen = MakeFieldLabel("Sharpening (CAS)");
+        lblQuickSharpen.ToolTip = "Post-upscale sharpening (FidelityFX CAS is built-in, requires no external DLL). Synced two-way with settings.ini (sharpen_mode).";
+        colSharpen.Children.Add(lblQuickSharpen);
+
+        cmbQuickSharpen = MakeCombo(new object[]
+        {
+            new ComboChoice("cas", "CAS"),
+            new ComboChoice("auto", "FSR (Auto)"),
+            new ComboChoice("off", "Off"),
+            new ComboChoice("nis", "NIS")
+        });
+        cmbQuickSharpen.Height = 38;
+        cmbQuickSharpen.Margin = new Thickness(0);
+        cmbQuickSharpen.ToolTip = "FidelityFX CAS is built into the engine (no external DLL required). Synced live with settings.ini (sharpen_mode).";
+        cmbQuickSharpen.SelectionChanged += delegate
+        {
+            if (suppressSync || cmbQuickSharpen.SelectedItem == null) return;
+            sharpenMode = GetComboRawValue(cmbQuickSharpen);
+            SaveLauncherConfig();
+            SetWave6F10Value("sharpen_mode", SharpenModeToIni(sharpenMode));
+            RefreshAll();
+        };
+        colSharpen.Children.Add(cmbQuickSharpen);
+        row4.Children.Add(colSharpen);
+
+        StackPanel colCasStrength = new StackPanel();
+        TextBlock lblQuickCasStrength = MakeFieldLabel("CAS Sharpness");
+        lblQuickCasStrength.ToolTip = "FidelityFX CAS sharpening strength (0.0 to 1.0, default 0.5). Synced two-way with settings.ini (cas_sharpness).";
+        colCasStrength.Children.Add(lblQuickCasStrength);
+
+        cmbQuickCasStrength = MakeCombo(new object[]
+        {
+            new ComboChoice("0.0", "0.0"),
+            new ComboChoice("0.1", "0.1"),
+            new ComboChoice("0.2", "0.2"),
+            new ComboChoice("0.3", "0.3"),
+            new ComboChoice("0.4", "0.4"),
+            new ComboChoice("0.5", "0.5 (Default)"),
+            new ComboChoice("0.6", "0.6"),
+            new ComboChoice("0.7", "0.7"),
+            new ComboChoice("0.8", "0.8"),
+            new ComboChoice("0.9", "0.9"),
+            new ComboChoice("1.0", "1.0")
+        });
+        cmbQuickCasStrength.Height = 38;
+        cmbQuickCasStrength.Margin = new Thickness(0);
+        cmbQuickCasStrength.ToolTip = "CAS sharpening strength (0.0 to 1.0, default 0.5). Synced live with settings.ini (cas_sharpness).";
+        cmbQuickCasStrength.SelectionChanged += delegate
+        {
+            if (suppressSync || cmbQuickCasStrength.SelectedItem == null) return;
+            casSharpness = IniToCasSharpness(GetComboRawValue(cmbQuickCasStrength));
+            SaveLauncherConfig();
+            SetWave6F10Value("cas_sharpness", CasSharpnessToIni(casSharpness));
+            RefreshAll();
+        };
+        colCasStrength.Children.Add(cmbQuickCasStrength);
+        Grid.SetColumn(colCasStrength, 2);
+        row4.Children.Add(colCasStrength);
+
+        qStack.Children.Add(row4);
 
         cardPlayXessNotice = new Border
         {
@@ -4600,7 +4718,7 @@ public class SanLauncherWindow : Window
 
         lblDllDownloadStatus = new TextBlock
         {
-            Text = "Manages DirectX 12 Agility SDK 1.620.2, SDL3, AMD FidelityFX FSR, and Intel XeSS 3.0.2.",
+            Text = "Manages DirectX 12 Agility SDK 1.620.2, SDL3, AMD FidelityFX FSR (CAS is built-in), and Intel XeSS 3.0.2.",
             FontSize = 12,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(12, 0, 0, 0),
@@ -4619,6 +4737,16 @@ public class SanLauncherWindow : Window
         pnlManagedDlls = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
         BuildManagedDllRows();
         depStack.Children.Add(pnlManagedDlls);
+
+        TextBlock lblCasBuiltInNote = new TextBlock
+        {
+            Text = "Note: FidelityFX CAS sharpening is built into the engine and requires no external DLL.",
+            FontSize = 11.5,
+            Margin = new Thickness(0, 8, 0, 0),
+            TextWrapping = TextWrapping.Wrap
+        };
+        lblCasBuiltInNote.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+        depStack.Children.Add(lblCasBuiltInNote);
 
         sp.Children.Add(MakeCard(depStack));
 
@@ -5093,36 +5221,6 @@ public class SanLauncherWindow : Window
                         "Uses your GPU's hardware ray-tracing cores when supported.",
                         hwRt,
                         delegate(bool b) { hwRt = b; SaveLauncherConfig(); RefreshAll(); }));
-                    dispCount++;
-                }
-                if (MatchesFilter(filter, "FSR Ray Regeneration RT Denoiser Win11 RDNA 4", "LARP_FSR_RAY_REGEN", ""))
-                {
-                    bool rayRegenWin11 = IsWindows11OrLater();
-                    bool rayRegenGpu = IsRdna4Gpu();
-                    bool rayRegenSupported = rayRegenWin11 && rayRegenGpu;
-                    string rayRegenSub = rayRegenSupported
-                        ? "Enables FidelityFX Ray Regeneration on Windows 11 + RDNA 4 (default Off)."
-                        : "Requires Windows 11 (build 22000+) and AMD RDNA 4 hardware; falls back safely to standard RT denoising.";
-                    string rayRegenTip = rayRegenSupported
-                        ? "settings.ini: fsr_ray_regeneration (Off / On, live in F10)"
-                        : (!rayRegenWin11
-                            ? "Disabled: Windows 11 (build 22000+) is required for FSR Ray Regeneration."
-                            : "Disabled: Requires AMD RDNA 4 (RX 9000) or supported AMD GPU.");
-                    CheckBox cbRayRegen;
-                    UIElement rayRegenRow = MakeTitledToggleRow(
-                        "FSR Ray Regeneration",
-                        rayRegenSub,
-                        rayRegenTip,
-                        rayRegenSupported && fsrRayRegen,
-                        delegate(bool b)
-                        {
-                            fsrRayRegen = b;
-                            SaveLauncherConfig();
-                            SetWave6F10Value("fsr_ray_regeneration", b ? "on" : "default");
-                        },
-                        out cbRayRegen);
-                    cbRayRegen.IsEnabled = rayRegenSupported;
-                    dispCard.Children.Add(rayRegenRow);
                     dispCount++;
                 }
                 if (MatchesFilter(filter, "Upscaler FSR 3.1 FSR 4 Intel XeSS libxess", "upscaler LARP_FSR_VERSION", fsrVersion))
@@ -6199,8 +6297,26 @@ public class SanLauncherWindow : Window
                 txtSettingsCustomRes.Text = customFieldText;
             RefreshDynamicFsrCombos();
             SelectComboValue(cmbQuickFsrVersion, string.IsNullOrEmpty(fsrVersion) ? "auto" : fsrVersion);
+            bool rdna4Win11Ok = IsRdna4FeatureSupported();
+            if (cbiQuickFsr4Fg != null)
+                cbiQuickFsr4Fg.IsEnabled = rdna4Win11Ok;
+            if (lblQuickFgWarn != null)
+                lblQuickFgWarn.Visibility = rdna4Win11Ok ? Visibility.Collapsed : Visibility.Visible;
+            if (!rdna4Win11Ok && string.Equals(fsrFgVersion, "4.0", StringComparison.OrdinalIgnoreCase))
+            {
+                fsrFgVersion = "3.1";
+                SaveLauncherConfig();
+            }
             string quickFgChoice = GetQuickFrameGenChoice();
             SelectComboValue(cmbQuickFrameGen, quickFgChoice);
+            if (cmbQuickSharpen != null)
+                SelectComboValue(cmbQuickSharpen, string.IsNullOrEmpty(sharpenMode) ? "auto" : sharpenMode);
+            if (cmbQuickCasStrength != null)
+            {
+                string casStr = CasSharpnessToIni(casSharpness);
+                if (string.Equals(casStr, "default", StringComparison.OrdinalIgnoreCase)) casStr = "0.5";
+                SelectComboValue(cmbQuickCasStrength, casStr);
+            }
             if (cardPlayXessNotice != null && lblPlayXessNoticeText != null)
             {
                 bool needXessSr = isXessUpscaler && !xessSrOk;
@@ -6323,6 +6439,8 @@ public class SanLauncherWindow : Window
                 chkPlayViseMenu.IsChecked = viseModMenu;
             if (chkPlaySpotifyRadio != null)
                 chkPlaySpotifyRadio.IsChecked = spotifyRadio;
+            if (chkPlaySkipIntro != null)
+                chkPlaySkipIntro.IsChecked = skipIntro;
             if (chkSettingsSkipIntro != null)
                 chkSettingsSkipIntro.IsChecked = skipIntro;
             if (cmbSettingsTheme != null)
@@ -6458,6 +6576,7 @@ public class SanLauncherWindow : Window
         bvhFences = "Auto";
         preloadThreads = lowCores ? "low" : ((IsRdna2Gpu() || vram8Gb) ? "medium" : "Auto");
         fsrVersion = "auto";
+        fsrFgVersion = "auto";
         dredEnabled = false;
         antiLag2Fg = false;
         disableWatchdog = false;
@@ -6475,7 +6594,6 @@ public class SanLauncherWindow : Window
         cardGiveBack = "Auto";
         streamThirdLive = "Auto";
         directReads = "Auto";
-        fsrRayRegen = false;
 
         // Preserve user preferences: skipIntro, hdrEnabled, weather_fix, depthOfField, ultimatePack, viceCityPack, themeMode are NEVER touched.
         f10Values["resolution"] = targetRes;
@@ -6493,7 +6611,6 @@ public class SanLauncherWindow : Window
         f10Values.Remove("cas_sharpness");
         f10Values.Remove("lighting_filter");
         f10Values.Remove("interior_fix");
-        f10Values.Remove("fsr_ray_regeneration");
 
         SaveLauncherConfig();
         SaveSettingsIni();
@@ -6545,13 +6662,11 @@ public class SanLauncherWindow : Window
         cardGiveBack = "Auto";
         streamThirdLive = "Auto";
         directReads = "Auto";
-        fsrRayRegen = false;
         f10Values.Remove("anisotropy");
         f10Values.Remove("sharpen_mode");
         f10Values.Remove("cas_sharpness");
         f10Values.Remove("lighting_filter");
         f10Values.Remove("interior_fix");
-        f10Values.Remove("fsr_ray_regeneration");
 
         SaveLauncherConfig();
         SaveSettingsIni();
@@ -7101,7 +7216,8 @@ public class SanLauncherWindow : Window
                 for (int m = 0; m < specsToInstall.Count; m++)
                 {
                     ManagedDllSpec spec = specsToInstall[m];
-                    CopyRequiredFile(System.IO.Path.Combine(ffxExt, spec.FileName), GetManagedDllPrimaryPath(targetBaseDir, spec));
+                    string srcTemp = System.IO.Path.Combine(ffxExt, spec.FileName);
+                    CopyRequiredFile(srcTemp, GetManagedDllPrimaryPath(targetBaseDir, spec));
                 }
                 gotSignedBinDirect = true;
             }
@@ -7362,7 +7478,10 @@ public class SanLauncherWindow : Window
                             ReportDllProgress(msg, ((idx * 100) + stepPct) / totalTasks);
                         });
                     for (int k = 0; k < ffxSpecs.Count; k++)
-                        installed.Add(ffxSpecs[k].FileName);
+                    {
+                        if (File.Exists(GetManagedDllPrimaryPath(baseDir, ffxSpecs[k])))
+                            installed.Add(ffxSpecs[k].FileName);
+                    }
                     doneTasks++;
                 }
 
@@ -10667,12 +10786,23 @@ public class SanLauncherWindow : Window
         if (string.Equals(fgMode, "default", StringComparison.OrdinalIgnoreCase))
         {
             if (string.Equals(fgBackend, "xess", StringComparison.OrdinalIgnoreCase)) return "xess";
-            if (string.Equals(fgBackend, "fsr", StringComparison.OrdinalIgnoreCase)) return "fsr";
-            return "off";
+            if (!string.Equals(fgBackend, "fsr", StringComparison.OrdinalIgnoreCase)) return "off";
         }
-        if (string.Equals(fgBackend, "xess", StringComparison.OrdinalIgnoreCase))
+        else if (string.Equals(fgBackend, "xess", StringComparison.OrdinalIgnoreCase))
+        {
             return "xess";
-        return "fsr";
+        }
+
+        if (!IsRdna4FeatureSupported())
+            return "fsr_31";
+        if (string.Equals(fsrFgVersion, "4.0", StringComparison.OrdinalIgnoreCase))
+            return "fsr_40";
+        if (string.Equals(fsrFgVersion, "3.1", StringComparison.OrdinalIgnoreCase))
+            return "fsr_31";
+        if (string.Equals(fsrVersion, "4", StringComparison.OrdinalIgnoreCase) ||
+            (string.Equals(fsrVersion, "auto", StringComparison.OrdinalIgnoreCase) && IsRdna4Gpu()))
+            return "fsr_40";
+        return "fsr_31";
     }
 
     private void ApplyQuickFrameGenChoice(string choice)
@@ -10690,11 +10820,14 @@ public class SanLauncherWindow : Window
         }
         else
         {
+            bool want40 = string.Equals(choice, "fsr_40", StringComparison.OrdinalIgnoreCase) && IsRdna4FeatureSupported();
+            fsrFgVersion = want40 ? "4.0" : "3.1";
             string curFg = GetF10Value("frame_generation");
             if (string.Equals(curFg, "off", StringComparison.OrdinalIgnoreCase) || string.Equals(curFg, "default", StringComparison.OrdinalIgnoreCase))
                 f10Values["frame_generation"] = "2x";
             f10Values["frame_generator"] = "fsr";
         }
+        SaveLauncherConfig();
         SaveSettingsIni();
         RefreshAll();
         if (string.Equals(choice, "xess", StringComparison.OrdinalIgnoreCase))
@@ -10799,11 +10932,6 @@ public class SanLauncherWindow : Window
         if (string.Equals(key, "interior_fix", StringComparison.OrdinalIgnoreCase))
         {
             interiorPeakLimiter = !string.Equals(val, "off", StringComparison.OrdinalIgnoreCase);
-            SaveLauncherConfig();
-        }
-        if (string.Equals(key, "fsr_ray_regeneration", StringComparison.OrdinalIgnoreCase))
-        {
-            fsrRayRegen = string.Equals(val, "on", StringComparison.OrdinalIgnoreCase);
             SaveLauncherConfig();
         }
         SaveSettingsIni();
@@ -11043,12 +11171,6 @@ public class SanLauncherWindow : Window
             interiorPeakLimiter = !string.Equals(iniInterior, "off", StringComparison.OrdinalIgnoreCase);
         else if (!interiorPeakLimiter)
             f10Values["interior_fix"] = "off";
-
-        string iniRayRegen;
-        if (f10Values.TryGetValue("fsr_ray_regeneration", out iniRayRegen))
-            fsrRayRegen = string.Equals(iniRayRegen, "on", StringComparison.OrdinalIgnoreCase);
-        else if (fsrRayRegen)
-            f10Values["fsr_ray_regeneration"] = "on";
     }
 
     private static string NormalizeIniChoice(F10Option opt, string rawVal)
@@ -11290,6 +11412,7 @@ public class SanLauncherWindow : Window
                 "ds_triggers=" + dsTriggers,
                 "ds_lightbar=" + dsLightbar,
                 "fsr_version=" + fsrVersion,
+                "fsr_fg_version=" + fsrFgVersion,
                 "antilag2_fg=" + (antiLag2Fg ? "1" : "0"),
                 "bvh_fences=" + bvhFences,
                 "hw_rt=" + (hwRt ? "1" : "0"),
@@ -11324,8 +11447,7 @@ public class SanLauncherWindow : Window
                 "gpu_upload_heaps=" + gpuUploadHeaps,
                 "card_give_back=" + cardGiveBack,
                 "stream_third_live=" + streamThirdLive,
-                "direct_reads=" + directReads,
-                "fsr_ray_regen=" + (fsrRayRegen ? "1" : "0")
+                "direct_reads=" + directReads
             }, new UTF8Encoding(false));
         }
         catch { }
@@ -11398,6 +11520,12 @@ public class SanLauncherWindow : Window
                     else if (string.Equals(v, "4", StringComparison.OrdinalIgnoreCase) || string.Equals(v, "4.0", StringComparison.OrdinalIgnoreCase)) fsrVersion = "4";
                     else fsrVersion = "auto";
                 }
+                else if (k == "fsr_fg_version")
+                {
+                    if (string.Equals(v, "3.1", StringComparison.OrdinalIgnoreCase)) fsrFgVersion = "3.1";
+                    else if (string.Equals(v, "4.0", StringComparison.OrdinalIgnoreCase) || string.Equals(v, "4", StringComparison.OrdinalIgnoreCase)) fsrFgVersion = "4.0";
+                    else fsrFgVersion = "auto";
+                }
                 else if (k == "antilag2_fg") antiLag2Fg = (v == "1");
                 else if (k == "bvh_fences" && (v == "Auto" || v == "0" || v == "1")) bvhFences = v;
                 else if (k == "hw_rt") hwRt = (v == "1");
@@ -11451,7 +11579,6 @@ public class SanLauncherWindow : Window
                 else if (k == "card_give_back" && (v == "Auto" || v == "On" || v == "Off")) cardGiveBack = v;
                 else if (k == "stream_third_live" && (v == "Auto" || v == "On" || v == "Off")) streamThirdLive = v;
                 else if (k == "direct_reads" && (v == "Auto" || v == "On" || v == "Off")) directReads = v;
-                else if (k == "fsr_ray_regen") fsrRayRegen = (v == "1");
             }
 
             if (!hasThemeMode && hasLegacyDark)
@@ -11478,9 +11605,62 @@ public class SanLauncherWindow : Window
 
     private TextBlock MakeFieldLabel(string text)
     {
-        TextBlock t = new TextBlock { Text = text, FontSize = 11.5, FontWeight = FontWeights.SemiBold };
+        TextBlock t = new TextBlock
+        {
+            Text = text,
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 6)
+        };
         t.SetResourceReference(TextBlock.ForegroundProperty, "FgSecondary");
         return t;
+    }
+
+    private UIElement MakeHeroToggleCell(string title, string subtitle, string tooltip, bool initial, Action<bool> onChange, out CheckBox checkBox)
+    {
+        StackPanel row = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0),
+            ToolTip = tooltip
+        };
+        ToolTipService.SetInitialShowDelay(row, 150);
+
+        CheckBox cb = MakeSwitch(initial);
+        cb.VerticalAlignment = VerticalAlignment.Center;
+        cb.Checked += delegate { if (!suppressSync) onChange(true); };
+        cb.Unchecked += delegate { if (!suppressSync) onChange(false); };
+        row.Children.Add(cb);
+
+        StackPanel labelStack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(9, 0, 0, 0),
+            Cursor = Cursors.Hand
+        };
+        TextBlock lblTitle = new TextBlock
+        {
+            Text = title,
+            FontSize = 12.5,
+            FontWeight = FontWeights.Medium
+        };
+        lblTitle.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        TextBlock lblSub = new TextBlock
+        {
+            Text = subtitle,
+            FontSize = 10.5
+        };
+        lblSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+        labelStack.Children.Add(lblTitle);
+        labelStack.Children.Add(lblSub);
+        labelStack.MouseLeftButtonUp += delegate { cb.IsChecked = !(cb.IsChecked == true); };
+        row.Children.Add(labelStack);
+
+        checkBox = cb;
+        return row;
     }
 
     private Border MakeStatusPill(string text, string bgRes, string borderRes, string fgRes, string tooltip)
@@ -11909,6 +12089,10 @@ public class SanLauncherWindow : Window
         tOpen.Setters.Add(new Setter(Shape.StrokeProperty, DynRes("Accent"), "ComboArrow"));
         toggleTpl.Triggers.Add(tOpen);
 
+        Trigger tDis = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+        tDis.Setters.Add(new Setter(UIElement.OpacityProperty, 0.45, "ComboBd"));
+        toggleTpl.Triggers.Add(tDis);
+
         toggleTpl.VisualTree = tBd;
 
         ControlTemplate cbTpl = new ControlTemplate(typeof(ComboBox));
@@ -11997,6 +12181,11 @@ public class SanLauncherWindow : Window
         sel.Setters.Add(new Setter(Control.ForegroundProperty, DynRes("AccentFg")));
         itemStyle.Triggers.Add(sel);
 
+        Trigger disItem = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+        disItem.Setters.Add(new Setter(UIElement.OpacityProperty, 0.45));
+        disItem.Setters.Add(new Setter(Control.ForegroundProperty, DynRes("FgMuted")));
+        itemStyle.Triggers.Add(disItem);
+
         ComboBox cb = new ComboBox
         {
             Height = 32,
@@ -12012,11 +12201,25 @@ public class SanLauncherWindow : Window
         return cb;
     }
 
+    private static string GetComboItemRawValue(object item)
+    {
+        if (item == null) return "";
+        ComboBoxItem cbi = item as ComboBoxItem;
+        if (cbi != null)
+        {
+            ComboChoice cbiChoice = cbi.Content as ComboChoice;
+            if (cbiChoice != null) return cbiChoice.RawValue;
+            if (cbi.Tag != null) return cbi.Tag.ToString();
+            return cbi.Content != null ? cbi.Content.ToString() : "";
+        }
+        ComboChoice cc = item as ComboChoice;
+        return (cc != null) ? cc.RawValue : item.ToString();
+    }
+
     private static string GetComboRawValue(ComboBox cb)
     {
         if (cb == null || cb.SelectedItem == null) return "";
-        ComboChoice cc = cb.SelectedItem as ComboChoice;
-        return (cc != null) ? cc.RawValue : cb.SelectedItem.ToString();
+        return GetComboItemRawValue(cb.SelectedItem);
     }
 
     private static void SelectComboValue(ComboBox cb, string val)
@@ -12024,8 +12227,7 @@ public class SanLauncherWindow : Window
         if (cb == null) return;
         for (int i = 0; i < cb.Items.Count; i++)
         {
-            ComboChoice cc = cb.Items[i] as ComboChoice;
-            string raw = (cc != null) ? cc.RawValue : cb.Items[i].ToString();
+            string raw = GetComboItemRawValue(cb.Items[i]);
             if (string.Equals(raw, val, StringComparison.OrdinalIgnoreCase))
             {
                 cb.SelectedIndex = i;

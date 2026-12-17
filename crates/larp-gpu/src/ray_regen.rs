@@ -268,17 +268,7 @@ pub fn active() -> bool {
 
 #[allow(dead_code)]
 pub fn status() -> String {
-    let s = runtime_status();
-    if !s.requested {
-        "Ray Regeneration: off (standard RT denoising).".to_owned()
-    } else if s.active {
-        "Ray Regeneration: active (FidelityFX Denoiser DLL).".to_owned()
-    } else {
-        format!(
-            "Ray Regeneration: inactive ({}; standard/lighting.hlsl filtering).",
-            s.gate_reason.unwrap_or("denoiser not dispatched")
-        )
-    }
+    String::new()
 }
 
 #[cfg(test)]
