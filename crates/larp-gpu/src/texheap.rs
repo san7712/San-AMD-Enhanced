@@ -48,8 +48,17 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
+mod ahead;
+
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        blocks: *const u64,
+        low: i32,
+        bound: Option<extern "C" fn(u64, u64, u64) -> i32>,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -67,8 +76,39 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
+    fn larp_d3d12ma_spare_bytes(heaps: *mut c_void) -> u64;
     fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64, max_release: u64) -> i32;
+    fn larp_d3d12ma_pool(
+        heaps: *mut c_void,
+        at: i32,
+        block: *mut u64,
+        held: *mut u64,
+        taken: *mut u64,
+        ahead: *mut i32,
+    );
+    fn larp_d3d12ma_make_ahead(heaps: *mut c_void, at: i32, made: *mut i32) -> HRESULT;
+    fn larp_d3d12ma_drop_ahead(heaps: *mut c_void, at: i32) -> i32;
+    fn larp_d3d12ma_pool_stats(
+        heaps: *mut c_void,
+        pool_count: u32,
+        capacity: *mut u64,
+        holes: *mut u64,
+        spare: *mut u64,
+    );
 }
+
+/// Active D3D12MA pool count matching `shim.cpp`'s 5-pool layout.
+pub(crate) const POOL_COUNT: usize = 5;
+pub(crate) const POOL_NAMES: [&str; POOL_COUNT] = ["tex", "rt", "tex4k", "tex1m", "tex4m"];
+/// Per-pool `[capacity, holes, spare]` in bytes.
+pub(crate) type PoolStats = [u64; 3];
+const POOL_STATS_INTERVAL_MS: u64 = 5_000;
+
+static POOL_STATS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static POOL_STATS_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static POOL_STATS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static POOL_STATS_CACHE: [[std::sync::atomic::AtomicU64; 3]; POOL_COUNT] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; POOL_COUNT];
 
 /// Default size of a heap of the pools' (`64 MiB`): used on adapters with
 /// `>= 9 GiB` DXGI budget or when no card budget is reported.
@@ -79,6 +119,16 @@ pub(crate) const BLOCK_TIGHT: u64 = 32 << 20;
 const BLOCK_TIGHT_UNDER: u64 = 9 << 30;
 
 static BLOCK_SIZE: OnceLock<u64> = OnceLock::new();
+static BLOCKS: OnceLock<[u64; POOL_COUNT]> = OnceLock::new();
+
+fn streamed_low() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_STREAMED_LOW").as_deref().map(str::trim) != Ok("0");
+        tracing::info!(on, "streamed textures' pools: LOW residency priority on non-RT/DS pools (LARP_STREAMED_LOW)");
+        on
+    })
+}
 
 /// Chooses the pool heap block size (`32 MiB` when `0 < budget < 9 GiB`,
 /// otherwise `64 MiB`).
@@ -94,6 +144,14 @@ pub(crate) fn choose_block_size(budget: u64) -> u64 {
 /// creating the D3D12MA allocator (`32 MiB` under `9 GiB`, else `64 MiB`).
 pub(crate) fn block_size() -> u64 {
     BLOCK_SIZE.get().copied().unwrap_or(BLOCK_LARGE)
+}
+
+pub(crate) fn status_short() -> String {
+    if ALLOCATOR.get().is_some_and(Option::is_some) {
+        format!("{}x{}M", POOL_COUNT, block_size() >> 20)
+    } else {
+        "Standby".to_owned()
+    }
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -148,6 +206,8 @@ impl SpareState {
 /// remain to shed; serialized so allocator creation and concurrent
 /// [`keep_spares`] calls cannot race or apply counts out of order.
 static SPARE_STATE: Mutex<SpareState> = Mutex::new(SpareState::new(crate::cardmem::SPARES_TIGHT));
+/// Cached sum of empty pool heap bytes + pre-allocated `ahead` block bytes.
+static SPARE_HEAP_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Maximum oldest empty heaps released across pools per tick.
 const MAX_SHED_PER_TICK: u64 = 2;
 
@@ -159,6 +219,10 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
         choose_block_size(budget)
     });
+    let grain = crate::cardmem::small_grain();
+    let blocks = *BLOCKS.get_or_init(|| crate::cardmem::pool_blocks(block, grain));
+    let bound = grain.then_some(crate::cardmem::waste_bound as extern "C" fn(u64, u64, u64) -> i32);
+    let low = i32::from(streamed_low()) | (i32::from(crate::residency::enabled()) << 1);
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -168,7 +232,15 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+                    larp_d3d12ma_create(
+                        host.device.as_raw(),
+                        adapter.as_raw(),
+                        blocks.as_ptr(),
+                        low,
+                        bound,
+                        &mut allocator,
+                    )
+                    .ok()?;
                     let mut state = SPARE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.apply_initial(allocator, |alloc, desired| {
                         larp_d3d12ma_spares(alloc, desired as u64, MAX_SHED_PER_TICK) != 0
@@ -178,10 +250,15 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             };
             match made {
                 Ok(allocator) => {
+                    ahead::start();
                     tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        block >> 20
+                        "placed textures: 5 D3D12MA pools (tex {} MB, rt {} MB, tex4k {} MB, tex1m {} MB, tex4m {} MB; small_grain={})",
+                        blocks[0] >> 20,
+                        blocks[1] >> 20,
+                        blocks[2] >> 20,
+                        blocks[3] >> 20,
+                        blocks[4] >> 20,
+                        grain
                     );
                     Some(allocator)
                 }
@@ -371,6 +448,13 @@ pub(crate) fn texture(
         });
         return None;
     }
+    let pool = ((how >> 6) & 7) as usize;
+    if how & 16 != 0 || (how & 3) == 2 {
+        ahead::made_placing(pool);
+    }
+    if how & 32 != 0 {
+        ahead::taken(pool);
+    }
     match how & 3 {
         1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
         2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
@@ -415,18 +499,87 @@ pub(crate) fn blocks() -> Option<[u64; 4]> {
     Some([count, pooled, all, spare])
 }
 
+#[inline]
+fn should_refresh_pool_stats(last_ms: u64, now_ms: u64, min_interval_ms: u64) -> bool {
+    last_ms == 0 || now_ms.saturating_sub(last_ms) >= min_interval_ms
+}
+
+/// Lock-free cached `[capacity, holes, spare]` per D3D12MA pool for UI/overlay readers.
+/// Never invokes `CalculateStatistics` on the caller thread.
+pub(crate) fn cached_pool_occupancy() -> [PoolStats; POOL_COUNT] {
+    std::array::from_fn(|i| [0, 1, 2].map(|j| POOL_STATS_CACHE[i][j].load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// Refreshes per-pool `[capacity, holes, spare]` D3D12MA statistics at most once every 5 s
+/// (off the render thread) and returns the cached snapshot.
+pub(crate) fn pool_occupancy_throttled() -> Option<[PoolStats; POOL_COUNT]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let start = *POOL_STATS_START.get_or_init(std::time::Instant::now);
+    let now_ms = (start.elapsed().as_millis() as u64).max(1);
+    let last_ms = POOL_STATS_AT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if should_refresh_pool_stats(last_ms, now_ms, POOL_STATS_INTERVAL_MS)
+        && let Ok(guard) = POOL_STATS_LOCK.try_lock()
+    {
+        let last_checked = POOL_STATS_AT_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if should_refresh_pool_stats(last_checked, now_ms, POOL_STATS_INTERVAL_MS) {
+            let mut cap = [0u64; POOL_COUNT];
+            let mut holes = [0u64; POOL_COUNT];
+            let mut spare = [0u64; POOL_COUNT];
+            // SAFETY: `allocator` lives for the run and stack arrays match `POOL_COUNT`.
+            unsafe {
+                larp_d3d12ma_pool_stats(
+                    allocator.0,
+                    POOL_COUNT as u32,
+                    cap.as_mut_ptr(),
+                    holes.as_mut_ptr(),
+                    spare.as_mut_ptr(),
+                );
+            }
+            for i in 0..POOL_COUNT {
+                POOL_STATS_CACHE[i][0].store(cap[i], std::sync::atomic::Ordering::Relaxed);
+                POOL_STATS_CACHE[i][1].store(holes[i], std::sync::atomic::Ordering::Relaxed);
+                POOL_STATS_CACHE[i][2].store(spare[i], std::sync::atomic::Ordering::Relaxed);
+            }
+            POOL_STATS_AT_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(guard);
+    }
+    Some(cached_pool_occupancy())
+}
+
+/// Cached bytes currently held in empty D3D12MA pool heaps and `ahead` spare blocks.
+pub(crate) fn spare_heap_bytes() -> u64 {
+    SPARE_HEAP_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Refreshes and returns [`spare_heap_bytes`] from the live D3D12MA allocator.
+pub(crate) fn refresh_spare_heap_bytes() -> u64 {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+        return 0;
+    };
+    // SAFETY: `allocator` lives for the run.
+    let bytes = unsafe { larp_d3d12ma_spare_bytes(allocator.0) };
+    SPARE_HEAP_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    bytes
+}
+
 /// Says how many empty heaps each of the pools keeps; up to
 /// [`MAX_SHED_PER_TICK`] oldest empty heaps past `count` are released per
 /// tick so VRAM never flushes all excess heaps in one frame. Said once a
 /// frame, and passed to the pools only when `count` changes or excess empty
 /// heaps remain to shed.
 pub(crate) fn keep_spares(count: usize) {
-    let mut state = SPARE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.update(count, ALLOCATOR.get().and_then(Option::as_ref), |alloc, target| {
-        // SAFETY: the allocator is live for the run and `SPARE_STATE`
-        // serializes every `larp_d3d12ma_spares` call.
-        unsafe { larp_d3d12ma_spares(alloc.0, target as u64, MAX_SHED_PER_TICK) != 0 }
-    });
+    let updated = {
+        let mut state = SPARE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.update(count, ALLOCATOR.get().and_then(Option::as_ref), |alloc, target| {
+            // SAFETY: the allocator is live for the run and `SPARE_STATE`
+            // serializes every `larp_d3d12ma_spares` call.
+            unsafe { larp_d3d12ma_spares(alloc.0, target as u64, MAX_SHED_PER_TICK) != 0 }
+        })
+    };
+    if updated {
+        refresh_spare_heap_bytes();
+    }
 }
 
 #[cfg(test)]
@@ -470,5 +623,30 @@ mod tests {
         let before = calls.load(Ordering::Relaxed);
         assert!(!state.update(2, Some(()), apply));
         assert_eq!(calls.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn pool_stats_cooldown_throttles_queries() {
+        assert!(super::should_refresh_pool_stats(0, 1, 5_000));
+        assert!(!super::should_refresh_pool_stats(1_000, 5_999, 5_000));
+        assert!(super::should_refresh_pool_stats(1_000, 6_000, 5_000));
+        assert_eq!(super::cached_pool_occupancy(), [[0; 3]; super::POOL_COUNT]);
+    }
+
+    #[test]
+    fn five_pool_layout_and_waste_bound_match_abi() {
+        assert_eq!(super::POOL_COUNT, 5);
+        assert_eq!(super::POOL_NAMES, ["tex", "rt", "tex4k", "tex1m", "tex4m"]);
+        assert_eq!(
+            crate::cardmem::pool_blocks(64 << 20, false),
+            [64 << 20, 64 << 20, 8 << 20, 16 << 20, 32 << 20]
+        );
+        assert_eq!(
+            crate::cardmem::pool_blocks(32 << 20, true),
+            [32 << 20, 32 << 20, 8 << 20, 8 << 20, 16 << 20]
+        );
+        assert!(crate::cardmem::waste_ok(0, 0, 8 << 20));
+        assert!(!crate::cardmem::waste_ok(96 << 20, 16 << 20, 8 << 20));
+        assert!(crate::cardmem::waste_ok(88 << 20, 16 << 20, 8 << 20));
     }
 }

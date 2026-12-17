@@ -177,6 +177,34 @@ enum HeapRequest<T> {
     Grow(u64),
 }
 
+impl<T> Pool<T> {
+    /// Returns `[capacity, holes, spare]` in bytes across active heaps in this pool.
+    fn occupancy(&self) -> [u64; 3] {
+        let mut capacity = 0u64;
+        let mut holes = 0u64;
+        let mut spare = 0u64;
+        for h in self.heaps.iter().flatten() {
+            capacity = capacity.saturating_add(HEAP);
+            if h.empty() {
+                spare = spare.saturating_add(HEAP);
+            } else {
+                holes = holes.saturating_add(h.free_bytes);
+            }
+        }
+        [capacity, holes, spare]
+    }
+}
+
+/// Per-pool `[capacity, holes, spare]` occupancy in bytes for host PC-side heaps.
+pub(crate) fn pc_occupancy() -> [(&'static str, [u64; 3]); 3] {
+    let guard = pools();
+    [
+        ("upload", guard[Kind::Upload as usize].occupancy()),
+        ("readback", guard[Kind::ReadBack as usize].occupancy()),
+        ("shared", guard[Kind::Shared as usize].occupancy()),
+    ]
+}
+
 impl<T: Clone> Pool<T> {
     /// Take an existing fit before consulting the growth cooldown.
     fn request(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
@@ -374,6 +402,16 @@ static METHODS: Methods = Methods { query: Piece::query, add_ref: Piece::add_ref
 
 /// The key of a [`Piece`] in a buffer's private data.
 const KEY: GUID = GUID::from_u128(0x8f3a_2c51_6d0b_4e7a_9c14_5b2e_71d8_a6f3);
+
+/// Returns true when `object` is a buffer placed inside a [`crate::heaps`] pool.
+pub(crate) fn is_piece(object: &ID3D12Object) -> bool {
+    let mut size = 0u32;
+    // SAFETY: plain private-data size probe on a live D3D12 object.
+    let result = unsafe { object.GetPrivateData(&KEY, &mut size, None) };
+    size != 0
+        && (result.is_ok()
+            || result.is_err_and(|e| e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA))
+}
 
 impl Piece {
     unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
@@ -675,5 +713,24 @@ mod tests {
             assert_eq!(creation.begin(unexpected_clock), None);
             assert_eq!(other_kind.begin(unexpected_clock), Some(0));
         }
+    }
+
+    #[test]
+    fn pool_occupancy_separates_empty_spares_from_holes() {
+        let mut pool = Pool {
+            heaps: Vec::new(),
+            creation: HeapCreation::Ready(0),
+        };
+        pool.heaps.push(Some(Heap {
+            heap: 1usize,
+            free: BTreeMap::from([(0, 4 << 20)]),
+            free_bytes: 4 << 20,
+        }));
+        pool.heaps.push(Some(Heap {
+            heap: 2usize,
+            free: BTreeMap::from([(0, HEAP)]),
+            free_bytes: HEAP,
+        }));
+        assert_eq!(pool.occupancy(), [HEAP * 2, 4 << 20, HEAP]);
     }
 }

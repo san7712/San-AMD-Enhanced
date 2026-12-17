@@ -421,12 +421,69 @@ pub fn wait_for_previous() {
 fn end() {
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    write_profile();
     larp_core::logging::shutdown();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
 
+std::arch::global_asm!(
+    ".pushsection .drectve,\"yni\"",
+    ".ascii \" /ALTERNATENAME:__llvm_profile_write_file=larp_pgo_write_noop \"",
+    ".ascii \" /ALTERNATENAME:__llvm_profile_reset_counters=larp_pgo_reset_noop \"",
+    ".popsection",
+);
+
+const NOT_INSTRUMENTED: std::ffi::c_int = std::ffi::c_int::MIN;
+
+#[unsafe(no_mangle)]
+extern "C" fn larp_pgo_write_noop() -> std::ffi::c_int {
+    NOT_INSTRUMENTED
+}
+
+static PGO_RESET_NOOP_HIT: AtomicBool = AtomicBool::new(false);
+
+#[unsafe(no_mangle)]
+extern "C" fn larp_pgo_reset_noop() {
+    PGO_RESET_NOOP_HIT.store(true, Ordering::Relaxed);
+}
+
+/// Resets LLVM PGO instrumentation counters to zero if this binary was built
+/// with `-Cprofile-generate`. Returns `true` when real compiler-rt counters
+/// were reset and `false` on an uninstrumented build (COFF `/ALTERNATENAME` noop).
+pub fn reset_pgo_counters() -> bool {
+    unsafe extern "C" {
+        fn __llvm_profile_reset_counters();
+    }
+    // SAFETY: Linked either to compiler-rt `__llvm_profile_reset_counters`
+    // under `-Cprofile-generate` or to `larp_pgo_reset_noop` via `.drectve`.
+    unsafe { __llvm_profile_reset_counters() };
+    !PGO_RESET_NOOP_HIT.load(Ordering::Relaxed)
+}
+
+fn write_counters() -> Option<std::ffi::c_int> {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> std::ffi::c_int;
+    }
+    Some(unsafe { __llvm_profile_write_file() }).filter(|&rc| rc != NOT_INSTRUMENTED)
+}
+
+fn write_profile() {
+    static PGO_FLUSHED: AtomicBool = AtomicBool::new(false);
+    if PGO_FLUSHED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    match write_counters() {
+        Some(rc) => tracing::info!(
+            rc,
+            "pgo-flush: __llvm_profile_write_file() completed before TerminateProcess"
+        ),
+        None => tracing::debug!("pgo-flush: noop, this build is not instrumented"),
+    }
+}
+
 pub(crate) fn module() -> HleModule {
+    larp_gpu::on_pgo_reset(reset_pgo_counters);
     HleModule {
         name: "lifecycle",
         dlls: &[
@@ -439,5 +496,16 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod pgo_noop_tests {
+    use super::*;
+
+    #[test]
+    fn a_build_without_counters_links_and_has_none_to_write_or_reset() {
+        assert_eq!(write_counters(), None);
+        assert!(!reset_pgo_counters());
     }
 }

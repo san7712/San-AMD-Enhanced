@@ -1042,6 +1042,7 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 mod created;
+mod guard;
 pub(crate) mod host;
 mod known;
 mod make;
@@ -1099,6 +1100,7 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    guard::journal_stop();
     blobs::end();
     blobs::save_created();
 }

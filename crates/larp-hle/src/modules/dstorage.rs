@@ -565,6 +565,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
+        let worker_priority = worker_priority_for(std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref());
         let mut slot = 0;
         let started = (0..workers)
             .filter(|i| {
@@ -572,6 +573,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                 let ok = std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
+                        // SAFETY: sets this decompression worker's own thread priority.
+                        unsafe {
+                            use windows_sys::Win32::System::Threading::{
+                                GetCurrentThread, SetThreadPriority,
+                            };
+                            let _ = SetThreadPriority(GetCurrentThread(), worker_priority);
+                        }
                         READER_SLOT.set(reader);
                         work(scheduler);
                     })
@@ -633,6 +641,24 @@ fn work(scheduler: &'static Scheduler) {
     }
 }
 
+fn worker_priority_for(raw: Option<&str>) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE,
+        THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
+    };
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return THREAD_PRIORITY_NORMAL;
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "idle" => THREAD_PRIORITY_IDLE,
+        "lowest" => THREAD_PRIORITY_LOWEST,
+        "below_normal" | "below" => THREAD_PRIORITY_BELOW_NORMAL,
+        "normal" => THREAD_PRIORITY_NORMAL,
+        "above_normal" | "above" => THREAD_PRIORITY_ABOVE_NORMAL,
+        _ => s.parse::<i32>().unwrap_or(THREAD_PRIORITY_NORMAL),
+    }
+}
+
 /// `LARP_DSTORAGE_YIELD_MS=N` (AMD card only; unset or 0: off): after each
 /// read, a decompression worker waits (in 0.25 ms steps, at most N ms, 20 at
 /// most) while a submission of the title is active, so background reads do
@@ -653,7 +679,11 @@ fn yield_cap_ms() -> u64 {
 }
 
 fn yield_ms_for(asked: Option<&str>) -> u64 {
-    asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(20)
+    match asked.map(str::trim).filter(|s| !s.is_empty()) {
+        None => 0,
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => 0,
+        Some(v) => v.parse::<u64>().unwrap_or(0).min(20),
+    }
 }
 
 fn yield_to_translators() {
@@ -667,9 +697,23 @@ fn yield_to_translators() {
 #[test]
 fn should_read_the_yield_switch() {
     assert_eq!(yield_ms_for(None), 0);
+    assert_eq!(yield_ms_for(Some("0")), 0);
     assert_eq!(yield_ms_for(Some("no")), 0);
     assert_eq!(yield_ms_for(Some(" 4 ")), 4);
     assert_eq!(yield_ms_for(Some("500")), 20);
+}
+
+#[cfg(test)]
+#[test]
+fn should_read_the_worker_priority_switch() {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
+    };
+    assert_eq!(worker_priority_for(None), THREAD_PRIORITY_NORMAL);
+    assert_eq!(worker_priority_for(Some("below_normal")), THREAD_PRIORITY_BELOW_NORMAL);
+    assert_eq!(worker_priority_for(Some("lowest")), THREAD_PRIORITY_LOWEST);
+    assert_eq!(worker_priority_for(Some("normal")), THREAD_PRIORITY_NORMAL);
+    assert_eq!(worker_priority_for(Some("0")), 0);
 }
 
 /// Runs one started job to its finish: the request, the mip landing, then `finish`.

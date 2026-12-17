@@ -92,6 +92,10 @@ pub(crate) fn class(pool: Pool) -> Class {
 /// The budget the launch asked for, in bytes; 0: the system's.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn requested() -> u64 {
+    ASKED.load(Relaxed)
+}
+
 /// The launch names a budget of the card's memory (`larp run
 /// --card-budget`), in bytes: it takes the place of the system's where it
 /// is lower. Call before the title runs.
@@ -156,6 +160,23 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
+
+    /// Bytes over the target including reserve, used as a give-back target.
+    pub(crate) fn kept_asked(&self) -> u64 {
+        self.used.saturating_add(self.reserve()).saturating_sub(self.target())
+    }
+
+    /// Hysteresis-filtered pressure check against target (`was` stays sticky within `reserve`).
+    pub(crate) fn pressed(&self, was: bool) -> bool {
+        let target = self.target();
+        if self.used > target {
+            true
+        } else if self.used.saturating_add(self.reserve()) < target {
+            false
+        } else {
+            was
+        }
+    }
 }
 
 /// The least margin between the budget and the target.
@@ -175,6 +196,7 @@ struct Look {
     figures: Option<Figures>,
     heaps: u64,
     spares: usize,
+    last_watch_seq: u64,
     governor: DynamicGovernor,
 }
 
@@ -184,6 +206,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     figures: None,
     heaps: 0,
     spares: SPARES_TIGHT,
+    last_watch_seq: 0,
     governor: DynamicGovernor::new(),
 });
 
@@ -199,6 +222,306 @@ pub(crate) fn room() -> u64 {
     ROOM.load(Relaxed)
 }
 
+/// Lock-free 1 Hz DXGI `QueryVideoMemoryInfo` look-aside snapshot.
+/// Readers never block or invoke DXGI; the `"larp-vram-watch"` thread updates
+/// the four segment counters once per second at `THREAD_PRIORITY_BELOW_NORMAL`.
+struct VramWatch {
+    seq: AtomicU64,
+    local_usage: AtomicU64,
+    local_budget: AtomicU64,
+    nonlocal_usage: AtomicU64,
+    nonlocal_budget: AtomicU64,
+}
+
+impl VramWatch {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            local_usage: AtomicU64::new(0),
+            local_budget: AtomicU64::new(0),
+            nonlocal_usage: AtomicU64::new(0),
+            nonlocal_budget: AtomicU64::new(0),
+        }
+    }
+
+    fn store(&self, local_usage: u64, local_budget: u64, nonlocal_usage: u64, nonlocal_budget: u64) {
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1), std::sync::atomic::Ordering::Release);
+        self.local_usage.store(local_usage, Relaxed);
+        self.local_budget.store(local_budget, Relaxed);
+        self.nonlocal_usage.store(nonlocal_usage, Relaxed);
+        self.nonlocal_budget.store(nonlocal_budget, Relaxed);
+        self.seq.store(s.wrapping_add(2), std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    fn read_seq(&self) -> Option<(u64, [u64; 4])> {
+        for _ in 0..8 {
+            let s1 = self.seq.load(std::sync::atomic::Ordering::Acquire);
+            if s1 == 0 {
+                return None;
+            }
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let local_usage = self.local_usage.load(Relaxed);
+            let local_budget = self.local_budget.load(Relaxed);
+            let nonlocal_usage = self.nonlocal_usage.load(Relaxed);
+            let nonlocal_budget = self.nonlocal_budget.load(Relaxed);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            let s2 = self.seq.load(Relaxed);
+            if s1 == s2 {
+                return Some((s1, [local_usage, local_budget, nonlocal_usage, nonlocal_budget]));
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn read(&self) -> Option<[u64; 4]> {
+        self.read_seq().map(|(_, v)| v)
+    }
+}
+
+static VRAM_WATCH: VramWatch = VramWatch::new();
+static VRAM_WATCH_WRITE: Mutex<()> = Mutex::new(());
+static VRAM_WATCH_INIT: OnceLock<()> = OnceLock::new();
+
+fn refresh_vram_watch_now() -> Option<[u64; 4]> {
+    let host = crate::host::host()?;
+    let [local_budget, local_usage, nonlocal_budget, nonlocal_usage] = host.video_memory()?;
+    let _guard = VRAM_WATCH_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    VRAM_WATCH.store(local_usage, local_budget, nonlocal_usage, nonlocal_budget);
+    Some([local_budget, local_usage, nonlocal_budget, nonlocal_usage])
+}
+
+fn ensure_vram_watch() {
+    if crate::host::host().is_none() {
+        return;
+    }
+    VRAM_WATCH_INIT.get_or_init(|| {
+        let _ = refresh_vram_watch_now();
+        let _ = std::thread::Builder::new()
+            .name("larp-vram-watch".into())
+            .spawn(|| {
+                #[cfg(windows)]
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let _ = refresh_vram_watch_now();
+                }
+            });
+    });
+}
+
+fn vram_watch_snapshot() -> Option<(u64, [u64; 4])> {
+    ensure_vram_watch();
+    if let Some((seq, [local_usage, local_budget, nonlocal_usage, nonlocal_budget])) =
+        VRAM_WATCH.read_seq()
+    {
+        return Some((seq, [local_budget, local_usage, nonlocal_budget, nonlocal_usage]));
+    }
+    let _ = refresh_vram_watch_now()?;
+    let (seq, [local_usage, local_budget, nonlocal_usage, nonlocal_budget]) =
+        VRAM_WATCH.read_seq()?;
+    Some((seq, [local_budget, local_usage, nonlocal_budget, nonlocal_usage]))
+}
+
+fn vram_watch_video_memory() -> Option<[u64; 4]> {
+    vram_watch_snapshot().map(|(_, v)| v)
+}
+
+/// Safe force-refresh helper for OOM recovery paths when a fresh DXGI query
+/// is explicitly required; updates the lock-free `VramWatch` snapshot too.
+#[allow(dead_code)]
+pub(crate) fn force_refresh_video_memory() -> Option<[u64; 4]> {
+    refresh_vram_watch_now()
+}
+
+/// Lock-free `[local, nonlocal]` memory groups for UI/overlay readers when
+/// `LARP_MEMORY_LOOK_ASIDE` is enabled; falls back to synchronous DXGI when disabled.
+pub(crate) fn video_memory_groups() -> Option<[[u64; 4]; 2]> {
+    if !crate::perf_flags::memory_look_aside() {
+        return crate::host::host().and_then(|h| h.video_memory_groups());
+    }
+    let [local_budget, local_usage, nonlocal_budget, nonlocal_usage] = vram_watch_video_memory()?;
+    Some([
+        [local_budget, local_usage, 0, 0],
+        [nonlocal_budget, nonlocal_usage, 0, 0],
+    ])
+}
+
+/// The WDDM spill guard applies from 7 through 17 GiB of dedicated VRAM.
+const SPILL_GUARD_MIN_DEDICATED: u64 = 7 << 30;
+const SPILL_GUARD_MAX_DEDICATED: u64 = 17 << 30;
+/// In `LARP_SPILL_TRIM=auto` (default), require actual shared-VRAM spill
+/// (`nonlocal_usage > 1 GiB`) alongside `used > system` so cards with ample
+/// VRAM headroom never churn pools/heaps on transient local budget spikes.
+const SPILL_NONLOCAL_THRESHOLD: u64 = 1024 << 20;
+const SPILL_SUSTAINED_LOOKS: u32 = 12;
+const SPILL_TRIM_COOLDOWN_LOOKS: u32 = 30;
+const SPILL_CARD_POOL_KEEP_EMPTY: usize = 2;
+
+#[inline]
+const fn spill_guard_eligible(dedicated: u64) -> bool {
+    dedicated >= SPILL_GUARD_MIN_DEDICATED && dedicated <= SPILL_GUARD_MAX_DEDICATED
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WddmSpillAction {
+    warn: bool,
+    trim: bool,
+    sustained: u32,
+}
+
+#[derive(Default)]
+struct WddmSpillGuard {
+    over_streak: u32,
+    cooldown: u32,
+    warned: bool,
+}
+
+impl WddmSpillGuard {
+    const fn new() -> Self {
+        Self { over_streak: 0, cooldown: 0, warned: false }
+    }
+
+    fn observe(
+        &mut self,
+        dedicated: u64,
+        figures: Figures,
+        nonlocal_usage: u64,
+        mode: crate::perf_flags::SpillTrimMode,
+    ) -> WddmSpillAction {
+        if mode == crate::perf_flags::SpillTrimMode::Off || !spill_guard_eligible(dedicated) {
+            self.over_streak = 0;
+            return WddmSpillAction::default();
+        }
+        let local_over = figures.system > 0 && figures.used > figures.system;
+        let spilling = match mode {
+            crate::perf_flags::SpillTrimMode::Off => false,
+            crate::perf_flags::SpillTrimMode::On => local_over,
+            crate::perf_flags::SpillTrimMode::Auto => {
+                local_over && nonlocal_usage > SPILL_NONLOCAL_THRESHOLD
+            }
+        };
+        if spilling {
+            self.over_streak = self.over_streak.saturating_add(1);
+            if self.over_streak >= SPILL_SUSTAINED_LOOKS {
+                let warn = !self.warned;
+                self.warned = true;
+                let trim = self.cooldown == 0;
+                if trim {
+                    self.cooldown = SPILL_TRIM_COOLDOWN_LOOKS;
+                } else {
+                    self.cooldown -= 1;
+                }
+                return WddmSpillAction { warn, trim, sustained: self.over_streak };
+            }
+        } else {
+            self.over_streak = 0;
+            self.cooldown = self.cooldown.saturating_sub(1);
+        }
+        WddmSpillAction { warn: false, trim: false, sustained: self.over_streak }
+    }
+}
+
+static WDDM_SPILL_GUARD: Mutex<WddmSpillGuard> = Mutex::new(WddmSpillGuard::new());
+static SPILL_TRIM_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn spill_dedicated() -> u64 {
+    crate::host::host().map_or(0, |h| h.dedicated_video_memory())
+}
+
+fn check_wddm_spill_guard(
+    figures: Option<Figures>,
+    nonlocal_usage: u64,
+    mode: crate::perf_flags::SpillTrimMode,
+) {
+    if mode == crate::perf_flags::SpillTrimMode::Off {
+        return;
+    }
+    let Some(figures) = figures else { return };
+    let dedicated = spill_dedicated();
+    if !spill_guard_eligible(dedicated) {
+        return;
+    }
+    let action = WDDM_SPILL_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .observe(dedicated, figures, nonlocal_usage, mode);
+    if action.warn {
+        tracing::warn!(
+            used_mb = figures.used >> 20,
+            budget_mb = figures.system >> 20,
+            nonlocal_mb = nonlocal_usage >> 20,
+            dedicated_mb = dedicated >> 20,
+            sustained_looks = action.sustained,
+            "WDDM VRAM budget exceeded; consider lowering RT/GI/streaming settings"
+        );
+    }
+    if action.trim {
+        let _ = trim_spill_now();
+    }
+}
+
+fn trim_spill_caches() {
+    // Trim only non-required caches on the background thread; never block render/submit.
+    crate::texheap::keep_spares(SPARES_TIGHT);
+    crate::mips::trim_if_needed();
+    crate::rt::prune_live();
+    crate::card_pool::trim(SPILL_CARD_POOL_KEEP_EMPTY);
+    crate::allocators::trim_free(8);
+    let _ = refresh_vram_watch_now();
+}
+
+struct SpillTrimRunning;
+
+impl Drop for SpillTrimRunning {
+    fn drop(&mut self) {
+        SPILL_TRIM_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpillTrim {
+    Started,
+    StillRunning,
+    NoThread,
+}
+
+pub(crate) fn trim_spill_now() -> SpillTrim {
+    if SPILL_TRIM_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return SpillTrim::StillRunning;
+    }
+    let running = SpillTrimRunning;
+    let spawned = std::thread::Builder::new().name("larp-spill-trim".into()).spawn(move || {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        let _running = running;
+        let started = Instant::now();
+        trim_spill_caches();
+        tracing::info!("card memory: off-thread WDDM spill trim took {} ms", started.elapsed().as_millis());
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "card memory: no thread for off-thread WDDM spill trim");
+        return SpillTrim::NoThread;
+    }
+    SpillTrim::Started
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
@@ -209,8 +532,18 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
+    let look_aside = crate::perf_flags::memory_look_aside();
+    let mut watch_seq = 0u64;
+    let mut nonlocal_usage = 0u64;
     l.figures = crate::host::host().and_then(|h| {
-        let [system, used, ..] = h.video_memory()?;
+        let [system, used, _, shared_used] = if look_aside {
+            let (seq, vals) = vram_watch_snapshot()?;
+            watch_seq = seq;
+            vals
+        } else {
+            h.video_memory()?
+        };
+        nonlocal_usage = shared_used;
         let (budget, headroom) = planned_budget(system, asked, h.dedicated_video_memory());
         Some(Figures {
             budget,
@@ -221,7 +554,10 @@ fn look() -> (Option<Figures>, u64) {
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     ROOM.store(l.figures.map_or(u64::MAX, |f| f.target().saturating_sub(f.used)), Relaxed);
-    PLACED_SINCE.store(0, Relaxed);
+    if !look_aside || (watch_seq != 0 && watch_seq != l.last_watch_seq) {
+        PLACED_SINCE.store(0, Relaxed);
+        l.last_watch_seq = watch_seq;
+    }
     let now = Instant::now();
     (l.frame, l.at) = (frame, Some(now));
     add(LOOKS, 1);
@@ -230,7 +566,15 @@ fn look() -> (Option<Figures>, u64) {
     }
     let figures = l.figures;
     let heaps = l.heaps;
-    let next_spares = spare_blocks_with_hysteresis(figures, l.spares);
+    let spare_bytes = crate::texheap::refresh_spare_heap_bytes();
+    let mut next_spares = spare_blocks_with_hysteresis(figures, l.spares);
+    if spare_bytes > (512 << 20)
+        || figures.is_some_and(|f| {
+            f.budget > 0 && u128::from(f.used).saturating_mul(100) > u128::from(f.budget).saturating_mul(80)
+        })
+    {
+        next_spares = SPARES_TIGHT;
+    }
     l.spares = next_spares;
     let gov_change = if dynamic_vram_enabled() {
         l.governor.step(figures, now)
@@ -255,13 +599,17 @@ fn look() -> (Option<Figures>, u64) {
         );
     }
     crate::texheap::keep_spares(next_spares);
+    let spill_mode = crate::perf_flags::spill_trim_mode();
+    if spill_mode != crate::perf_flags::SpillTrimMode::Off {
+        check_wddm_spill_guard(figures, nonlocal_usage, spill_mode);
+    }
     (figures, heaps)
 }
 
 /// Maximum empty heaps kept per streamed-texture pool (`<= 12` blocks:
 /// `<= 768 MiB` at `64 MiB` blocks, `<= 384 MiB` at `32 MiB` blocks), scaled
 /// down dynamically as target headroom shrinks.
-pub(crate) const SPARES_ROOM: usize = 12;
+pub(crate) const SPARES_ROOM: usize = 4;
 /// Minimum empty heaps kept per pool when use exceeds target, headroom is
 /// tight, or the system reports no figures.
 pub(crate) const SPARES_TIGHT: usize = 2;
@@ -548,6 +896,144 @@ pub(crate) fn may_place_cap(budget: u64) -> u64 {
     }
 }
 
+pub(crate) fn room_short(bytes: u64) -> bool {
+    figures().is_some_and(|f| {
+        let limit = may_place_cap(f.budget).min(f.target());
+        f.used
+            .saturating_add(PLACED_SINCE.load(Relaxed))
+            .saturating_add(bytes)
+            > limit
+    })
+}
+
+pub(crate) fn ahead_pressed() -> bool {
+    figures().is_some_and(|f| f.used > f.target())
+}
+
+pub(crate) const CAP_UNDER: u64 = 10_240 << 20;
+pub(crate) const GRAIN_BLOCKS: [u64; 5] = [32 << 20, 32 << 20, 8 << 20, 8 << 20, 16 << 20];
+pub(crate) const WASTE_SLACK: u64 = 64 << 20;
+
+/// Returns `[tex, rt, tex4k, tex1m, tex4m]` pool block sizes.
+pub(crate) fn pool_blocks(block: u64, small_grain: bool) -> [u64; 5] {
+    if small_grain {
+        GRAIN_BLOCKS
+    } else {
+        [block, block, 8 << 20, 16 << 20, 32 << 20]
+    }
+}
+
+pub(crate) fn small_grain() -> bool {
+    static RULE: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *RULE.get_or_init(|| {
+        match std::env::var("LARP_CARD_SMALL_GRAIN").ok().as_deref().map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        }
+    });
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let on = match asked {
+        Some(v) => v,
+        None => match figures() {
+            Some(f) => f.budget > 0 && f.budget < CAP_UNDER,
+            None => return false,
+        },
+    };
+    *ON.get_or_init(|| {
+        tracing::info!(
+            on,
+            under_mb = CAP_UNDER >> 20,
+            "card memory: 5-pool small-grain waste bound (LARP_CARD_SMALL_GRAIN)"
+        );
+        on
+    })
+}
+
+pub(crate) fn waste_ok(held: u64, live: u64, block: u64) -> bool {
+    held.saturating_add(block) <= live.saturating_mul(2).saturating_add(WASTE_SLACK)
+}
+
+static GRAIN_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) extern "C" fn waste_bound(held: u64, live: u64, block: u64) -> i32 {
+    let ok = waste_ok(held, live, block);
+    if !ok {
+        GRAIN_REFUSED.fetch_add(1, Relaxed);
+    }
+    i32::from(ok)
+}
+
+fn vram_full_pct() -> u64 {
+    static PCT: OnceLock<u64> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("LARP_VRAM_FULL_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| (70..=99).contains(v))
+            .unwrap_or(92)
+    })
+}
+
+pub(crate) const LARGE_CARD_DEDICATED: u64 = 12 << 30;
+const LARGE_CARD_PRESSURE_PCT: u64 = 95;
+
+pub(crate) fn is_large_card() -> bool {
+    static LARGE: OnceLock<bool> = OnceLock::new();
+    if let Some(&large) = LARGE.get() {
+        return large;
+    }
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let large = host.dedicated_video_memory() >= LARGE_CARD_DEDICATED;
+    *LARGE.get_or_init(|| large)
+}
+
+#[inline]
+pub(crate) fn effective_usage(used: u64, spare_heap_bytes: u64) -> u64 {
+    used.saturating_sub(spare_heap_bytes)
+}
+
+#[inline]
+pub(crate) fn large_card_pressed(f: &Figures, spare_heap_bytes: u64) -> bool {
+    if f.budget == 0 {
+        return false;
+    }
+    if f.used >= f.budget {
+        return true;
+    }
+    let effective = effective_usage(f.used, spare_heap_bytes);
+    u128::from(effective).saturating_mul(100)
+        > u128::from(f.budget).saturating_mul(u128::from(LARGE_CARD_PRESSURE_PCT))
+}
+
+pub(crate) fn pressure_over(f: &Figures) -> bool {
+    f.budget > 0 && f.used > f.budget
+}
+
+pub(crate) fn pressure_giving(f: &Figures) -> bool {
+    if f.budget == 0 {
+        return false;
+    }
+    let pct_line = ((u128::from(f.budget) * u128::from(vram_full_pct())) / 100) as u64;
+    f.used >= pct_line || f.used > f.budget
+}
+
+pub(crate) fn pressure_give_goal(f: &Figures) -> u64 {
+    let kept = crate::mips::kept_bytes();
+    let demand = f.used.saturating_sub(kept);
+    let pct_line = ((u128::from(f.budget) * u128::from(vram_full_pct())) / 100) as u64;
+    let mut goal = demand.saturating_sub(pct_line);
+    if f.used > f.budget {
+        goal = goal.max(f.used.saturating_sub(f.target()));
+    }
+    goal
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
 /// under `72%` of budget on `< 9 GiB` budgets (`80%` on `>= 9 GiB`).
@@ -809,5 +1295,95 @@ mod placement_budget_tests {
         assert!(!reserve_placement(&placed, 25, 24, 0));
         assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
         assert_eq!(placed.load(Relaxed), 8);
+    }
+}
+
+#[cfg(test)]
+mod large_card_pressure_tests {
+    use super::*;
+
+    #[test]
+    fn large_card_subtracts_spare_heaps_and_gates_at_95_pct_or_budget() {
+        let gib = |n: u64| n << 30;
+        let f = Figures {
+            budget: gib(15),
+            system: gib(15),
+            headroom: 0,
+            used: gib(14) + (400 << 20), // ~96% raw OS usage
+        };
+        // With 1.8 GiB empty spares, effective usage (~12.6 GiB = 84%) is under 95%.
+        assert!(!large_card_pressed(&f, 1_800 << 20));
+        // With 0 spares, effective usage (~96%) exceeds 95%.
+        assert!(large_card_pressed(&f, 0));
+        // Raw usage >= budget always triggers even with large spares.
+        let at_budget = Figures { used: gib(15), ..f };
+        assert!(large_card_pressed(&at_budget, 2 << 30));
+    }
+}
+
+#[cfg(test)]
+mod vram_watch_and_spill_tests {
+    use super::*;
+
+    #[test]
+    fn vram_watch_lock_free_snapshot_reads_and_updates_atomically() {
+        let watch = VramWatch::new();
+        assert_eq!(watch.read(), None);
+
+        watch.store(4 << 30, 8 << 30, 512 << 20, 16 << 30);
+        assert_eq!(watch.read(), Some([4 << 30, 8 << 30, 512 << 20, 16 << 30]));
+
+        watch.store(6 << 30, 7 << 30, 1 << 30, 16 << 30);
+        assert_eq!(watch.read(), Some([6 << 30, 7 << 30, 1 << 30, 16 << 30]));
+    }
+
+    #[test]
+    fn wddm_spill_guard_triggers_after_sustained_over_budget_looks_and_cools_down() {
+        use crate::perf_flags::{SpillTrimMode, parse_spill_trim_mode};
+        assert_eq!(parse_spill_trim_mode(None), SpillTrimMode::Auto);
+        assert_eq!(parse_spill_trim_mode(Some("auto")), SpillTrimMode::Auto);
+        assert_eq!(parse_spill_trim_mode(Some("1")), SpillTrimMode::On);
+        assert_eq!(parse_spill_trim_mode(Some("0")), SpillTrimMode::Off);
+
+        let mut guard = WddmSpillGuard::new();
+        let over = Figures {
+            budget: 8 << 30,
+            system: 8 << 30,
+            headroom: 0,
+            used: (8 << 30) + (128 << 20),
+        };
+        // Ineligible 24 GiB GPU never triggers.
+        assert_eq!(
+            guard.observe(24 << 30, over, 2 << 30, SpillTrimMode::On),
+            WddmSpillAction::default()
+        );
+        // Auto mode stays inactive when nonlocal_usage is below real spill threshold (e.g. 750 MiB).
+        for _ in 0..SPILL_SUSTAINED_LOOKS {
+            assert_eq!(
+                guard.observe(16 << 30, over, 750 << 20, SpillTrimMode::Auto),
+                WddmSpillAction::default()
+            );
+        }
+
+        // First 11 looks under 8 GiB dedicated GPU with real spill do not trigger yet.
+        for streak in 1..SPILL_SUSTAINED_LOOKS {
+            assert_eq!(
+                guard.observe(8 << 30, over, 1500 << 20, SpillTrimMode::Auto),
+                WddmSpillAction { warn: false, trim: false, sustained: streak }
+            );
+        }
+        // 12th sustained look warns once and schedules off-thread trim.
+        let hit = guard.observe(8 << 30, over, 1500 << 20, SpillTrimMode::Auto);
+        assert!(hit.warn);
+        assert!(hit.trim);
+        assert_eq!(hit.sustained, SPILL_SUSTAINED_LOOKS);
+
+        // Next look is in cooldown: no duplicate warn or trim.
+        let cooled = guard.observe(8 << 30, over, 1500 << 20, SpillTrimMode::Auto);
+        assert!(!cooled.warn);
+        assert!(!cooled.trim);
+
+        // Background trim launcher runs off-thread without panicking.
+        assert_ne!(trim_spill_now(), SpillTrim::NoThread);
     }
 }

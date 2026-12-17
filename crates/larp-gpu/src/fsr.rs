@@ -317,7 +317,9 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         runs = running.as_deref().unwrap_or("?"),
         "FSR: the title's upscaler context made"
     );
-    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
+    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running.clone();
+    crate::ray_regen::set_fsr4_context(running.as_deref().is_some_and(|v| v.starts_with("4.")));
+    let _ = crate::ray_regen::evaluate();
     (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
 }
 
@@ -380,7 +382,13 @@ fn once_failed(what: &str, result: u32) {
 /// host list and host resources in place of the title's (each described as
 /// the host texture is, the runtime's views being made of it), and the
 /// layer's sharpening ([`crate::sharpen`]; the title asks none).
-pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
+pub(crate) fn dispatch(
+    ctx: &Context,
+    ctx_flags: u32,
+    lighting: &crate::lighting::Filter,
+    desc: *const u8,
+    title_list: This,
+) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
@@ -441,15 +449,71 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => ffx::Resource::NONE,
                 };
             }
+            let stated_0 = if moved.iter().any(|m| m.0 == 0) {
+                needs(0)
+            } else {
+                title.resources[0].state
+            };
             let sharpness = crate::sharpen::strength();
-            d.sharpen = u8::from(sharpness > 0.0);
-            d.sharpness = sharpness;
-            let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            list.mark_non_state_cmd();
-            crate::cardzones::own(list, "layer: upscaler (FSR)");
-            // SAFETY: the runtime's context, an open host list and live
-            // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            if crate::sharpen::fsr_uses_rcas() {
+                d.sharpen = u8::from(sharpness > 0.0);
+                d.sharpness = sharpness;
+            } else {
+                d.sharpen = 0;
+                d.sharpness = 0.0;
+            }
+            let fg_dispatch = crate::dlssfg::Dispatched {
+                depth: named[1],
+                vectors: named[2],
+                render: title.render,
+                upscale: title.upscale,
+                vectors_scale: title.vectors_scale,
+                jitter: title.jitter,
+                reset: title.reset != 0,
+                planes: title.planes,
+                fov: title.fov,
+                depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+                vectors_jittered: ctx_flags & MV_JITTERED != 0,
+                vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+            };
+            let lighting_inputs = crate::lighting::Inputs {
+                textures: [host[0].unwrap(), host[1].unwrap(), host[2].unwrap()],
+                title_resources: [named[0] as usize, named[1] as usize, named[2] as usize, named[OUTPUT] as usize],
+                dispatch: &fg_dispatch,
+                flags: ctx_flags,
+                frame_ms: title.frame_ms,
+                swapped: false,
+            };
+            let dispatch_code = lighting.evaluate(
+                list,
+                &lighting_inputs,
+                title.reset != 0,
+                |r| *r == ffx::OK,
+                |filtered_color, _| {
+                    let color_state = if std::ptr::eq(filtered_color, host[0].unwrap()) {
+                        stated_0
+                    } else {
+                        ffx::STATE_COMPUTE_READ
+                    };
+                    d.resources[0] = ffx::resource(filtered_color, color_state);
+                    let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+                    list.mark_non_state_cmd();
+                    crate::cardzones::own(list, "layer: upscaler (FSR)");
+                    // SAFETY: the runtime's context, an open host list and live
+                    // host resources.
+                    unsafe { (api.dispatch)(&mut *context, &d.header) }
+                },
+            );
+            result = Some(dispatch_code);
+            if dispatch_code == ffx::OK {
+                crate::sharpen::record(
+                    list,
+                    state,
+                    host[OUTPUT].unwrap().as_raw(),
+                    ctx_flags & 1 != 0,
+                    crate::dlss::FSR,
+                );
+            }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -474,6 +538,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             return;
         }
         EVALUATED.fetch_add(1, Relaxed);
+        crate::ray_regen::on_fsr_dispatch();
         code = ffx::OK;
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.

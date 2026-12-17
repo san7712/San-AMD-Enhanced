@@ -12,41 +12,43 @@
 
 use crate::host::FastMap;
 
-/// The pipelines (with root signature and name hash) one host list was told of
-/// since its reset.
+/// The pipelines (with root signature) one host list was told of since its reset.
 #[derive(Default)]
 pub(crate) struct Noted {
     list: u64,
-    told: FastMap<(usize, usize), u64>,
-}
-
-#[inline]
-fn name_hash(name: &str) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (name.len() as u64);
-    for &b in name.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    last: (usize, usize),
+    told: FastMap<(usize, usize), ()>,
 }
 
 impl Noted {
-    /// Whether list number `list` must be told of pipeline `pso` with root
-    /// signature `root` named `name`: not if it was already under this `list`.
+    /// Clears remembered pipelines so a reused `State` re-notes on next bind.
     #[inline]
-    pub(crate) fn first(&mut self, list: u64, pso: usize, root: usize, name: &str) -> bool {
+    pub(crate) fn clear(&mut self) {
+        self.list = 0;
+        self.last = (0, 0);
+        self.told.clear();
+    }
+
+    /// Whether list number `list` must be told of pipeline `pso` with root
+    /// signature `root`: not if it was already under this `list`.
+    /// Keyed strictly on `(pso, root)` integers (kept COM pointers cannot be
+    /// released while `list` stands), avoiding any string hashing on `&str`.
+    #[inline]
+    pub(crate) fn first(&mut self, list: u64, pso: usize, root: usize, _name: &str) -> bool {
         if self.list != list {
             self.told.clear();
             self.list = list;
+            self.last = (0, 0);
+        } else if self.last == (pso, root) {
+            return false;
         }
-        let hash = name_hash(name);
-        match self.told.get(&(pso, root)) {
-            Some(&told) if told == hash => false,
-            _ => {
-                self.told.insert((pso, root), hash);
-                true
-            }
+        if self.told.contains_key(&(pso, root)) {
+            self.last = (pso, root);
+            return false;
         }
+        self.told.insert((pso, root), ());
+        self.last = (pso, root);
+        true
     }
 }
 
@@ -59,13 +61,17 @@ mod tests {
     fn once_per_list_and_pipeline() {
         let mut n = Noted::default();
         assert!(n.first(7, 0x100, 0x200, "a"));
+        // O(1) last-pair fast path and FastMap hit never re-note on the same list.
         assert!(!n.first(7, 0x100, 0x200, "a"));
+        assert!(!n.first(7, 0x100, 0x200, "b"));
         assert!(n.first(7, 0x101, 0x200, "a"));
         assert!(n.first(7, 0x100, 0x201, "a"));
-        assert!(n.first(7, 0x100, 0x200, "b"));
+        assert!(!n.first(7, 0x101, 0x200, "a"));
         assert!(n.first(8, 0x101, 0x200, "a"));
         assert!(n.first(8, 0x100, 0x201, "a"));
         assert!(!n.first(8, 0x101, 0x200, "a"));
+        assert!(n.first(7, 0x101, 0x200, "a"));
+        n.clear();
         assert!(n.first(7, 0x101, 0x200, "a"));
     }
 

@@ -41,6 +41,18 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// Sharpening mode (`larp_gpu::sharpen`): Auto, CAS, NIS, Off.
+    SharpenMode,
+    /// CAS sharpening strength (`larp_gpu::sharpen`): 0.0 to 1.0.
+    CasSharpness,
+    /// Texture anisotropic filtering (`larp_gpu::sampler`): Auto, 2x, 4x, 8x, 16x.
+    Anisotropy,
+    /// Pre-upscale temporal firefly filter (`larp_gpu::lighting`): Off or On.
+    LightingFilter,
+    /// Diffuse resolve interior peak limiter (`larp_gpu::interior`): Off or On.
+    InteriorFix,
+    /// AMD FSR Ray Regeneration (`larp_gpu::ray_regen`): Off or On (Win11 + RDNA 4 + FSR 4).
+    RayRegen,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     /// HDR10 output (`larp_gpu::hdr`): 0 off, 1 on.
@@ -107,6 +119,11 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::SharpenMode => Some("auto"),
+            Target::CasSharpness => Some("0.5"),
+            Target::Anisotropy => Some("auto"),
+            Target::LightingFilter | Target::InteriorFix => Some("on"),
+            Target::RayRegen => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HdrOutput => Some("off"),
             Target::HdrPaperWhite => Some("150 nits"),
@@ -140,6 +157,12 @@ impl Target {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::SharpenMode
+            | Target::CasSharpness
+            | Target::Anisotropy
+            | Target::LightingFilter
+            | Target::InteriorFix
+            | Target::RayRegen
             | Target::Exposure
             | Target::HudPlacement
             | Target::HudScale
@@ -444,6 +467,79 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "sharpen_mode",
+        page: Page::Picture,
+        label: "Sharpening mode",
+        about: "Post-upscale sharpening backend: Auto (FSR RCAS / DLSS NIS), AMD FidelityFX CAS, NVIDIA NIS, or Off. Takes effect on the next frame.",
+        target: Target::SharpenMode,
+        choices: &[
+            c("auto", 0.0),
+            c("CAS", 1.0),
+            c("NIS", 2.0),
+            c("off", 3.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_SHARPEN_MODE"),
+    },
+    Setting {
+        key: "cas_sharpness",
+        page: Page::Picture,
+        label: "CAS sharpness",
+        about: "Strength of AMD FidelityFX CAS sharpening (0.0 to 1.0, default 0.5). Takes effect on the next frame.",
+        target: Target::CasSharpness,
+        choices: &[
+            c("0.0", 0.0),
+            c("0.1", 0.1),
+            c("0.2", 0.2),
+            c("0.3", 0.3),
+            c("0.4", 0.4),
+            c("0.5", 0.5),
+            c("0.6", 0.6),
+            c("0.7", 0.7),
+            c("0.8", 0.8),
+            c("0.9", 0.9),
+            c("1.0", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_CAS_SHARPNESS"),
+    },
+    Setting {
+        key: "anisotropy",
+        page: Page::Picture,
+        label: "Anisotropic filtering",
+        about: "Texture anisotropic filtering override (Auto, 2x, 4x, 8x, 16x). Rebuilds samplers immediately on change.",
+        target: Target::Anisotropy,
+        choices: &[
+            c("auto", 0.0),
+            c("2x", 2.0),
+            c("4x", 4.0),
+            c("8x", 8.0),
+            c("16x", 16.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_ANISOTROPY"),
+    },
+    Setting {
+        key: "lighting_filter",
+        page: Page::Picture,
+        label: "Pre-upscale firefly filter",
+        about: "Temporal firefly suppression ahead of FSR/XeSS/DLSS upscaling. Toggles live.",
+        target: Target::LightingFilter,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_LIGHTING_FILTER"),
+    },
+    Setting {
+        key: "interior_fix",
+        page: Page::Picture,
+        label: "Interior peak limiter",
+        about: "Suppresses single-frame bright diffuse peaks in dark interiors. Toggles live.",
+        target: Target::InteriorFix,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_NORT_INTERIOR_FIX"),
     },
     Setting {
         key: "exposure",

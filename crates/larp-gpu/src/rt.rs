@@ -178,6 +178,7 @@ mod lite_tests {
 }
 
 mod opt;
+mod safe_inputs;
 mod scratch;
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
@@ -231,6 +232,7 @@ struct Ready {
     device: ID3D12Device5,
     decode: Pass,
     positions: Pass,
+    safe: Option<safe_inputs::Kernels>,
     /// The empty top level (built and run before anything could bind it).
     empty: ID3D12Resource,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
@@ -325,6 +327,7 @@ fn make_ready() -> Option<Ready> {
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
+    let safe = safe_inputs::arm(&host.device);
     let size = pool_bytes();
     let Some(copies) = make_copies(&host.device, size) else {
         tracing::warn!(
@@ -340,10 +343,12 @@ fn make_ready() -> Option<Ready> {
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
+    let _ = crate::ray_regen::evaluate();
     Some(Ready {
         device,
         decode,
         positions,
+        safe,
         empty,
         counts,
         #[cfg(feature = "diagnostics")]
@@ -1057,10 +1062,12 @@ enum Refusal {
     /// Vertex format 16 whose header (the 32 bytes before the vertex buffer) is not readable
     /// title memory.
     Header,
+    /// Index buffer has indices while vertex count is zero.
+    Counts,
 }
 
 impl Refusal {
-    const ALL: [Refusal; 8] = [
+    const ALL: [Refusal; 9] = [
         Refusal::VertexFormat,
         Refusal::IndexFormat,
         Refusal::Alignment,
@@ -1069,6 +1076,7 @@ impl Refusal {
         Refusal::Layout,
         Refusal::Unreadable,
         Refusal::Header,
+        Refusal::Counts,
     ];
 
     #[cfg(feature = "diagnostics")]
@@ -1082,6 +1090,7 @@ impl Refusal {
             Refusal::Layout => "array of pointers",
             Refusal::Unreadable => "unreadable",
             Refusal::Header => "format 16 header",
+            Refusal::Counts => "zero vertices with indices",
         }
     }
 
@@ -2839,6 +2848,10 @@ struct Job {
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
     /// header and vertices, vertices, stride).
     positions: Vec<(usize, (u64, u64), u32, u32)>,
+    /// Bottom level: vertex buffers sanitized by `safe_inputs` (geometry, source, vertices, stride, format).
+    vertex_checks: Vec<(usize, (u64, u64), u32, u32, u32)>,
+    /// Bottom level: index buffers sanitized by `safe_inputs` (geometry, source, count, index bytes).
+    index_checks: Vec<(usize, (u64, u64), u32, u32)>,
     /// Bottom level: each geometry's 3x4 transform (geometry, title address, its 48 bytes as
     /// read at the call), put in the list's upload memory where the build reads it
     /// ([`place_transforms`]). The title writes a transform only where it makes the record
@@ -3325,6 +3338,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         geometries: Vec::new(),
         decodes: Vec::new(),
         positions: Vec::new(),
+        vertex_checks: Vec::new(),
+        index_checks: Vec::new(),
         transforms: Vec::new(),
         instances: None,
         array: None,
@@ -3368,58 +3383,87 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
         return Some(job);
     }
-    let mut copies = Vec::new();
-    for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
-            Ok((g, decode, positions, transform, seen)) => {
-                if let Some((source, triangles, swap)) = decode {
-                    job.decodes.push((job.geometries.len(), source, triangles, swap));
+    COPIES.with(|c| {
+        let mut copies = c.borrow_mut();
+        let saved = copies.len();
+        for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
+            match geometry(at + i * 56, &mut copies) {
+                Ok((g, decode, positions, transform, checks, seen)) => {
+                    if let Some((source, triangles, swap)) = decode {
+                        job.decodes.push((job.geometries.len(), source, triangles, swap));
+                    }
+                    if let Some((source, stride)) = positions {
+                        // SAFETY: triangle descriptions (`geometry` makes only those).
+                        let vertices = unsafe { g.Anonymous.Triangles.VertexCount };
+                        job.positions.push((job.geometries.len(), source, vertices, stride));
+                    }
+                    if let Some((source, stride)) = checks.vertices {
+                        // SAFETY: triangle descriptions (`geometry` makes only those).
+                        let t = unsafe { g.Anonymous.Triangles };
+                        job.vertex_checks.push((
+                            job.geometries.len(),
+                            source,
+                            t.VertexCount,
+                            stride,
+                            t.VertexFormat.0 as u32,
+                        ));
+                    }
+                    if let Some((source, size)) = checks.indices {
+                        // SAFETY: triangle descriptions (`geometry` makes only those).
+                        let count = unsafe { g.Anonymous.Triangles.IndexCount };
+                        job.index_checks.push((job.geometries.len(), source, count, size));
+                    }
+                    if let Some((at, bytes)) = transform {
+                        job.transforms.push((job.geometries.len(), at, bytes));
+                    }
+                    job.geometries.push(g);
+                    #[cfg(feature = "diagnostics")]
+                    job.sources.push(seen);
+                    #[cfg(not(feature = "diagnostics"))]
+                    let () = seen;
                 }
-                if let Some((source, stride)) = positions {
-                    // SAFETY: triangle descriptions (`geometry` makes only those).
-                    let vertices = unsafe { g.Anonymous.Triangles.VertexCount };
-                    job.positions.push((job.geometries.len(), source, vertices, stride));
+                Err(r) => {
+                    copies.truncate(saved);
+                    return refuse(r);
                 }
-                if let Some((at, bytes)) = transform {
-                    job.transforms.push((job.geometries.len(), at, bytes));
-                }
-                job.geometries.push(g);
-                #[cfg(feature = "diagnostics")]
-                job.sources.push(seen);
-                #[cfg(not(feature = "diagnostics"))]
-                let () = seen;
             }
-            Err(r) => return refuse(r),
         }
-    }
-    COPIES.with(|c| c.borrow_mut().extend(copies));
-    Some(job)
+        Some(job)
+    })
 }
 
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
+    thread_local! {
+        static SCRATCH_GEOMS: std::cell::RefCell<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
     // SAFETY: a live buffer of ours; its address is only compared with null by the prebuild.
     let stand_in = unsafe { ready.empty.GetGPUVirtualAddress() };
-    let mut geometries = job.geometries.clone();
-    for g in job.transforms.iter().map(|t| t.0) {
-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
-    }
-    for g in job.decodes.iter().map(|d| d.0) {
-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
-    }
-    for g in job.positions.iter().map(|p| p.0) {
-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
-    }
-    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    if opt::prebuild_known(&inputs, &geometries, &mut job.info) {
-        return;
-    }
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
-    opt::prebuild_asked(&job.info);
+    SCRATCH_GEOMS.with(|cell| {
+        let mut geometries = cell.borrow_mut();
+        geometries.clear();
+        geometries.extend_from_slice(&job.geometries);
+        for g in job.transforms.iter().map(|t| t.0) {
+            geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+        }
+        for g in job.decodes.iter().map(|d| d.0).chain(job.index_checks.iter().map(|c| c.0)) {
+            geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
+        }
+        for g in job.positions.iter().map(|p| p.0).chain(job.vertex_checks.iter().map(|c| c.0)) {
+            geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+        }
+        let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+        let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+        if opt::prebuild_known(&inputs, &geometries, &mut job.info) {
+            return;
+        }
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+        opt::prebuild_asked(&job.info);
+    });
 }
 
 thread_local! {
@@ -3562,14 +3606,21 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
         return Err(Refusal::Alignment);
     }
     // What the build reads: the decoded positions of format 16, else the title's vertices.
-    let (vertex_host, stride_host) =
-        if vertex_format == 16 { (DXGI_FORMAT_R32G32B32_FLOAT, 12) } else { (DXGI_FORMAT(vertex_format as i32), stride) };
+    let (vertex_host, stride_host) = if vertex_format == 16 {
+        (DXGI_FORMAT_R32G32B32_FLOAT, 12)
+    } else {
+        let tight = safe_inputs::tight_stride(vertex_format).filter(|_| safe_inputs::on());
+        (DXGI_FORMAT(vertex_format as i32), tight.unwrap_or(stride))
+    };
     let (index_host, count_host) = match index_format {
         0 => (DXGI_FORMAT_UNKNOWN, indices),
         57 | 42 => (DXGI_FORMAT(index_format as i32), indices),
         53 => (DXGI_FORMAT_R16_UINT, indices / 3 * 3),
         _ => return Err(Refusal::IndexFormat),
     };
+    if safe_inputs::on() && index_format != 0 && count_host > 0 && vertices == 0 {
+        return Err(Refusal::Counts);
+    }
     let present = |yes: bool| if yes { stand_in } else { 0 };
     let desc = D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
@@ -3689,6 +3740,12 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 /// corner swap), the quantised positions to decode for it: (host address and bias of the
 /// header, stride), its transform (title address, the 48 bytes there now; the description's
 /// `Transform3x4` is set by [`place_transforms`]), and its title side.
+#[derive(Default)]
+struct Checks {
+    vertices: Option<((u64, u64), u32)>,
+    indices: Option<((u64, u64), u32)>,
+}
+
 #[allow(clippy::type_complexity)]
 fn geometry(
     g: u64,
@@ -3699,6 +3756,7 @@ fn geometry(
         Option<((u64, u64), u32, bool)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
+        Checks,
         Seen,
     ),
     Refusal,
@@ -3706,6 +3764,8 @@ fn geometry(
     let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
         describe(g, 0)?;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
+    let safe = safe_inputs::on();
+    let mut checks = Checks::default();
     let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
         let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
         if c.left(at) < len {
@@ -3748,6 +3808,9 @@ fn geometry(
             // (the decoded buffer's address is set when it is made)
             positions = Some(((header & !15, header & 15), stride as u32));
             0
+        } else if safe && safe_inputs::tight_stride(vertex_format).is_some() {
+            checks.vertices = Some(((gpu & !15, gpu & 15), stride as u32));
+            0
         } else {
             gpu
         }
@@ -3762,7 +3825,12 @@ fn geometry(
             if gpu % size != 0 {
                 return Err(Refusal::Alignment);
             }
-            (gpu, None)
+            if safe && indices > 0 {
+                checks.indices = Some(((gpu & !15, gpu & 15), size as u32));
+                (0, None)
+            } else {
+                (gpu, None)
+            }
         }
         // 53 ([`describe`] takes no other)
         _ => {
@@ -3799,7 +3867,7 @@ fn geometry(
     };
     #[cfg(not(feature = "diagnostics"))]
     let seen = ();
-    Ok((desc, decode, positions, transform_bytes, seen))
+    Ok((desc, decode, positions, transform_bytes, checks, seen))
 }
 
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
@@ -3827,6 +3895,7 @@ fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) {
     let mut at = 0u64;
     for job in jobs.iter_mut() {
         for &(g, _, bytes) in &job.transforms {
+            let bytes = safe_inputs::transform(bytes);
             // SAFETY: `data` maps `48 * n` bytes of upload memory the list holds until it is
             // reset; `at` stays below that.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<u8>(), data.add(at as usize), 48) };
@@ -3933,7 +4002,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         .iter()
         .flat_map(|j| {
             let indices = j.decodes.iter().map(|d| decoded_indices(d.2));
-            indices.chain(j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)))
+            let checked = j.vertex_checks.iter().map(|c| safe_inputs::vertex_bytes(c.4, c.2));
+            let checked = checked.chain(j.index_checks.iter().map(|c| safe_inputs::index_bytes(c.3, c.2)));
+            indices
+                .chain(j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)))
+                .chain(checked)
         })
         .sum();
     let mut passes = false;
@@ -3997,12 +4070,56 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
             }
         }
+        if let Some(kernels) = ready.safe.as_ref() {
+            if jobs.iter().any(|j| !j.vertex_checks.is_empty()) {
+                kernels.vertices.bind(l);
+            }
+            for job in &mut jobs {
+                for &(g, (source, bias), vertices, stride, format) in &job.vertex_checks {
+                    // SAFETY: an open list, live buffers (the copy is held by the list).
+                    unsafe {
+                        let constants = [vertices, stride, bias as u32, format];
+                        l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                        l.list.SetComputeRootShaderResourceView(1, source);
+                        l.list.SetComputeRootUnorderedAccessView(2, base + at);
+                        l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                        job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
+                    }
+                    at += safe_inputs::vertex_bytes(format, vertices);
+                    safe_inputs::CHECKED_VERTICES.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if jobs.iter().any(|j| !j.index_checks.is_empty()) {
+                kernels.indices.bind(l);
+            }
+            for job in &mut jobs {
+                for &(g, (source, bias), count, size) in &job.index_checks {
+                    // SAFETY: triangle descriptions (`geometry` makes only those).
+                    let vertices = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
+                    // SAFETY: an open list, live buffers (the copy is held by the list).
+                    unsafe {
+                        let constants = [count, size, bias as u32, vertices];
+                        l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                        l.list.SetComputeRootShaderResourceView(1, source);
+                        l.list.SetComputeRootUnorderedAccessView(2, base + at);
+                        l.list.Dispatch(safe_inputs::index_groups(size, count), 1, 1);
+                        job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
+                    }
+                    at += safe_inputs::index_bytes(size, count);
+                    safe_inputs::CHECKED_INDICES.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
         passes = true;
         written_pooled.push(out);
     } else if decoded > 0 {
         // No buffer: the structures with packed indices or quantised positions get none.
         jobs.retain(|j| {
-            if j.decodes.is_empty() && j.positions.is_empty() {
+            if j.decodes.is_empty()
+                && j.positions.is_empty()
+                && j.vertex_checks.is_empty()
+                && j.index_checks.is_empty()
+            {
                 return true;
             }
             map().as_mut().and_then(|m| gone(m, j.dest));

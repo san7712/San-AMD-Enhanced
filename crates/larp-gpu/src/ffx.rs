@@ -38,6 +38,7 @@ pub const QUERY_UPSCALE_JITTER_OFFSET: u64 = 0x0001_0005;
 pub const QUERY_UPSCALE_GPU_MEMORY: u64 = 0x0001_0008;
 pub const CREATE_UPSCALE_VERSION: u64 = 0x0001_000B;
 pub const CREATE_FRAMEGENERATION: u64 = 0x0002_0001;
+pub const CREATE_DENOISER: u64 = 0x0004_0000;
 pub const CONFIGURE_FRAMEGENERATION: u64 = 0x0002_0002;
 pub const DISPATCH_FRAMEGENERATION: u64 = 0x0002_0003;
 pub const DISPATCH_FRAMEGENERATION_PREPARE: u64 = 0x0002_0004;
@@ -379,5 +380,8 @@ fn load() -> Result<String, String> {
     };
     let upscaler = names(CREATE_UPSCALE);
     let framegeneration = names(CREATE_FRAMEGENERATION);
-    Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+    let denoiser = names(CREATE_DENOISER);
+    Ok(format!(
+        "FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}; denoiser versions {denoiser}"
+    ))
 }

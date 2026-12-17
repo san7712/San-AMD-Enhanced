@@ -184,18 +184,18 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
     };
     let objects = [Some(pageable.clone())];
     let priorities = [priority.raw()];
-    // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.
-    let result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
-    match result {
-        Ok(()) => {
+    let outcome = crate::placed_guard::set(&device1, &objects, &priorities);
+    match outcome.result {
+        None => {}
+        Some(Ok(())) => {
             COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
         }
-        Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
+        Some(Err(e)) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
             if SUPPORTED.swap(false, Ordering::Relaxed) {
                 tracing::info!(error = %e, "residency: SetResidencyPriority unsupported; leaving default priorities");
             }
         }
-        Err(e) => {
+        Some(Err(e)) => {
             COUNTS[3].fetch_add(1, Ordering::Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
@@ -203,6 +203,20 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
             }
         }
     }
+}
+
+/// Applies `priority` to a single `ID3D12Pageable` (ignoring placed buffers), returning whether the
+/// driver call succeeded.
+pub(crate) fn set_cold_priority(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) -> bool {
+    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Ok(device1) = device.cast::<ID3D12Device1>() else {
+        return false;
+    };
+    let objects = [Some(pageable.clone())];
+    let priorities = [priority.raw()];
+    crate::placed_guard::set(&device1, &objects, &priorities).took()
 }
 
 #[cfg(test)]

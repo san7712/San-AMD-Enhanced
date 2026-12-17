@@ -318,9 +318,10 @@ fn label_now() -> String {
 }
 
 /// A creation of this thread, listed in [`CALLS`] until dropped.
-struct Call(u32, u64, #[allow(dead_code)] larp_tracy::Zone);
+struct Call(u32, u64, String, #[allow(dead_code)] larp_tracy::Zone);
 
 fn call(what: &'static str, name: &str) -> Call {
+    super::guard::journal_line(name, true);
     let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
     let label = LABEL.with(|l| l.borrow().clone());
     let zone = larp_tracy::Zone::at(match what {
@@ -332,16 +333,28 @@ fn call(what: &'static str, name: &str) -> Call {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((thread, what, format!("{name} {label}"), since));
-    Call(thread, since, zone)
+    Call(thread, since, name.to_owned(), zone)
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
+        super::guard::journal_line(&self.2, false);
         CALLS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|c| (c.0, c.3) != (self.0, self.1));
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn longest_call() -> Option<(u64, String)> {
+    let now = crate::host::now_us();
+    CALLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(_, what, name, since)| (now.saturating_sub(*since), format!("{what} of {name}")))
+        .max_by_key(|(us, _)| *us)
 }
 
 /// For the report when the host device is removed: the pipeline creations
@@ -638,11 +651,16 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    super::guard::begin();
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0 && kind != "compute" && on_disk(name) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
+    if let Some(e) = super::guard::listed(name) {
+        return Err(e);
+    }
+    let _gate = super::guard::gate(name);
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
@@ -652,6 +670,9 @@ pub(crate) fn pipeline(
                 let _call = call("load", name);
                 create(Some(&blob))
             };
+            if let Some(e) = super::guard::faulted(name, KINDS[kind], &label_now()) {
+                return Err(e);
+            }
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
@@ -697,8 +718,12 @@ pub(crate) fn pipeline(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        create(None)
     };
+    if let Some(e) = super::guard::faulted(name, KINDS[kind], &label_now()) {
+        return Err(e);
+    }
+    let pso = pso?;
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {

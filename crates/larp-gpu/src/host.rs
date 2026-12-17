@@ -165,6 +165,48 @@ impl<T> std::ops::Deref for Aligned<T> {
 /// Submissions started and finished (waited for).
 static STARTED: Aligned<std::sync::atomic::AtomicU64> = Aligned(std::sync::atomic::AtomicU64::new(0));
 static FINISHED: Aligned<std::sync::atomic::AtomicU64> = Aligned(std::sync::atomic::AtomicU64::new(0));
+/// Number of `Host::submit` calls currently between `Place::Begin` and fence signal.
+static IN_SUBMIT: Aligned<std::sync::atomic::AtomicUsize> = Aligned(std::sync::atomic::AtomicUsize::new(0));
+/// Highest submission number whose host queue fence signal has been emitted.
+static LAST_SIGNALLED_SUB: Aligned<std::sync::atomic::AtomicU64> = Aligned(std::sync::atomic::AtomicU64::new(0));
+/// Cached GPU completion state refreshed once per `Host::submit` / landing boundary
+/// so hot-path checks never invoke COM `ID3D12Fence::GetCompletedValue()`.
+static COMPLETED_SUBMISSION: Aligned<std::sync::atomic::AtomicU64> =
+    Aligned(std::sync::atomic::AtomicU64::new(0));
+static COMPLETED_GFX_FENCE: Aligned<std::sync::atomic::AtomicU64> =
+    Aligned(std::sync::atomic::AtomicU64::new(0));
+static COMPLETED_CMP_FENCE: Aligned<std::sync::atomic::AtomicU64> =
+    Aligned(std::sync::atomic::AtomicU64::new(0));
+
+struct InSubmitGuard;
+
+impl InSubmitGuard {
+    fn enter() -> Self {
+        IN_SUBMIT.fetch_add(1, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for InSubmitGuard {
+    fn drop(&mut self) {
+        IN_SUBMIT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Monotonic watermark across submission count and host graphics/compute queue fences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GpuWatermark {
+    pub(crate) submission: u64,
+    pub(crate) graphics_fence: u64,
+    pub(crate) compute_fence: u64,
+}
+
+#[inline]
+pub(crate) fn watermarks_reached(done: GpuWatermark, target: GpuWatermark) -> bool {
+    done.submission >= target.submission
+        && done.graphics_fence >= target.graphics_fence
+        && done.compute_fence >= target.compute_fence
+}
 
 /// Host submissions started so far, and the number up to which they have
 /// finished: what is noted at the first is read by no list the card may
@@ -1061,6 +1103,91 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
+/// Whether a `Host::submit` call is currently inside `InSubmitGuard`.
+#[inline]
+pub(crate) fn in_submit() -> bool {
+    IN_SUBMIT.load(Ordering::Acquire) > 0
+}
+
+/// Samples the current submission and host queue fence watermarks.
+/// When a `Host::submit` call is mid-preparation (`IN_SUBMIT > 0`), the
+/// submission watermark includes that in-progress submission so work
+/// sampled concurrently is not retired before its fence is signalled.
+pub(crate) fn gpu_watermark() -> GpuWatermark {
+    let in_submit = IN_SUBMIT.load(Ordering::Acquire) > 0;
+    let started = STARTED.load(Ordering::Acquire);
+    let submission = if in_submit {
+        started.max(LAST_SIGNALLED_SUB.load(Ordering::Acquire).saturating_add(1))
+    } else {
+        started
+    };
+    let (graphics_fence, compute_fence) = match host() {
+        Some(h) => (
+            h.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire),
+            h.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
+        ),
+        None => (0, 0),
+    };
+    GpuWatermark {
+        submission,
+        graphics_fence,
+        compute_fence,
+    }
+}
+
+/// Samples the watermark to wait on when retiring or deferring work; when
+/// `pending` is true (`thin_busy` / `has_held_runs` / unguarded submit),
+/// advances the submission target by 1 so the next submission's completion
+/// must land before the slot is reused.
+#[inline]
+pub(crate) fn conservative_watermark(pending: bool) -> GpuWatermark {
+    let mut wm = gpu_watermark();
+    if pending {
+        wm.submission = wm.submission.saturating_add(1);
+    }
+    wm
+}
+
+/// Samples `FINISHED` and hardware `ID3D12Fence::GetCompletedValue()` on both
+/// host queues once per submission/landing boundary into lock-free atomics.
+pub(crate) fn refresh_gpu_completed() {
+    let submission = FINISHED.load(Ordering::Acquire);
+    COMPLETED_SUBMISSION.fetch_max(submission, Ordering::AcqRel);
+    if let Some(h) = host() {
+        // SAFETY: plain non-blocking D3D12 fence queries on live host fences.
+        let gfx = unsafe { h.fences[crate::queues::GRAPHICS].GetCompletedValue() };
+        let cmp = unsafe { h.fences[crate::queues::COMPUTE].GetCompletedValue() };
+        COMPLETED_GFX_FENCE.fetch_max(gfx, Ordering::AcqRel);
+        COMPLETED_CMP_FENCE.fetch_max(cmp, Ordering::AcqRel);
+    }
+}
+
+/// Lock-free read of the cached completed submission count and host queue
+/// fence values (zero COM calls / kernel transitions on hot paths).
+#[inline]
+pub(crate) fn gpu_completed() -> GpuWatermark {
+    let submission = FINISHED.load(Ordering::Acquire).max(COMPLETED_SUBMISSION.load(Ordering::Acquire));
+    if host().is_none() {
+        return GpuWatermark {
+            submission,
+            graphics_fence: u64::MAX,
+            compute_fence: u64::MAX,
+        };
+    }
+    GpuWatermark {
+        submission,
+        graphics_fence: COMPLETED_GFX_FENCE.load(Ordering::Acquire),
+        compute_fence: COMPLETED_CMP_FENCE.load(Ordering::Acquire),
+    }
+}
+
+/// Whether `target` has finished on both the submission tracker and the cached
+/// host graphics/compute queue fences without blocking or COM calls.
+#[inline]
+pub(crate) fn gpu_watermark_completed(target: GpuWatermark) -> bool {
+    watermarks_reached(gpu_completed(), target)
+}
+
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {
@@ -1359,6 +1486,20 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
     // Sample STARTED under the mutex so the deque stays monotonically non-decreasing.
+    let started = STARTED.load(Ordering::Acquire);
+    retired.push_back((started, bytes, Box::new(object)));
+}
+
+/// Retire a release-only batch after in-flight submissions (#6291).
+pub(crate) fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usize, object: Vec<T>) {
+    debug_assert_eq!(entries, object.len());
+    if STARTED.load(Ordering::Acquire) <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(entries as u64, Ordering::Relaxed);
+        drop(object);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(entries as u64, Ordering::Relaxed);
+    let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
     let started = STARTED.load(Ordering::Acquire);
     retired.push_back((started, bytes, Box::new(object)));
 }
@@ -2016,6 +2157,29 @@ pub fn set_frame_threads(count: usize) {
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
+    }
+}
+
+/// Opts the current thread out of Windows 11 EcoQoS execution-speed throttling.
+pub(crate) fn disable_thread_power_throttling() {
+    // SAFETY: plain call on our own thread; `state` outlives the call.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+            ThreadPowerThrottling,
+        };
+        let state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        );
     }
 }
 
@@ -2703,6 +2867,9 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: HeldLately,
+    /// Pipelines and root signatures this list already holds and named
+    /// (`keep_pipeline`), for lock-free fast-path bypass under `record_lean`.
+    pipelines_lately: HeldLately,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -4940,12 +5107,27 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
 /// Default cap on host lists in flight before the submitting thread waits for
-/// fewer (overrideable via `LARP_LATE_MOST`). GTA 6 submits ~212 lists per
-/// frame, so 256 blocked frame N+1 on frame N; 512 allows ~2.4 frames in flight
-/// for full CPU-GPU overlap while keeping dynamic slots/upload arenas bounded.
-const LATE_MOST_DEFAULT: usize = 512;
-const LATE_MOST_SMALL_VRAM: usize = 256;
+/// fewer (overrideable via `LARP_LATE_MOST`). Keeps 2 full frames pipelined on
+/// the GPU without stalling mid-frame while bounding dynamic slots/upload arenas.
+const LATE_MOST_DEFAULT: usize = 256;
+const LATE_MOST_SMALL_VRAM: usize = 128;
+/// Minimum submissions allowed in `LINE` before backpressure waits; >= 16 covers
+/// 2+ full frames at 3-6+ submissions/frame so multi-submission frames never stall.
+const MAX_LATE_SUBMISSIONS: usize = 24;
+/// Swapchain-matched frame-ahead backstop (`BufferCount = 3`): swapchain `Present`
+/// paces 2-3 frames in flight naturally with 0.0 ms `relay_wait` GPU stalls.
+const MAX_LATE_FRAMES_AHEAD: usize = 3;
 const SMALL_VRAM_LIMIT_BYTES: u64 = 8 << 30;
+
+#[inline]
+fn late_backpressure_hit(flying_lists: usize, cap_lists: usize, flying_submissions: usize) -> bool {
+    flying_lists >= cap_lists || flying_submissions >= MAX_LATE_SUBMISSIONS
+}
+
+#[inline]
+fn present_ahead_backstop(in_flight: usize) -> bool {
+    in_flight > MAX_LATE_FRAMES_AHEAD
+}
 
 fn default_late_most(dedicated_vram: u64) -> usize {
     if dedicated_vram > 0 && dedicated_vram <= SMALL_VRAM_LIMIT_BYTES {
@@ -5693,6 +5875,86 @@ const SWEEP_SETTLE_MS: u64 = 5000;
 /// `by_copy`) as they were last changed, written under the line's lock
 /// ([`in_air_changed`]): the recording threads ask at every constant view,
 /// and do not wait for the line or for each other.
+/// Wait-free read snapshot of the in-flight memory ranges (`written`, `by_copy`).
+const AIR_SLOTS: usize = 8;
+
+struct AirSlot {
+    readers: std::sync::atomic::AtomicUsize,
+    data: std::cell::UnsafeCell<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)>,
+}
+
+// SAFETY: Slots are mutated exclusively under `IN_AIR` write lock while `readers == 0`
+// and `ACTIVE != slot_idx`, and shared read-only while `readers > 0`.
+unsafe impl Sync for AirSlot {}
+
+impl AirSlot {
+    const fn new() -> Self {
+        Self {
+            readers: std::sync::atomic::AtomicUsize::new(0),
+            data: std::cell::UnsafeCell::new((Vec::new(), Vec::new())),
+        }
+    }
+}
+
+struct PublishedAir {
+    active: std::sync::atomic::AtomicUsize,
+    slots: [AirSlot; AIR_SLOTS],
+}
+
+impl PublishedAir {
+    const fn new() -> Self {
+        Self {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            slots: [const { AirSlot::new() }; AIR_SLOTS],
+        }
+    }
+
+    fn publish(&self, written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) -> bool {
+        let cur = self.active.load(Ordering::Acquire);
+        let Some(next) = (0..AIR_SLOTS).find(|&i| {
+            i != cur && self.slots[i].readers.load(Ordering::SeqCst) == 0
+        }) else {
+            return false;
+        };
+        // SAFETY: `next != cur` and `readers == 0`, serialized under the `IN_AIR` writer lock.
+        let slot = unsafe { &mut *self.slots[next].data.get() };
+        slot.0.clear();
+        slot.0.extend_from_slice(written);
+        slot.1.clear();
+        slot.1.extend_from_slice(by_copy);
+        self.active.store(next, Ordering::SeqCst);
+        true
+    }
+
+    fn read<R>(&self, f: impl FnOnce(&(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)) -> R) -> Option<R> {
+        struct Pin<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Pin<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+        for _ in 0..4 {
+            let idx = self.active.load(Ordering::Acquire);
+            if idx >= AIR_SLOTS {
+                return None;
+            }
+            let pin = {
+                self.slots[idx].readers.fetch_add(1, Ordering::SeqCst);
+                Pin(&self.slots[idx].readers)
+            };
+            if self.active.load(Ordering::SeqCst) == idx {
+                // SAFETY: `idx` is pinned (`readers > 0`), so the writer will not mutate it until `pin` drops.
+                let data = unsafe { &*self.slots[idx].data.get() };
+                return Some(f(data));
+            }
+            drop(pin);
+        }
+        None
+    }
+}
+
+static PUBLISHED_AIR: PublishedAir = PublishedAir::new();
+
 #[allow(clippy::type_complexity)]
 static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
     std::sync::RwLock::new((Vec::new(), Vec::new()));
@@ -5704,11 +5966,21 @@ fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)])
     now.0.extend_from_slice(written);
     now.1.clear();
     now.1.extend_from_slice(by_copy);
+    if !PUBLISHED_AIR.publish(written, by_copy) {
+        tracing::trace!(target: "larp_gpu", "published_air: all slots pinned, readers will fall back to RwLock");
+    }
 }
 
 /// Whether title memory `[from, to)` lies in what flights in the air may
 /// write (with [`late`]).
 pub(crate) fn flights_write(from: usize, to: usize) -> bool {
+    if crate::record_lean::on(crate::record_lean::Piece::Flights) {
+        if let Some(hit) = PUBLISHED_AIR.read(|(written, _)| touches(written, from, to)) {
+            crate::record_lean::count(crate::record_lean::Count::FlightsFree);
+            return hit;
+        }
+        crate::record_lean::count(crate::record_lean::Count::FlightsLocked);
+    }
     touches(&IN_AIR.read().unwrap_or_else(|e| e.into_inner()).0, from, to)
 }
 
@@ -5718,6 +5990,15 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
 /// lands in title memory only, so `copy`'s card side would not hold it).
 pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
     let owner = copy as *const crate::shadow::Shadow as usize;
+    if crate::record_lean::on(crate::record_lean::Piece::Flights) {
+        if let Some(hit) = PUBLISHED_AIR.read(|(_, by_copy)| {
+            by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).all(|&(o, _, _)| o == owner)
+        }) {
+            crate::record_lean::count(crate::record_lean::Count::FlightsFree);
+            return hit;
+        }
+        crate::record_lean::count(crate::record_lean::Count::FlightsLocked);
+    }
     let now = IN_AIR.read().unwrap_or_else(|e| e.into_inner());
     now.1
         .iter()
@@ -7552,6 +7833,7 @@ impl Host {
                 has_deferred_gfx: std::sync::atomic::AtomicBool::new(false),
                 deferred: Mutex::default(),
                 held_lately: std::array::from_fn(|_| HeldSet::default()),
+                pipelines_lately: std::array::from_fn(|_| HeldSet::default()),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -10194,6 +10476,7 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
+            refresh_gpu_completed();
             presents_landed(last);
         }
         self.log_messages();
@@ -10571,6 +10854,13 @@ impl Host {
         }
     }
 
+    /// The graphics queue goes behind every copy sent to the copy queue so far, before tile
+    /// mappings of the pieces' buffers, which the copy queue writes (`crate::sparse::send`,
+    /// under the submission lock).
+    pub(crate) fn tiles_behind_copies(&self) {
+        self.behind_copies(crate::queues::GRAPHICS);
+    }
+
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
     /// graphics queue ahead of the submission's lists: `send` puts them on
     /// the queue it is given. With `unmaps` (mappings taken out) the queue
@@ -10874,7 +11164,8 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= late_most()
+            let late_runs = items.iter().filter(|item| matches!(item, Late::Run(_))).count();
+            late_backpressure_hit(*flying, late_most(), late_runs)
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -10885,7 +11176,10 @@ impl Host {
             drop(submitted.take());
             // Until there are fewer, not until there are none.
             let cap = late_most();
-            relay_wait(WHY_MOST, |line| line.lists < cap);
+            relay_wait(WHY_MOST, |line| {
+                let runs = line.line.iter().filter(|item| matches!(item, Late::Run(_))).count();
+                !late_backpressure_hit(line.lists, cap, runs)
+            });
         } else {
             LINE_MOVED.notify_one();
         }
@@ -11062,12 +11356,14 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
+        let _in_submit = InSubmitGuard::enter();
+        refresh_gpu_completed();
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
         // The title's freed view slots whose lists have finished go back to its pool.
-        crate::slotfree::send();
+        crate::slotfree::send_from_submit();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
@@ -11491,6 +11787,7 @@ impl Host {
                 }
             });
             self.card_sent(queue);
+            LAST_SIGNALLED_SUB.fetch_max(this_submission, Ordering::Release);
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
@@ -11665,7 +11962,9 @@ impl Host {
         }
         let _ = &firsts;
         crate::cardzones::layers_unread();
+        LAST_SIGNALLED_SUB.fetch_max(this_submission, Ordering::Release);
         FINISHED.store(this_submission, Ordering::Release);
+        refresh_gpu_completed();
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -11767,9 +12066,12 @@ impl Host {
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        if !dred_on() {
+            return "; DRED off (set LARP_D3D12_DRED=1 for breadcrumbs/page-fault)".to_owned();
+        }
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
-            return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
+            return "; no device-removed data from this D3D12".to_owned();
         };
         let mut text = String::new();
         let mut fault_va = None;
@@ -12188,6 +12490,11 @@ impl HostList {
             let mut deferred = self.deferred();
             deferred.clear();
             for set in &self.held_lately {
+                for held in &set.0 {
+                    held.store(0, Ordering::Relaxed);
+                }
+            }
+            for set in &self.pipelines_lately {
                 for held in &set.0 {
                     held.store(0, Ordering::Relaxed);
                 }
@@ -12613,6 +12920,14 @@ impl HostList {
         }
     }
 
+    /// Emits a lightweight breadcrumb marker only when `LARP_D3D12_DRED=1`
+    /// is enabled (zero cost when DRED is off).
+    pub(crate) fn note_dred_marker(&self, what: impl FnOnce() -> String) {
+        if dred_on() {
+            self.marker(what(), None);
+        }
+    }
+
     /// A marker command with `what` as its text, and the text kept in the
     /// order recorded: the runtime's history of a list has the marker
     /// commands and not their texts, so the k-th marker is the k-th note.
@@ -12713,17 +13028,31 @@ impl HostList {
         root: &ID3D12RootSignature,
         name: &std::sync::Arc<str>,
     ) {
+        let pso_raw = pso.as_raw() as usize;
+        let root_raw = root.as_raw() as usize;
+        let lean = crate::record_lean::on(crate::record_lean::Piece::Subrender);
+        let pso_set = &self.pipelines_lately[held_lately_set(pso_raw)];
+        let root_set = &self.pipelines_lately[held_lately_set(root_raw)];
+        if lean && pso_set.contains(pso_raw) && root_set.contains(root_raw) {
+            crate::record_lean::count(crate::record_lean::Count::SubrenderHit);
+            return;
+        }
         let mut deferred = self.deferred();
-        if deferred.kept_ids.insert(pso.as_raw() as usize) {
+        if deferred.kept_ids.insert(pso_raw) {
             deferred.pipelines.push(std::sync::Arc::clone(name));
             if let Ok(object) = pso.cast::<windows::core::IUnknown>() {
                 deferred.kept.push(object);
             }
         }
-        if deferred.kept_ids.insert(root.as_raw() as usize)
+        if deferred.kept_ids.insert(root_raw)
             && let Ok(object) = root.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
+        }
+        if lean {
+            pso_set.remember(pso_raw);
+            root_set.remember(root_raw);
+            crate::record_lean::count(crate::record_lean::Count::SubrenderMiss);
         }
     }
 
@@ -14806,6 +15135,7 @@ enum MeterLog {
 }
 
 fn meter_log(msg: MeterLog) {
+    crate::hybrid::start();
     static TX: OnceLock<std::sync::mpsc::SyncSender<MeterLog>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<MeterLog>(8);
@@ -14912,6 +15242,7 @@ impl Meter {
         crate::dlssfg::line();
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
+        crate::record_lean::line(frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
@@ -14929,6 +15260,7 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        pgo_maybe_reset_after_compile(draws, dropped, crate::pipeline::making());
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -15192,8 +15524,6 @@ impl Meter {
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
-            #[cfg(feature = "pgo-gen")]
-            pgo_maybe_reset_after_compile(draws, dropped, crate::pipeline::making());
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
@@ -15247,36 +15577,102 @@ impl Meter {
     }
 }
 
-#[cfg(feature = "pgo-gen")]
-fn pgo_maybe_reset_after_compile(draws: f64, dropped: f64, making: u64) {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+/// Optional zero-feature LLVM PGO counter reset hook registered by `larp-hle`.
+static ON_PGO_RESET: OnceLock<fn() -> bool> = OnceLock::new();
 
-    static PGO_RESET_DONE: AtomicBool = AtomicBool::new(false);
-    static PGO_STEADY_TICKS: AtomicU32 = AtomicU32::new(0);
+/// Registers the LLVM PGO counter reset callback (backed by COFF `/ALTERNATENAME`).
+pub fn on_pgo_reset(reset: fn() -> bool) {
+    let _ = ON_PGO_RESET.set(reset);
+}
 
-    if PGO_RESET_DONE.load(Ordering::Relaxed) {
-        return;
+/// State machine gating the one-shot post-compile PGO counter reset.
+struct PgoResetGate {
+    steady_ticks: std::sync::atomic::AtomicU32,
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl PgoResetGate {
+    const fn new() -> Self {
+        Self {
+            steady_ticks: std::sync::atomic::AtomicU32::new(0),
+            done: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
-    if draws >= 500.0 && dropped < 1.0 && making <= 4 {
-        let ticks = PGO_STEADY_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-        if ticks >= 2 && !PGO_RESET_DONE.swap(true, Ordering::SeqCst) {
-            unsafe extern "C" {
-                fn __llvm_profile_reset_counters();
-            }
-            // SAFETY: Linked by `-Cprofile-generate` (`compiler-rt` profile runtime).
-            // Resets all block/edge and value-profiling counters to zero once startup
-            // shader & pipeline compilation has finished and 3D gameplay is steady.
-            unsafe { __llvm_profile_reset_counters() };
-            tracing::info!(
-                draws = draws as u64,
-                making,
-                dropped = dropped as u64,
-                "PGO: startup/shader compile finished & gameplay steady -> RESET LLVM PGO COUNTERS TO 0! Gameplay profiling is now active."
-            );
+    /// Returns `true` exactly once when `draws >= 500.0 && dropped < 1.0 && making <= 4`
+    /// has held for 2 consecutive report ticks.
+    fn should_trigger(&self, draws: f64, dropped: f64, making: u64) -> bool {
+        if self.done.load(Ordering::Relaxed) {
+            return false;
         }
-    } else {
-        PGO_STEADY_TICKS.store(0, Ordering::Relaxed);
+        if draws >= 500.0 && dropped < 1.0 && making <= 4 {
+            let ticks = self.steady_ticks.fetch_add(1, Ordering::Relaxed) + 1;
+            ticks >= 2 && !self.done.swap(true, Ordering::SeqCst)
+        } else {
+            self.steady_ticks.store(0, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+fn pgo_reset_after_compile_enabled() -> bool {
+    static ARMED: OnceLock<bool> = OnceLock::new();
+    *ARMED.get_or_init(|| {
+        std::env::var_os("LARP_PGO_RESET_AFTER_COMPILE")
+            .and_then(|v| {
+                v.to_str()
+                    .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            })
+            .unwrap_or(false)
+    })
+}
+
+static PGO_RESET_GATE: PgoResetGate = PgoResetGate::new();
+
+fn emit_pgo_reset(draws: u64, dropped: u64, making: u64) {
+    match ON_PGO_RESET.get().map(|f| f()) {
+        Some(true) => tracing::info!(
+            draws,
+            making,
+            dropped,
+            "pgo-reset: startup/shader compile finished & gameplay steady -> reset LLVM PGO counters to 0"
+        ),
+        Some(false) => tracing::info!(
+            draws,
+            making,
+            dropped,
+            "pgo-reset: noop, this build is not instrumented"
+        ),
+        None => tracing::warn!(
+            "pgo-reset: LARP_PGO_RESET_AFTER_COMPILE=1 armed but reset hook not registered"
+        ),
+    }
+}
+
+fn pgo_maybe_reset_after_compile(draws: f64, dropped: f64, making: u64) {
+    if !pgo_reset_after_compile_enabled() {
+        return;
+    }
+    if !PGO_RESET_GATE.should_trigger(draws, dropped, making) {
+        return;
+    }
+    emit_pgo_reset(draws as u64, dropped as u64, making);
+}
+
+#[cfg(test)]
+mod pgo_reset_gate_tests {
+    use super::PgoResetGate;
+
+    #[test]
+    fn pgo_reset_gate_requires_two_consecutive_steady_ticks_and_fires_once() {
+        let gate = PgoResetGate::new();
+        assert!(!gate.should_trigger(600.0, 0.0, 0));
+        // Dip resets streak.
+        assert!(!gate.should_trigger(200.0, 0.0, 0));
+        assert!(!gate.should_trigger(600.0, 0.0, 4));
+        assert!(gate.should_trigger(600.0, 0.5, 4));
+        // One-shot: never fires again.
+        assert!(!gate.should_trigger(600.0, 0.0, 0));
     }
 }
 
@@ -15716,7 +16112,23 @@ impl Host {
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
+                let mut finished = FINISHED.load(Ordering::Acquire);
+                let in_flight = p.ahead.iter().filter(|(_, flown)| *flown > finished).count();
+                if present_ahead_backstop(in_flight) {
+                    if let Some(target) = p
+                        .ahead
+                        .iter()
+                        .filter(|(_, flown)| *flown > finished)
+                        .map(|(_, flown)| *flown)
+                        .min()
+                    {
+                        relay_wait(WHY_MOST, |line| {
+                            FINISHED.load(Ordering::Acquire) >= target
+                                || (line.lists == 0 && line.line.is_empty())
+                        });
+                    }
+                    finished = FINISHED.load(Ordering::Acquire);
+                }
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -16406,20 +16818,7 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        let supported = *SUPPORTED.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
-        });
-        if !supported {
+        if !crate::gpu_upload::on(&self.device) {
             return None;
         }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
@@ -17092,4 +17491,25 @@ fn pieces_copy_unordered_toggle_and_batch_order() {
     assert!(!copy_batch_needs_queue_order(true, false));
     assert!(!copy_batch_needs_queue_order(false, false));
     assert!(copy_batch_needs_queue_order(false, true));
+}
+
+#[cfg(test)]
+#[test]
+fn late_pipelining_allows_two_full_multi_submission_frames_without_gpu_wait() {
+    assert_eq!(default_late_most(0), 256);
+    assert_eq!(default_late_most(24 << 30), 256);
+    assert_eq!(default_late_most(8 << 30), 128);
+    assert!(MAX_LATE_SUBMISSIONS >= 16);
+
+    // 2 full frames of 6 submissions/frame (12 submissions, 200 lists) must not stall.
+    assert!(!late_backpressure_hit(200, default_late_most(24 << 30), 12));
+    // Exceeding either list cap or submission cap triggers backpressure.
+    assert!(late_backpressure_hit(256, default_late_most(24 << 30), 6));
+    assert!(late_backpressure_hit(64, default_late_most(24 << 30), MAX_LATE_SUBMISSIONS));
+
+    // Swapchain-depth pipelining: 0..=3 ahead does not force synchronous relay_wait.
+    for ahead in 0..=3 {
+        assert!(!present_ahead_backstop(ahead));
+    }
+    assert!(present_ahead_backstop(4));
 }

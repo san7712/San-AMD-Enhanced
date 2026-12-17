@@ -40,6 +40,30 @@ struct Queue {
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
+/// Number of [`Held::Run`] submissions currently waiting in title queues.
+static HELD_RUN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// RAII token tracking an outstanding [`Held::Run`] until submitted or dropped.
+struct HeldRunToken;
+
+impl HeldRunToken {
+    fn new() -> Self {
+        HELD_RUN_COUNT.fetch_add(1, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for HeldRunToken {
+    fn drop(&mut self) {
+        HELD_RUN_COUNT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Whether any title queue currently holds an unsubmitted [`Held::Run`].
+pub(crate) fn has_held_runs() -> bool {
+    HELD_RUN_COUNT.load(Ordering::Acquire) > 0
+}
+
 /// One thing a waiting queue holds back.
 enum Held {
     /// The queue waits for the fence to reach the value.
@@ -51,7 +75,7 @@ enum Held {
     /// host queue (`crate::queues`) the fence value from which the card has
     /// run what came before the bottom-of-pipe write that met a wait before
     /// it ([`value_met`]; 0: none).
-    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
+    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2], HeldRunToken),
     /// A signal of the queue's, due after what it holds before it.
     Signal(crate::fence::FenceRef, u64),
 }
@@ -228,7 +252,7 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// (`crate::list::detach_parts`): the waits of a part, then its host
 /// lists. [`release_held`] runs the queue's line as far as the values are
 /// there, now and whenever a submission has run.
-fn submit_cut(this: This, lists: &[This]) {
+fn submit_cut(this: This, lists: &[This], title_lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
@@ -283,7 +307,7 @@ fn submit_cut(this: This, lists: &[This]) {
     // An upscaler dispatch among them is the one the next present's frame
     // generation goes by, whether its list runs now or is held at a wait:
     // the present runs what the queues still hold before it shows anything.
-    crate::dlssfg::submitted(lists);
+    crate::dlssfg::submitted(title_lists);
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -301,7 +325,7 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push(Held::Run(taken, order, [0; 2], HeldRunToken::new()));
             }
         }
         let mut waiting = lock(&WAITING);
@@ -361,7 +385,7 @@ fn drain_held(all: bool) {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
                         if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+                            && let Some(Held::Run(_, _, behind, _)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
                         {
                             for (b, a) in behind.iter_mut().zip(after) {
                                 *b = (*b).max(a);
@@ -380,7 +404,7 @@ fn drain_held(all: bool) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(lists, order, after, _token) => {
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -552,7 +576,7 @@ pub(crate) fn held_report() -> Vec<String> {
                 )
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
-            Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
+            Some(Held::Run(_, order, _, _)) => format!("a submission of {} lists", order.len()),
             Some(Held::Signal(fence, value)) => format!("a signal of the fence {:#x} to {value}", fence.addr()),
         };
         let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
@@ -719,6 +743,15 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        let title_lists = lists;
+        // Lists whose calls are written down: the lists of ours made from them.
+        let made;
+        let lists = if crate::list::thin_on() {
+            made = crate::list::thin_submitted(lists);
+            &made[..]
+        } else {
+            lists
+        };
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
@@ -728,12 +761,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
-            submit_cut(this, lists);
+            submit_cut(this, lists, title_lists);
             return;
         }
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
-            Held::Run(taken, order, [0; 2])
+            Held::Run(taken, order, [0; 2], HeldRunToken::new())
         });
         // Diagnostics: the order submissions are made in, next to the
         // commands of the frame's `ops` file (which are in recording order).
@@ -1146,6 +1179,7 @@ extern "system" fn present(
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
+    crate::sampler::presented();
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }

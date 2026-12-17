@@ -288,6 +288,33 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        Target::SharpenMode => match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => return None,
+            "cas" => Some(1.0),
+            "nis" | "0" => Some(2.0),
+            "off" => Some(3.0),
+            _ => None,
+        },
+        Target::CasSharpness => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0)),
+        Target::Anisotropy => match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "0" | "" => return None,
+            "2" | "2x" => Some(2.0),
+            "4" | "4x" => Some(4.0),
+            "8" | "8x" => Some(8.0),
+            "16" | "16x" => Some(16.0),
+            _ => None,
+        },
+        Target::LightingFilter | Target::InteriorFix | Target::RayRegen => {
+            if text.trim().eq_ignore_ascii_case("auto") || text.trim().is_empty() {
+                return None;
+            }
+            switch_value(&text)
+        }
         Target::Borderless => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
@@ -411,6 +438,23 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::SharpenMode => larp_gpu::sharpen::set_mode(match value.map(|v| v.round() as u32) {
+            Some(1) => larp_gpu::sharpen::SharpenMode::Cas,
+            Some(2) => larp_gpu::sharpen::SharpenMode::Nis,
+            Some(3) => larp_gpu::sharpen::SharpenMode::Off,
+            _ => larp_gpu::sharpen::SharpenMode::Auto,
+        }),
+        Target::CasSharpness => larp_gpu::sharpen::set_cas_sharpness(value.unwrap_or(0.5)),
+        Target::Anisotropy => larp_gpu::sampler::set(match value.map(|v| v.round() as u32) {
+            Some(2) => larp_gpu::sampler::Level::X2,
+            Some(4) => larp_gpu::sampler::Level::X4,
+            Some(8) => larp_gpu::sampler::Level::X8,
+            Some(16) => larp_gpu::sampler::Level::X16,
+            _ => larp_gpu::sampler::Level::Auto,
+        }),
+        Target::LightingFilter => larp_gpu::lighting::set(value.map(|v| v >= 0.5)),
+        Target::InteriorFix => larp_gpu::interior::set(value.map(|v| v >= 0.5)),
+        Target::RayRegen => larp_gpu::ray_regen::set(value.map(|v| v >= 0.5)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
@@ -477,7 +521,11 @@ fn ours_status(target: Target) -> String {
         Target::AntiLag2 => String::new(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
-        Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::Sharpening | Target::SharpenMode | Target::CasSharpness => larp_gpu::sharpen::status(),
+        Target::Anisotropy => larp_gpu::sampler::status(),
+        Target::LightingFilter => larp_gpu::lighting::status(),
+        Target::InteriorFix => larp_gpu::interior::status(),
+        Target::RayRegen => String::new(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::Borderless => larp_gpu::borderless_status(),
@@ -570,6 +618,10 @@ pub fn load(path: PathBuf) {
         );
     }
     for e in file.entries() {
+        // Legacy key removed from the F10 Picture menu; silently ignore on disk.
+        if e.key == "fsr_ray_regeneration" {
+            continue;
+        }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
@@ -822,6 +874,12 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::SharpenMode
+            | Target::CasSharpness
+            | Target::Anisotropy
+            | Target::LightingFilter
+            | Target::InteriorFix
+            | Target::RayRegen
             | Target::Exposure
             | Target::HudPlacement
             | Target::HudScale
@@ -873,6 +931,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::SharpenMode
+            | Target::CasSharpness
+            | Target::Anisotropy
+            | Target::LightingFilter
+            | Target::InteriorFix
+            | Target::RayRegen
             | Target::Exposure
             | Target::HudPlacement
             | Target::HudScale
@@ -1237,5 +1301,37 @@ mod tests {
         assert_eq!(parse(scale, "100%"), Some(Some(2)));
         assert_eq!(parse(scale, "150%"), Some(Some(4)));
         assert_eq!(parse(scale, "0.75"), Some(Some(1)));
+    }
+
+    #[test]
+    fn wave6_f10_controls_parse_and_honor_auto_env() {
+        let aniso = SETTINGS.iter().find(|s| s.key == "anisotropy").expect("anisotropy");
+        assert_eq!(parse(aniso, "auto"), Some(Some(0)));
+        assert_eq!(parse(aniso, "4x"), Some(Some(2)));
+        assert_eq!(parse(aniso, "16"), Some(Some(4)));
+        assert_eq!(from_env("anisotropy", "LARP_TEST_W6_ANISO", "auto"), None);
+        assert_eq!(from_env("anisotropy", "LARP_TEST_W6_ANISO", "8x"), Some(8.0));
+
+        let smode = SETTINGS.iter().find(|s| s.key == "sharpen_mode").expect("sharpen_mode");
+        assert_eq!(parse(smode, "CAS"), Some(Some(1)));
+        assert_eq!(parse(smode, "nis"), Some(Some(2)));
+        assert_eq!(parse(smode, "off"), Some(Some(3)));
+        assert_eq!(from_env("sharpen_mode", "LARP_TEST_W6_SMODE", "auto"), None);
+        assert_eq!(from_env("sharpen_mode", "LARP_TEST_W6_SMODE", "cas"), Some(1.0));
+        assert_eq!(from_env("sharpen_mode", "LARP_TEST_W6_SMODE", "off"), Some(3.0));
+
+        let cas_s = SETTINGS.iter().find(|s| s.key == "cas_sharpness").expect("cas_sharpness");
+        assert_eq!(parse(cas_s, "0.5"), Some(Some(5)));
+        assert_eq!(from_env("cas_sharpness", "LARP_TEST_W6_CAS", "0.75"), Some(0.75));
+
+        for key in ["lighting_filter", "interior_fix"] {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(parse(s, "off"), Some(Some(0)));
+            assert_eq!(parse(s, "on"), Some(Some(1)));
+            assert_eq!(from_env(key, "LARP_TEST_W6_BOOL", "auto"), None);
+            assert_eq!(from_env(key, "LARP_TEST_W6_BOOL", "0"), Some(0.0));
+            assert_eq!(from_env(key, "LARP_TEST_W6_BOOL", "1"), Some(1.0));
+        }
+        assert!(SETTINGS.iter().all(|s| s.key != "fsr_ray_regeneration"));
     }
 }

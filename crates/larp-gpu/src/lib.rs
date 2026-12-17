@@ -22,7 +22,13 @@ mod aftermath;
 mod allocators;
 mod amdgen;
 mod askwhy;
-mod texheap;
+pub mod texheap;
+pub mod gpu_upload;
+mod placed_guard;
+mod give_back;
+mod texture_budget;
+pub mod direct_reads;
+mod hybrid;
 mod barriers;
 mod bindfast;
 mod byteviews;
@@ -32,6 +38,7 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+pub mod record_lean;
 mod cold_skip;
 mod cullfirst;
 mod ownedslab;
@@ -56,6 +63,7 @@ mod shows;
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
+mod cas;
 pub mod dlss;
 pub mod dlssfg;
 pub mod ffx;
@@ -93,6 +101,9 @@ mod hud_layout;
 pub(crate) mod hudless;
 mod host;
 mod indirect;
+pub mod interior;
+mod irradiance;
+pub mod lighting;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
@@ -104,6 +115,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+pub mod ray_regen;
 pub mod reflex;
 pub mod regions;
 mod residency;
@@ -111,7 +123,7 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
-mod sampler;
+pub mod sampler;
 mod sessionwatch;
 pub mod shader_cache;
 #[cfg(test)]
@@ -148,7 +160,7 @@ mod writers;
 
 pub use host::{
     alt_enter, ask_borderless, borderless_status, on_background_thread, on_every_report, on_failure, on_frame_thread,
-    on_report, set_frame_threads,
+    on_pgo_reset, on_report, set_frame_threads,
 };
 
 /// Whether the host GPU adapter is an AMD device (`VendorId == 0x1002`).

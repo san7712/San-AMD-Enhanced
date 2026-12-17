@@ -427,25 +427,122 @@ fn validate_layout(
 pub(crate) const SPLIT: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
+pub(crate) const MOST_TILES: u32 = tiles_in(SPLIT);
+pub(crate) const SPLIT_SIX: u32 = 6;
+pub(crate) const SPLIT_WIDE: u32 = 8;
+pub(crate) const MOST_TILES_WIDE: u32 = tiles_in(SPLIT_WIDE);
 
-/// Records, in `list`, the non-destructive clamp of the record at `src` of
-/// one dispatch that a program with a group base runs
-/// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
-/// device-local scratch buffer ([`record_clamp_at`]): [`split_parts`]
-/// records follow each
-/// other in the scratch buffer, of which the first has the first [`PART`]
-/// groups in x and the next the ones after (empty if there are none). The
-/// console runs 115,200 groups in one dispatch (the title's final
-/// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
-/// to what the host runs, the tiles at the bottom of the screen kept what
-/// they showed before. The scratch buffer, and where in it the records are.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+pub(crate) const fn tiles_in(parts: u32) -> u32 {
+    parts * PART / 8
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Parts {
+    Auto,
+    Fixed(u32),
+}
+
+impl Parts {
+    pub(crate) const fn counts(self) -> (u32, u32) {
+        match self {
+            Self::Auto => (SPLIT, SPLIT_WIDE),
+            Self::Fixed(parts) => (parts, parts),
+        }
+    }
+
+    pub(crate) const fn most_tiles(self) -> u32 {
+        match self {
+            Self::Auto => MOST_TILES_WIDE,
+            Self::Fixed(parts) => tiles_in(parts),
+        }
+    }
+}
+
+pub(crate) fn parts_from(split8: Option<&str>, asked: Option<&str>) -> Parts {
+    match split8.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => return Parts::Fixed(SPLIT),
+        Some("1" | "on" | "true" | "yes") => return Parts::Fixed(SPLIT_WIDE),
+        _ => {}
+    }
+    match asked.map(str::trim) {
+        Some("4" | "0") => Parts::Fixed(SPLIT),
+        Some("6") => Parts::Fixed(SPLIT_SIX),
+        Some("8") => Parts::Fixed(SPLIT_WIDE),
+        _ => Parts::Auto,
+    }
+}
+
+pub(crate) fn parts_mode() -> Parts {
+    static MODE: std::sync::OnceLock<Parts> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let var = |name| std::env::var(name).ok();
+        let mode = parts_from(
+            var("LARP_SPLIT8").as_deref(),
+            var("LARP_INDIRECT_PARTS").as_deref(),
+        );
+        let (within, past) = mode.counts();
+        tracing::info!(
+            "indirect: a dispatch past 65,535 groups runs in {within} parts, {past} past an output of \
+             {MOST_TILES} tiles; the render size is held at {} tiles (LARP_INDIRECT_PARTS, LARP_SPLIT8)",
+            mode.most_tiles(),
+        );
+        mode
+    })
+}
+
+pub(crate) fn most_tiles() -> u32 {
+    parts_mode().most_tiles()
+}
+
+fn output_tiles([w, h]: [u32; 2]) -> u64 {
+    u64::from(w.div_ceil(16)) * u64::from(h.div_ceil(16))
+}
+
+fn wide_output(mode: Parts, size: [u32; 2]) -> bool {
+    let (within, past) = mode.counts();
+    past > within && output_tiles(size) > u64::from(MOST_TILES)
+}
+
+static WIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn note_output(size: [u32; 2]) {
+    if wide_output(parts_mode(), size) && !WIDE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            "indirect: the output {}x{} holds more than {MOST_TILES} tiles: dispatches run in {SPLIT_WIDE} parts \
+             (LARP_INDIRECT_PARTS, LARP_SPLIT8)",
+            size[0],
+            size[1]
+        );
+    }
+}
+
+pub(crate) fn parts() -> u32 {
+    let (within, past) = parts_mode().counts();
+    if WIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        past
+    } else {
+        within
+    }
+}
+
+pub(crate) fn bound_split_parts(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    parts: u32,
+) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let bytes = u64::from(SPLIT) * PART_BYTES;
+    let bytes = u64::from(parts) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS | (SPLIT << 4)).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS | (parts << 4)).then_some((dst, at))
+}
+
+/// Records, in `list`, the non-destructive clamp of the record at `src` of
+/// one dispatch that a program with a group base runs.
+#[allow(dead_code)]
+pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+    bound_split_parts(list, src, parts())
 }
 
 /// Bits of the clamp's `has_count`.
@@ -499,10 +596,12 @@ static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static SMART_SPLIT_STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Records the active swap chain output resolution for Loom C53 (`LARP_SMART_SPLIT`).
+/// Records the active swap chain output resolution for Loom C53 (`LARP_SMART_SPLIT`)
+/// and switches indirect splitting to `SPLIT_WIDE` past `MOST_TILES`.
 pub(crate) fn set_output_size(width: u32, height: u32) {
     let packed = (u64::from(width) << 32) | u64::from(height);
     OUTPUT_SIZE.store(packed, std::sync::atomic::Ordering::Relaxed);
+    note_output([width, height]);
 }
 
 #[allow(dead_code)]
@@ -531,17 +630,26 @@ const OVER: &[(&str, OverKind)] = &[
 ];
 
 /// Number of [`PART`]-group parts required for `kind` at output `width x height`
-/// (`1` means no split and no clamp needed).
-fn split_parts_for(kind: OverKind, width: u32, height: u32) -> u32 {
+/// (`1` means no split and no clamp needed), capped at `cap` (`SPLIT` or `SPLIT_WIDE`).
+fn split_parts_for_cap(kind: OverKind, width: u32, height: u32, cap: u32) -> u32 {
     if width == 0 || height == 0 {
-        return SPLIT;
+        return cap;
     }
     let max_groups = match kind {
-        OverKind::ByContent => return SPLIT,
+        OverKind::ByContent => return cap,
         OverKind::Tile8x8 => u64::from(width.div_ceil(8)) * u64::from(height.div_ceil(8)),
         OverKind::FinalGather16x16x8 => u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16)) * 8,
     };
-    max_groups.div_ceil(u64::from(PART)).clamp(1, u64::from(SPLIT)) as u32
+    max_groups.div_ceil(u64::from(PART)).clamp(1, u64::from(cap)) as u32
+}
+
+fn split_parts_for(kind: OverKind, width: u32, height: u32) -> u32 {
+    let cap = if output_tiles([width, height]) > u64::from(MOST_TILES) {
+        SPLIT_WIDE
+    } else {
+        SPLIT
+    };
+    split_parts_for_cap(kind, width, height, cap)
 }
 
 /// Loom C53 (`LARP_SMART_SPLIT`): how many split parts `hash` needs at the
@@ -550,18 +658,19 @@ fn split_parts_for(kind: OverKind, width: u32, height: u32) -> u32 {
 /// calls are elided completely.
 pub(crate) fn split_parts(hash: &str) -> Option<u32> {
     let idx = OVER.binary_search_by_key(&hash, |&(h, _)| h).ok()?;
+    let cap = parts();
     if !crate::perf_flags::smart_split() {
-        return Some(SPLIT);
+        return Some(cap);
     }
     let packed = OUTPUT_SIZE.load(std::sync::atomic::Ordering::Relaxed);
     let (w, h) = ((packed >> 32) as u32, packed as u32);
-    let n = split_parts_for(OVER[idx].1, w, h);
+    let n = split_parts_for_cap(OVER[idx].1, w, h, cap);
     if n <= 1 {
         SMART_SPLIT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
-    if n < SPLIT {
-        SMART_SPLIT_STATS[1].fetch_add(u64::from(SPLIT - n), std::sync::atomic::Ordering::Relaxed);
+    if n < cap {
+        SMART_SPLIT_STATS[1].fetch_add(u64::from(cap - n), std::sync::atomic::Ordering::Relaxed);
     }
     Some(n)
 }
@@ -872,5 +981,23 @@ mod tests {
         // Ultrawide 5120x1440: Tile8x8 (115,200) -> 2 parts; FinalGather (230,400) -> 4 parts.
         assert_eq!(split_parts_for(OverKind::Tile8x8, 5120, 1440), 2);
         assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 5120, 1440), 4);
+        assert!(!wide_output(Parts::Auto, [3840, 2160]));
+        assert!(!wide_output(Parts::Auto, [5120, 1440]));
+
+        // Ultrawide 5120x2160: 43,200 tiles > MOST_TILES (32,767), requires 8-part SPLIT_WIDE!
+        assert!(wide_output(Parts::Auto, [5120, 2160]));
+        assert!(!wide_output(Parts::Fixed(SPLIT), [5120, 2160]));
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 5120, 2160), 3);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 5120, 2160), 6);
+        assert_eq!(split_parts_for_cap(OverKind::ByContent, 5120, 2160, SPLIT_WIDE), 8);
+
+        assert_eq!(parts_from(Some("0"), None), Parts::Fixed(SPLIT));
+        assert_eq!(parts_from(Some("off"), None), Parts::Fixed(SPLIT));
+        assert_eq!(parts_from(Some("on"), None), Parts::Fixed(SPLIT_WIDE));
+        assert_eq!(parts_from(Some("1"), None), Parts::Fixed(SPLIT_WIDE));
+        assert_eq!(parts_from(Some("auto"), None), Parts::Auto);
+        assert_eq!(parts_from(None, Some("6")), Parts::Fixed(SPLIT_SIX));
+        assert_eq!(parts_from(None, Some("8")), Parts::Fixed(SPLIT_WIDE));
+        assert_eq!(parts_from(None, None), Parts::Auto);
     }
 }
