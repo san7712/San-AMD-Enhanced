@@ -66,13 +66,15 @@ fn toggles() -> u32 {
 /// Cycles the performance overlay: Off -> Compact -> Detailed -> Off.
 pub fn toggle() {
     toggles();
-    // Under the sampler's lock, so that a panel being made as it is hidden
-    // is not shown after, and Compact <-> Detailed redraws immediately.
+    // Under SHOW_GATE and the sampler's lock, so that a panel being made as it
+    // is hidden is not shown after, and Compact <-> Detailed redraws immediately.
+    let _gate = sampler::lock_show_gate();
     let mut sampler = sampler::lock();
     let next = TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     match Mode::from_toggles(next) {
         Mode::Off => {
             *sampler = None;
+            sampler::clear_pending();
             super::hide_corner();
         }
         Mode::Compact | Mode::Detailed => {
@@ -110,7 +112,8 @@ pub(crate) use sampler::{frame, take_gather_ns};
 
 mod sampler {
     use std::collections::VecDeque;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
     use std::time::{Duration, Instant};
 
     use super::super::{Band, Panel, Row, Span, Tone};
@@ -160,7 +163,7 @@ mod sampler {
         }
     }
 
-    /// What the panel is made from, kept while it shows.
+    /// What the panel is made from on the Present thread (timing-only, lock-free).
     pub(super) struct Sampler {
         /// The visibility cycle (`TOGGLES / 3`) it was started at: hiding and
         /// showing again starts anew, while Compact -> Detailed preserves history.
@@ -175,20 +178,33 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
-        /// The host's builds of the title's ray-tracing structures, and
-        /// the dispatches of the layer's upscaler.
-        rt: Seen,
-        upscales: Seen,
-        cpu: CpuMeter,
-        /// Reusable scratch buffers to avoid per-refresh allocations.
-        scratch_times: Vec<f32>,
-        scratch_minute: Vec<f32>,
     }
 
     impl Sampler {
         pub(super) fn clear_refresh(&mut self) {
             self.refreshed = None;
         }
+    }
+
+    /// Snapshot handed off to the background panel-builder thread at `REFRESH`.
+    struct Snapshot {
+        cycle: u32,
+        mode: Mode,
+        now: Instant,
+        times: Vec<f32>,
+        minute: Vec<f32>,
+        presents: Vec<(Instant, u64)>,
+    }
+
+    /// Off-thread panel builder state (owns CPU meter, activity trackers, and
+    /// reusable scratch buffers so Present never blocks on OS/D3D12MA queries).
+    struct WorkerState {
+        cycle: u32,
+        rt: Seen,
+        upscales: Seen,
+        cpu: CpuMeter,
+        scratch_times: Vec<f32>,
+        scratch_minute: Vec<f32>,
     }
 
     /// Process CPU utilization sampler (total `GetProcessTimes` kernel+user
@@ -340,6 +356,10 @@ mod sampler {
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
+    static SHOW_GATE: Mutex<()> = Mutex::new(());
+    static WORKER_SIGNAL: OnceLock<(Mutex<Option<Snapshot>>, Condvar)> = OnceLock::new();
+    static WORKER_STARTED: OnceLock<()> = OnceLock::new();
+    static WORKER_READY: AtomicBool = AtomicBool::new(false);
     /// Accumulated state/snapshot gather time (nanoseconds) from the last F9 refresh,
     /// consumed by the next overlay draw for slow-frame breakdown diagnostics.
     static LAST_GATHER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -352,13 +372,126 @@ mod sampler {
         SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(super) fn try_lock() -> Option<MutexGuard<'static, Option<Sampler>>> {
+        match SAMPLER.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    pub(super) fn lock_show_gate() -> MutexGuard<'static, ()> {
+        SHOW_GATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn worker_signal() -> &'static (Mutex<Option<Snapshot>>, Condvar) {
+        WORKER_SIGNAL.get_or_init(|| (Mutex::new(None), Condvar::new()))
+    }
+
+    pub(super) fn clear_pending() {
+        if let Some((slot, _)) = WORKER_SIGNAL.get()
+            && let Ok(mut guard) = slot.try_lock()
+        {
+            *guard = None;
+        }
+    }
+
+    fn worker_loop() {
+        let (slot, wake) = worker_signal();
+        let mut worker: Option<WorkerState> = None;
+        loop {
+            let snap = {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(s) = guard.take() {
+                        break s;
+                    }
+                    guard = wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            if Mode::from_toggles(TOGGLES.load(Ordering::Acquire)) == Mode::Off {
+                continue;
+            }
+            if worker.as_ref().is_none_or(|w| w.cycle != snap.cycle) {
+                worker = Some(WorkerState {
+                    cycle: snap.cycle,
+                    rt: Seen::new(crate::rt::activity().0),
+                    upscales: Seen::new(crate::dlss::last_upscale().0),
+                    cpu: CpuMeter::new(),
+                    scratch_times: Vec::with_capacity(GRAPH + 1),
+                    scratch_minute: Vec::new(),
+                });
+            }
+            let w = worker.as_mut().expect("made above");
+            let panel = w.panel(&snap);
+            let _gate = lock_show_gate();
+            let cur = TOGGLES.load(Ordering::Acquire);
+            if Mode::from_toggles(cur) != Mode::Off && cur / 3 == snap.cycle {
+                super::super::show_in_corner(panel);
+            }
+        }
+    }
+
+    fn enqueue_snapshot(snap: Snapshot) -> bool {
+        WORKER_STARTED.get_or_init(|| {
+            let _ = worker_signal();
+            if std::thread::Builder::new()
+                .name("larp-perf-panel".into())
+                .spawn(worker_loop)
+                .is_ok()
+            {
+                WORKER_READY.store(true, Ordering::Release);
+            }
+        });
+        if !WORKER_READY.load(Ordering::Acquire) {
+            return false;
+        }
+        let (slot, wake) = worker_signal();
+        if let Ok(mut guard) = slot.try_lock() {
+            *guard = Some(snap);
+            wake.notify_one();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn dedicated_vram() -> u64 {
+        static DEDICATED: OnceLock<u64> = OnceLock::new();
+        if let Some(&bytes) = DEDICATED.get() {
+            return bytes;
+        }
+        let Some(host) = crate::host::host_if_initialized() else {
+            return 0;
+        };
+        *DEDICATED.get_or_init(|| host.dedicated_video_memory())
+    }
+
+    fn lockfree_vram_target(g: [u64; 4]) -> u64 {
+        let (budget, headroom) = crate::cardmem::planned_budget(
+            g[0],
+            crate::cardmem::requested(),
+            dedicated_vram(),
+        );
+        crate::cardmem::Figures {
+            budget,
+            system: g[0],
+            headroom,
+            used: g[1],
+        }
+        .target()
+    }
+
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
         if Mode::from_toggles(toggles()) == Mode::Off {
             return;
         }
-        let mut held = lock();
+        let gather_start = Instant::now();
+        let Some(mut held) = try_lock() else {
+            return;
+        };
         let t = TOGGLES.load(Ordering::Acquire);
         let mode = Mode::from_toggles(t);
         if mode == Mode::Off {
@@ -375,11 +508,6 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
-                rt: Seen::new(crate::rt::activity().0),
-                upscales: Seen::new(crate::dlss::last_upscale().0),
-                cpu: CpuMeter::new(),
-                scratch_times: Vec::with_capacity(GRAPH + 1),
-                scratch_minute: Vec::new(),
             });
         }
         let s = held.as_mut().expect("made above");
@@ -399,14 +527,21 @@ mod sampler {
         if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
             return;
         }
-        let gather_start = Instant::now();
         s.refreshed = Some(now);
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        let panel = s.panel(now, mode);
-        super::super::show_in_corner(panel);
+        let snap = Snapshot {
+            cycle,
+            mode,
+            now,
+            times: s.times.iter().copied().collect(),
+            minute: s.minute.iter().copied().collect(),
+            presents: s.presents.iter().copied().collect(),
+        };
+        drop(held);
+        let _ = enqueue_snapshot(snap);
         let gather_ns = gather_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         if gather_ns > super::super::SLOW_OVERLAY_THRESHOLD_NS {
             LAST_GATHER_NS.store(0, Ordering::Relaxed);
@@ -714,15 +849,16 @@ mod sampler {
         }
     }
 
-    impl Sampler {
-        fn panel(&mut self, now: Instant, mode: Mode) -> Panel {
+    impl WorkerState {
+        fn panel(&mut self, snap: &Snapshot) -> Panel {
+            let (now, mode) = (snap.now, snap.mode);
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
             let each = crate::dlssfg::generated_each();
             // Intel's swap chain (`crate::xefg`) shows this many pictures for each the layer presents.
             let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
-            let shown = match (self.presents.front(), self.presents.back()) {
+            let shown = match (snap.presents.first(), snap.presents.last()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
                     let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
                     // Under AMD's swap chain only the title's own pictures
@@ -738,7 +874,7 @@ mod sampler {
                 _ => None,
             };
             let (mut n, mut sum) = (0u32, 0.0f32);
-            for &ms in self.times.iter().rev() {
+            for &ms in snap.times.iter().rev() {
                 if sum >= RATE_OVER_MS {
                     break;
                 }
@@ -766,7 +902,7 @@ mod sampler {
             let [busy, copied, prep_ms] =
                 [&BUSY, &COPIED, &PREP_MS].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            let target = groups.map(|g| crate::cardmem::figures().map_or(g[0][0], |f| f.target()));
+            let target = groups.map(|g| lockfree_vram_target(g[0]));
             let fps = (n > 0 && sum > 0.0).then(|| n as f32 * 1000.0 / sum);
             let (limit_label, limit_tone) = classify_bottleneck(BottleneckInput {
                 vram_used: groups.map_or(0, |g| g[0][1]),
@@ -783,7 +919,7 @@ mod sampler {
 
             // Reuse scratch buffer for 1% / 0.1% lows to avoid per-refresh Vec allocations.
             self.scratch_minute.clear();
-            self.scratch_minute.extend(self.minute.iter().copied());
+            self.scratch_minute.extend_from_slice(&snap.minute);
             self.scratch_minute.sort_by(|a, b| b.total_cmp(a));
             let slowest = &self.scratch_minute;
             let low = |share: f32| {
@@ -919,13 +1055,13 @@ mod sampler {
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
-            let longest = self.times.iter().copied().fold(0.0f32, f32::max);
+            let longest = snap.times.iter().copied().fold(0.0f32, f32::max);
             self.scratch_times.clear();
-            self.scratch_times.extend(self.times.iter().copied());
+            self.scratch_times.extend_from_slice(&snap.times);
             self.scratch_times.sort_by(f32::total_cmp);
             let median = self.scratch_times.get(self.scratch_times.len() / 2).copied().unwrap_or(0.0);
             let top = longest.max(1000.0 / 30.0);
-            let bars = self
+            let bars = snap
                 .times
                 .iter()
                 .map(|&ms| {
@@ -1127,6 +1263,21 @@ mod sampler {
                 }),
                 ("RR: ON [DENOISER]".to_owned(), super::Tone::Rgb(GENERATED))
             );
+        }
+
+        #[test]
+        fn sampler_try_lock_is_non_blocking_when_held() {
+            let guard = super::lock();
+            assert!(super::try_lock().is_none());
+            drop(guard);
+            assert!(super::try_lock().is_some());
+        }
+
+        #[test]
+        fn lockfree_vram_target_matches_cardmem_margin() {
+            const GB: u64 = 1 << 30;
+            let t = super::lockfree_vram_target([16 * GB, 10 * GB, 0, 0]);
+            assert_eq!(t, 15 * GB);
         }
     }
 }
