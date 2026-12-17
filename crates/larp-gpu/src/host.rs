@@ -165,6 +165,33 @@ impl<T> std::ops::Deref for Aligned<T> {
 /// Submissions started and finished (waited for).
 static STARTED: Aligned<std::sync::atomic::AtomicU64> = Aligned(std::sync::atomic::AtomicU64::new(0));
 static FINISHED: Aligned<std::sync::atomic::AtomicU64> = Aligned(std::sync::atomic::AtomicU64::new(0));
+/// Number of `Host::submit` calls currently between `Place::Begin` and fence signal.
+static IN_SUBMIT: Aligned<std::sync::atomic::AtomicUsize> = Aligned(std::sync::atomic::AtomicUsize::new(0));
+/// Highest submission number whose host queue fence signal has been emitted.
+static LAST_SIGNALLED_SUB: Aligned<std::sync::atomic::AtomicU64> = Aligned(std::sync::atomic::AtomicU64::new(0));
+
+struct InSubmitGuard;
+
+impl InSubmitGuard {
+    fn enter() -> Self {
+        IN_SUBMIT.fetch_add(1, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for InSubmitGuard {
+    fn drop(&mut self) {
+        IN_SUBMIT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Monotonic watermark across submission count and host graphics/compute queue fences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GpuWatermark {
+    pub(crate) submission: u64,
+    pub(crate) graphics_fence: u64,
+    pub(crate) compute_fence: u64,
+}
 
 /// Host submissions started so far, and the number up to which they have
 /// finished: what is noted at the first is read by no list the card may
@@ -1059,6 +1086,60 @@ pub(crate) fn finished() -> u64 {
 /// The number of the last submission started.
 pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
+}
+
+/// Samples the current submission and host queue fence watermarks.
+/// When a `Host::submit` call is mid-preparation (`IN_SUBMIT > 0`), the
+/// submission watermark includes that in-progress submission so work
+/// sampled concurrently is not retired before its fence is signalled.
+pub(crate) fn gpu_watermark() -> GpuWatermark {
+    let in_submit = IN_SUBMIT.load(Ordering::Acquire) > 0;
+    let started = STARTED.load(Ordering::Acquire);
+    let submission = if in_submit {
+        started.max(LAST_SIGNALLED_SUB.load(Ordering::Acquire).saturating_add(1))
+    } else {
+        started
+    };
+    let (graphics_fence, compute_fence) = match host() {
+        Some(h) => (
+            h.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire),
+            h.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
+        ),
+        None => (0, 0),
+    };
+    GpuWatermark {
+        submission,
+        graphics_fence,
+        compute_fence,
+    }
+}
+
+/// Reads the currently completed submission count and non-blocking hardware
+/// fence values (`ID3D12Fence::GetCompletedValue`) on both host queues.
+pub(crate) fn gpu_completed() -> GpuWatermark {
+    let submission = FINISHED.load(Ordering::Acquire);
+    let (graphics_fence, compute_fence) = match host() {
+        Some(h) => (
+            // SAFETY: plain non-blocking D3D12 fence queries on live host fences.
+            unsafe { h.fences[crate::queues::GRAPHICS].GetCompletedValue() },
+            unsafe { h.fences[crate::queues::COMPUTE].GetCompletedValue() },
+        ),
+        None => (u64::MAX, u64::MAX),
+    };
+    GpuWatermark {
+        submission,
+        graphics_fence,
+        compute_fence,
+    }
+}
+
+/// Whether `target` has finished on both the submission tracker and the host
+/// graphics/compute queue fences without blocking.
+pub(crate) fn gpu_watermark_completed(target: GpuWatermark) -> bool {
+    let done = gpu_completed();
+    done.submission >= target.submission
+        && done.graphics_fence >= target.graphics_fence
+        && done.compute_fence >= target.compute_fence
 }
 
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
@@ -10726,6 +10807,13 @@ impl Host {
         }
     }
 
+    /// The graphics queue goes behind every copy sent to the copy queue so far, before tile
+    /// mappings of the pieces' buffers, which the copy queue writes (`crate::sparse::send`,
+    /// under the submission lock).
+    pub(crate) fn tiles_behind_copies(&self) {
+        self.behind_copies(crate::queues::GRAPHICS);
+    }
+
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
     /// graphics queue ahead of the submission's lists: `send` puts them on
     /// the queue it is given. With `unmaps` (mappings taken out) the queue
@@ -11221,12 +11309,13 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
+        let _in_submit = InSubmitGuard::enter();
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
         // The title's freed view slots whose lists have finished go back to its pool.
-        crate::slotfree::send();
+        crate::slotfree::send_from_submit();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
@@ -11650,6 +11739,7 @@ impl Host {
                 }
             });
             self.card_sent(queue);
+            LAST_SIGNALLED_SUB.fetch_max(this_submission, Ordering::Release);
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
@@ -11824,6 +11914,7 @@ impl Host {
         }
         let _ = &firsts;
         crate::cardzones::layers_unread();
+        LAST_SIGNALLED_SUB.fetch_max(this_submission, Ordering::Release);
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
@@ -12775,6 +12866,14 @@ impl HostList {
     /// command of the layer's own has no marker before it.
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
+        if dred_on() {
+            self.marker(what(), None);
+        }
+    }
+
+    /// Emits a lightweight breadcrumb marker only when `LARP_D3D12_DRED=1`
+    /// is enabled (zero cost when DRED is off).
+    pub(crate) fn note_dred_marker(&self, what: impl FnOnce() -> String) {
         if dred_on() {
             self.marker(what(), None);
         }

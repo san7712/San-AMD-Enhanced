@@ -70,9 +70,13 @@ struct Waiting {
     slot: u64,
     /// The frame of the free.
     frame: u64,
-    /// The last submission started when [`FRAMES`] frames had begun since
-    /// the free; 0 until then.
+    /// The submission watermark when [`FRAMES`] frames had begun since the
+    /// free and no `thin` / `queue::held` work was pending; 0 until then.
     stamp: u64,
+    /// Host graphics queue fence value that must complete before return.
+    gfx_fence: u64,
+    /// Host compute queue fence value that must complete before return.
+    cmp_fence: u64,
 }
 
 struct Queue {
@@ -93,34 +97,56 @@ impl Queue {
     }
 
     fn push(&mut self, slot: u64, frame: u64) {
-        self.entries.push_back(Waiting { slot, frame, stamp: 0 });
+        self.entries.push_back(Waiting {
+            slot,
+            frame,
+            stamp: 0,
+            gfx_fence: 0,
+            cmp_fence: 0,
+        });
     }
 
-    /// Stamps newly eligible entries starting at `self.stamped` and drains all
-    /// entries whose wait is over (or that exceed `LIMIT`).
-    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+    /// Stamps newly eligible entries starting at `self.stamped` (only when
+    /// `can_stamp` is true so deferred `thin` / `queue::held` work is never
+    /// bypassed) and drains all entries whose GPU fences and submission count
+    /// have completed (or that exceed `LIMIT`).
+    fn take_ready(
+        &mut self,
+        frame: u64,
+        watermark: crate::host::GpuWatermark,
+        completed: crate::host::GpuWatermark,
+        can_stamp: bool,
+    ) -> (Vec<u64>, u64, u64) {
         if self.entries.is_empty() {
             return (Vec::new(), 0, 0);
         }
         // Oldest first, so the frames and the stamps rise along the queue.
-        let stamp_value = started.max(1);
-        while let Some(w) = self.entries.get_mut(self.stamped) {
-            if frame < w.frame.saturating_add(FRAMES) {
-                break;
+        if can_stamp {
+            let stamp_value = watermark.submission.max(1);
+            while let Some(w) = self.entries.get_mut(self.stamped) {
+                if frame < w.frame.saturating_add(FRAMES) {
+                    break;
+                }
+                w.stamp = stamp_value;
+                w.gfx_fence = watermark.graphics_fence;
+                w.cmp_fence = watermark.compute_fence;
+                self.stamped += 1;
             }
-            w.stamp = stamp_value;
-            self.stamped += 1;
         }
         let mut ready = Vec::new();
         let mut early = 0u64;
         let mut waited_frames = 0u64;
         while let Some(w) = self.entries.front() {
             let over = self.entries.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
+            let done = w.stamp != 0
+                && completed.submission >= w.stamp
+                && completed.graphics_fence >= w.gfx_fence
+                && completed.compute_fence >= w.cmp_fence;
+            if !over && !done {
                 break;
             }
             let was_stamped = w.stamp != 0;
-            early += u64::from(over && (!was_stamped || finished < w.stamp));
+            early += u64::from(over && !done);
             waited_frames += frame.saturating_sub(w.frame);
             ready.push(w.slot);
             self.entries.pop_front();
@@ -167,16 +193,48 @@ const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics: the slots in [`QUEUE`], by their record's address, for
-/// [`nulled`].
-#[cfg(feature = "diagnostics")]
+/// The slots in [`QUEUE`], by their record's address, so host descriptor
+/// mirroring keeps showing a freed slot's view (including buffer views) until
+/// [`send`] finishes waiting for in-flight GPU submissions.
 static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// Lock-free count of entries in [`WAITING`] so [`waits`] skips locking when empty.
+static WAITING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Diagnostics: whether the slot at `slot` (its record's address) waits
-/// here for its push.
-#[cfg(feature = "diagnostics")]
+/// Whether the `desc_view_pool_free` detour is installed and holding freed
+/// view slots back until in-flight GPU work finishes.
+pub(crate) fn active() -> bool {
+    PUSH.load(Relaxed) != 0
+}
+
+/// Whether the slot at `slot` (its record's address) waits here for its push
+/// back to the title's pool.
 pub(crate) fn waits(slot: u64) -> bool {
+    if WAITING_COUNT.load(Acquire) == 0 {
+        return false;
+    }
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
+}
+
+fn mark_waiting(slot: u64) {
+    if WAITING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(slot)
+    {
+        WAITING_COUNT.fetch_add(1, Release);
+    }
+}
+
+fn unmark_waiting(slot: u64) {
+    if WAITING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .is_some_and(|w| w.remove(&slot))
+    {
+        WAITING_COUNT.fetch_sub(1, Release);
+    }
 }
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
@@ -189,6 +247,10 @@ pub fn placed(push: usize) {
 /// slot goes back to the title's pool when no list in flight can name it
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
+    // Register in WAITING before clearing the record's tag word so a concurrent
+    // HostHeap::make_from that sees tag == 0 always observes waits(slot) == true
+    // and preserves the live host descriptor until in-flight GPU work finishes.
+    mark_waiting(slot);
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
     {
@@ -199,8 +261,6 @@ pub fn defer(slot: u64) {
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
     FRAME[DEFERRED].fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
     let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -208,8 +268,10 @@ pub fn defer(slot: u64) {
         q.push(slot, frame);
         MOST.fetch_max(q.entries.len() as u64, Relaxed);
         let out = if push != 0 {
-            let (started, finished) = (crate::host::started(), crate::host::finished());
-            q.take_ready(frame, started, finished)
+            let can_stamp =
+                !crate::list::thin_busy() && !crate::queue::has_held_runs() && !crate::queue::submitting();
+            let (watermark, completed) = (crate::host::gpu_watermark(), crate::host::gpu_completed());
+            q.take_ready(frame, watermark, completed, can_stamp)
         } else {
             (Vec::new(), 0, 0)
         };
@@ -238,23 +300,20 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        for &slot in &ready {
-            w.remove(&slot);
-        }
-    }
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
     for slot in ready {
-        // Before the push: once the pool has the slot, a view written there
-        // on another thread is made at once and must find no hold.
+        // End the hold right before returning the host slot to null/clearing
+        // t255 so `make_from` sees `waits(slot) == false`, while the title's
+        // pool still does not hold `slot` until `push(slot)` runs below.
+        unmark_waiting(slot);
         crate::texevents::slot_returning(slot);
         crate::descriptor::view_slot_returning(slot);
         push(slot);
     }
+    crate::descriptor::drain_deferred_textures();
 }
 
 /// Pushes the slots whose wait is over (module comment), each after the
@@ -262,6 +321,16 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
 /// submission (`Host::submit`). The holds are ended outside the queue's
 /// lock: ending one takes the registry's lock and makes the host slot.
 pub(crate) fn send() {
+    send_with(true);
+}
+
+/// [`send`] invoked from `Host::submit`, where `queue::submitting()` is
+/// true for the current submission itself (`IN_SUBMIT` covers it).
+pub(crate) fn send_from_submit() {
+    send_with(false);
+}
+
+fn send_with(check_submitting: bool) {
     let push = PUSH.load(Relaxed);
     if push == 0 || !HAS_WAITING.load(Acquire) {
         return;
@@ -273,8 +342,11 @@ pub(crate) fn send() {
             return;
         }
         let frame = crate::frame::current();
-        let (started, finished) = (crate::host::started(), crate::host::finished());
-        let out = q.take_ready(frame, started, finished);
+        let can_stamp = !crate::list::thin_busy()
+            && !crate::queue::has_held_runs()
+            && (!check_submitting || !crate::queue::submitting());
+        let (watermark, completed) = (crate::host::gpu_watermark(), crate::host::gpu_completed());
+        let out = q.take_ready(frame, watermark, completed, can_stamp);
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
         }
@@ -422,6 +494,11 @@ mod tests {
         let mut frame = 1u64;
         let mut started = 1u64;
         let mut finished = 0u64;
+        let wm = |s: u64| crate::host::GpuWatermark {
+            submission: s,
+            graphics_fence: s,
+            compute_fence: 0,
+        };
 
         for step in 0..400u64 {
             if step % 20 == 0 {
@@ -436,8 +513,14 @@ mod tests {
             for _ in 0..5 {
                 slot += 0x20;
                 fast.push(slot, frame);
-                reference.push_back(Waiting { slot, frame, stamp: 0 });
-                let got = fast.take_ready(frame, started, finished);
+                reference.push_back(Waiting {
+                    slot,
+                    frame,
+                    stamp: 0,
+                    gfx_fence: 0,
+                    cmp_fence: 0,
+                });
+                let got = fast.take_ready(frame, wm(started), wm(finished), true);
                 let exp = ref_take_ready(&mut reference, frame, started, finished);
                 assert_eq!(got, exp);
                 assert_eq!(fast.entries.len(), reference.len());
@@ -447,8 +530,65 @@ mod tests {
         frame += FRAMES + 1;
         started += 1;
         finished = started;
-        assert_eq!(fast.take_ready(frame, started, finished), ref_take_ready(&mut reference, frame, started, finished));
+        assert_eq!(
+            fast.take_ready(frame, wm(started), wm(finished), true),
+            ref_take_ready(&mut reference, frame, started, finished)
+        );
         assert!(fast.entries.is_empty());
         assert_eq!(fast.stamped, 0);
+    }
+
+    #[test]
+    fn slotfree_gates_on_gpu_fence_and_pending_thin_work() {
+        let mut q = Queue::new();
+        let slot = 0xCAFE_0000u64;
+        q.push(slot, 10);
+
+        let wm = crate::host::GpuWatermark {
+            submission: 5,
+            graphics_fence: 12,
+            compute_fence: 3,
+        };
+        let done_sub_only = crate::host::GpuWatermark {
+            submission: 5,
+            graphics_fence: 11,
+            compute_fence: 3,
+        };
+        let done_gfx_only = crate::host::GpuWatermark {
+            submission: 5,
+            graphics_fence: 12,
+            compute_fence: 2,
+        };
+
+        // Even after FRAMES=3 frames have passed, cannot stamp while thin/held work is pending.
+        let (ready, _, _) = q.take_ready(10 + FRAMES, wm, wm, false);
+        assert!(ready.is_empty());
+        assert_eq!(q.stamped, 0);
+
+        // Once thin/held drains, stamp is latched; still held if graphics or compute fence lags.
+        let (ready, _, _) = q.take_ready(10 + FRAMES, wm, done_sub_only, true);
+        assert!(ready.is_empty());
+        assert_eq!(q.stamped, 1);
+
+        let (ready, _, _) = q.take_ready(10 + FRAMES, wm, done_gfx_only, true);
+        assert!(ready.is_empty());
+
+        // Released only once submission, graphics fence, and compute fence all complete.
+        let (ready, _, _) = q.take_ready(10 + FRAMES, wm, wm, true);
+        assert_eq!(ready, vec![slot]);
+        assert!(q.entries.is_empty());
+    }
+
+    #[test]
+    fn freed_slot_waits_in_flight_until_unmarked() {
+        let slot_addr = 0xDEAD_BEEF_1000u64;
+        assert!(!waits(slot_addr));
+        mark_waiting(slot_addr);
+        assert!(waits(slot_addr));
+        // A duplicate mark does not double-count WAITING_COUNT.
+        mark_waiting(slot_addr);
+        assert!(waits(slot_addr));
+        unmark_waiting(slot_addr);
+        assert!(!waits(slot_addr));
     }
 }

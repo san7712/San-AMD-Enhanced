@@ -216,7 +216,11 @@ impl Front {
             if !refs.is_empty() {
                 inner.refs.extend(refs);
             }
-            !std::mem::replace(&mut inner.scheduled, true)
+            let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
+            if newly_scheduled {
+                ACTIVE_SCHEDULED.fetch_add(1, Release);
+            }
+            newly_scheduled
         };
         if !schedule {
             // A thread (of ours, or the title's) is on it and takes this
@@ -350,6 +354,14 @@ const MAX_THIN_BACKLOG: usize = 48;
 /// Recordings with words to translate, waiting for a thread.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
+/// Number of [`Recording`] instances currently queued in [`READY`] or actively
+/// translating on a `larp-list-*` worker (`inner.scheduled == true`).
+static ACTIVE_SCHEDULED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether any deferred `thin` recording is currently queued or translating.
+pub(crate) fn busy() -> bool {
+    ACTIVE_SCHEDULED.load(Acquire) > 0
+}
 
 fn push_ready_into(queue: &Mutex<VecDeque<Arc<Recording>>>, cv: &Condvar, recording: Arc<Recording>) {
     if !REWRITING.get() {
@@ -515,6 +527,7 @@ impl Recording {
                         let next_chunk = inner.chunks.pop_front();
                         let refs = if next_chunk.is_none() {
                             inner.scheduled = false;
+                            ACTIVE_SCHEDULED.fetch_sub(1, Release);
                             std::mem::take(&mut inner.refs)
                         } else {
                             Vec::new()
@@ -538,6 +551,7 @@ impl Recording {
                         let next_chunk = inner.chunks.pop_front();
                         if next_chunk.is_none() {
                             inner.scheduled = false;
+                            ACTIVE_SCHEDULED.fetch_sub(1, Release);
                             drop(inner);
                             if wake {
                                 self.moved.notify_all();
@@ -549,6 +563,7 @@ impl Recording {
                 } else {
                     let Some(chunk) = inner.chunks.pop_front() else {
                         inner.scheduled = false;
+                        ACTIVE_SCHEDULED.fetch_sub(1, Release);
                         let wake = self.waiters.load(Acquire) != 0;
                         drop(inner);
                         if wake {

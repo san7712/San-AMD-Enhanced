@@ -2979,6 +2979,11 @@ pub(crate) fn thin_on() -> bool {
     thin::on()
 }
 
+/// Whether any deferred `thin` recording is currently queued or translating.
+pub(crate) fn thin_busy() -> bool {
+    thin::busy()
+}
+
 /// The lists to run for a submission of the title's `lists`: with calls
 /// written down, the lists of ours they were translated into (waited for).
 pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {

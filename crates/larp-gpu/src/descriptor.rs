@@ -232,35 +232,34 @@ pub fn view_slot_freeing(handle: u64) {
 /// views (`desc_view_pool_free`), with no device call, and the first word
 /// of the slot's record, where our tag is, was cleared for it
 /// (`crate::slotfree`, which holds the slot back from the pool and lets the
-/// title's function store the free list's link there later). The record
-/// names no view from there on ([`view`]), and this is the only word of
-/// it: what keeps, from pass to pass, what a slot
-/// holding a buffer view reads (`crate::draw`'s pass over the buffer views
-/// shaders pick by index) is told the slot changed.
+/// title's function store the free list's link there later). Always counted
+/// in `FREED_SLOTS`; when `slotfree` is active, queuing the slot as changed
+/// for `crate::draw`'s heap-buffer pass is deferred until
+/// [`view_slot_returning`] so in-flight GPU work keeps reading the live
+/// descriptor and stride entry.
 pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.buffer_slot_freed(index);
+        host.buffer_slot_freed(index, !crate::slotfree::active());
     }
 }
 
 /// `crate::slotfree` is about to give the view slot at `handle` back to
-/// the title's pool: a host slot that still holds a host resource is made
-/// from its record, which names no view (null), and lets the resource go.
+/// the title's pool: a host slot that still holds a host resource, a made
+/// descriptor, or a buffer-slot registration is made from its record, which
+/// names no view (null), and lets the resource go.
 /// The lists that could pick the slot by an index have run by then, which
 /// is all the slot held the resource for, and no view is written in it
 /// until the pool has it again. A slot that showed a texture of
 /// `crate::texevents`' registry was made so just before
 /// (`crate::texevents::slot_returning`); this is for every other: without
 /// it a slot that showed a texture object held it until the pool handed the
-/// slot out again. The title releases every render-size target at a change
-/// of its settings and makes the new ones while the old slots still wait
-/// here, so in other slots, and the old targets' memory stayed.
+/// slot out again, and a freed buffer slot kept its stride/view until reused.
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
+        && (host.keeps(index) || host.is_made(index) || host.is_buffer_slot(index))
     {
         mirror_now(handle);
     }
@@ -1379,10 +1378,83 @@ fn wait_for(resource: usize, handle: u64) {
     }
 }
 
+/// Title slots whose `V# -> T#` overwrite was deferred until the GPU fence
+/// covering prior buffer-slot readers has completed.
+static DEFERRED_TEXTURE_WRITES: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
+    std::sync::Mutex::new(None);
+static DEFERRED_TEXTURE_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Queues `handle` to retry mirroring its texture descriptor once its slot's
+/// prior buffer-use GPU fence completes.
+pub(crate) fn defer_texture_write(handle: u64) {
+    if DEFERRED_TEXTURE_WRITES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(handle)
+    {
+        DEFERRED_TEXTURE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Removes `handle` from [`DEFERRED_TEXTURE_WRITES`] (e.g. overwritten by a buffer view).
+pub(crate) fn cancel_deferred_texture_write(handle: u64) {
+    if DEFERRED_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    if DEFERRED_TEXTURE_WRITES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .is_some_and(|set| set.remove(&handle))
+    {
+        DEFERRED_TEXTURE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Retries any deferred `V# -> T#` overwrites whose GPU fences have completed
+/// without blocking.
+pub(crate) fn drain_deferred_textures() {
+    if DEFERRED_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let ready: Vec<u64> = {
+        let mut guard = DEFERRED_TEXTURE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(set) = guard.as_mut() else {
+            return;
+        };
+        let mut ready = Vec::new();
+        set.retain(|&handle| {
+            let can_run = match shader_slot(handle) {
+                Some((heap, index)) => match heap.host.get() {
+                    Some(Some(host)) => host.ready_to_unblock_texture(index),
+                    _ => true,
+                },
+                None => true,
+            };
+            if can_run {
+                ready.push(handle);
+                false
+            } else {
+                true
+            }
+        });
+        if !ready.is_empty() {
+            DEFERRED_TEXTURE_COUNT.fetch_sub(ready.len(), std::sync::atomic::Ordering::Release);
+        }
+        ready
+    };
+    for handle in ready {
+        mirror_now(handle);
+    }
+}
+
 /// Makes the host slots that waited for a texture's host copy, for the
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.
 pub(crate) fn make_waiting() {
+    drain_deferred_textures();
     // The copies a drain left to this submission ([`stated_late`]), first:
     // each making notes its texture made, for the slots below.
     let stated = std::mem::take(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()));

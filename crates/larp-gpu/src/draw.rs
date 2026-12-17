@@ -7595,6 +7595,11 @@ impl State {
             return Err("no host signature");
         };
         let offset = args.offset(arguments);
+        let count_offset = counter.as_ref().map(|(s, at)| s.offset(*at));
+        if !indirect_offsets_valid(offset, count_offset) {
+            why("arguments or count offset not 4-byte aligned");
+            return Err("arguments or count offset not 4-byte aligned");
+        }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
@@ -7679,6 +7684,11 @@ impl State {
             .unwrap_or_default();
         if let Some(barrier) = order.before {
             crate::barriers::global(list, barrier);
+        } else if kind == DISPATCH && parts.is_none() {
+            // Unclamped indirect compute dispatch skips `bound_split_parts` (and thus
+            // `Wait::ClampAfter`); flush any pending/deferred barriers so `ExecuteIndirect`'s
+            // argument/count buffer fetch is ordered ahead of execution.
+            crate::barriers::flush(list);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -7707,11 +7717,15 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        list.mark_non_state_cmd();
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             if let Some((((param, dword), n_parts), signature)) = &parts {
                 for part in 0..*n_parts {
+                    if part > 0 {
+                        list.note_dred_marker(|| format!("indirect part {part}/{n_parts}"));
+                    }
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
@@ -7725,7 +7739,7 @@ impl State {
                     &bounded,
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    count_offset.unwrap_or(0),
                 )
             }
         };
@@ -7745,6 +7759,13 @@ impl State {
         }
         Ok(())
     }
+}
+
+/// Returns true when both indirect argument and optional counter buffer offsets
+/// satisfy D3D12's 4-byte `ExecuteIndirect` offset alignment requirement.
+#[inline]
+fn indirect_offsets_valid(arg_offset: u64, count_offset: Option<u64>) -> bool {
+    arg_offset.is_multiple_of(4) && count_offset.is_none_or(|c| c.is_multiple_of(4))
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
@@ -8611,5 +8632,14 @@ mod hud_scissors_reuse_tests {
         s.insert(10u64, 1u32);
         s.insert(20u64, 1u32);
         assert_eq!((*s.keys().next().unwrap(), *s.keys().next_back().unwrap()), (10, 20));
+    }
+
+    #[test]
+    fn execute_indirect_rejects_unaligned_offsets() {
+        assert!(super::indirect_offsets_valid(0, None));
+        assert!(super::indirect_offsets_valid(16, Some(4)));
+        assert!(!super::indirect_offsets_valid(2, None));
+        assert!(!super::indirect_offsets_valid(16, Some(2)));
+        assert!(!super::indirect_offsets_valid(6, Some(8)));
     }
 }
