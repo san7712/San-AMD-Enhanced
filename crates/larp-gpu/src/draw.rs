@@ -4824,12 +4824,13 @@ impl State {
         {
             return Some(self.heap_tables[0].2);
         }
-        let heap = self
+        let (object, heap) = self
             .heaps
             .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+            .copied()
+            .filter(|&h| h != 0)
+            .map(|h| (h, crate::descriptor::heap(h as This)))
+            .find(|(_, h)| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
         let asked = (id, self.heaps, gpu);
@@ -4843,8 +4844,13 @@ impl State {
             list.keep(buffer);
         }
         // One key per list, as textures have: no title resource is there.
-        const ONCE: usize = usize::MAX - 0x5e;
+        const ONCE: usize = crate::heapahead::ASKED;
         if !list.first_use(ONCE) {
+            return Some(gpu);
+        }
+        // `LARP_HEAP_AHEAD=1`: the frame's pass was started ahead of the frame
+        // on our background thread and its list will be submitted before us.
+        if crate::heapahead::serves(object) {
             return Some(gpu);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
@@ -4855,6 +4861,9 @@ impl State {
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static CLAIMED_FRAME: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
+        if crate::heapahead::made_in_order(heap, host, frame) {
+            return Some(gpu);
+        }
         if crate::perf_flags::heap_pass_claim() {
             let stamp = frame.saturating_add(1);
             if CLAIMED_FRAME.load(Ordering::Acquire) >= stamp {
@@ -4866,6 +4875,19 @@ impl State {
         } else if FRAME.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
+        Self::heap_buffers_pass(list, heap, host, frame);
+        Some(gpu)
+    }
+
+    /// Cold once-per-frame body of [`State::heap_buffers`], kept out-of-line so
+    /// [`State::bind`] stays compact in I-cache.
+    #[inline(never)]
+    pub(crate) fn heap_buffers_pass(
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        frame: u64,
+    ) {
         let started = std::time::Instant::now();
         let fast = crate::perf_flags::fast_heap_pass();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
@@ -5158,7 +5180,6 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
-        Some(gpu)
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group
