@@ -2048,7 +2048,7 @@ mod upload_tests {
         assert!(list.thin.refs.is_empty());
 
         list.thin.begin(0, dummy);
-        set_pipeline(this, dummy);
+        super::set_pipeline(this, dummy);
         assert_eq!(list.thin.refs.len(), 1);
 
         assert_eq!(dummy_release(dummy), 1);

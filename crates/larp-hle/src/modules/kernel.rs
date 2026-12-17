@@ -494,8 +494,8 @@ fn resolve_thread_priority(
     }
 }
 
-/// Routes title `SetThreadPriority` calls: when `LARP_ENTRY_PRIO=1`, delegates
-/// to `placement`'s entry-aware classifier; when `LARP_ENTRY_PRIO=0` (default),
+/// Routes title `SetThreadPriority` calls: when `LARP_ENTRY_PRIO` is on (default `1`),
+/// delegates to `placement`'s entry-aware classifier; when `LARP_ENTRY_PRIO=0`,
 /// clamps according to `LARP_TITLE_PRIORITY_MAX` (`-1..=2`, default `1`,
 /// `"off"`/`"none"` disables) while preserving `THREAD_PRIORITY_TIME_CRITICAL` (15).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {

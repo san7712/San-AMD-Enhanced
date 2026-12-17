@@ -540,16 +540,20 @@ const DEFAULT_JOB_PRIO: i32 = 0;
 
 /// Maps `CreateThread` handle -> real RAGE 9 thread entry RVA (when started
 /// via the title's trampoline at `title+0x2215ea0`) so `SetThreadPriority`
-/// can fix console-vs-PC priority inversions when `LARP_ENTRY_PRIO=1`.
+/// can fix console-vs-PC priority inversions when `LARP_ENTRY_PRIO` is on (default `1`).
 static THREAD_ENTRY_RVA: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
 
 fn parse_entry_prio_enabled(raw: Option<&str>) -> bool {
-    raw.map(str::trim)
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    raw.map(str::trim).is_none_or(|v| {
+        !matches!(
+            v.to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
 }
 
 /// Whether entry-aware `SetThreadPriority` routing is enabled (`LARP_ENTRY_PRIO`,
-/// default OFF `0` when unset; `1`/`on`/`true` enables).
+/// default ON `1` when unset; `0`/`off`/`false`/`no` disables).
 pub(crate) fn entry_prio_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_entry_prio_enabled(std::env::var("LARP_ENTRY_PRIO").ok().as_deref()))
@@ -970,22 +974,24 @@ mod tests {
     }
 
     #[test]
-    fn entry_prio_flag_defaults_off_and_accepts_truthy_values() {
-        assert!(!parse_entry_prio_enabled(None));
-        assert!(!parse_entry_prio_enabled(Some("")));
-        assert!(!parse_entry_prio_enabled(Some("0")));
-        assert!(!parse_entry_prio_enabled(Some("off")));
-        assert!(!parse_entry_prio_enabled(Some("false")));
-        assert!(!parse_entry_prio_enabled(Some("invalid")));
-        if std::env::var_os("LARP_ENTRY_PRIO").is_none() {
-            assert!(!entry_prio_enabled());
-        }
-
+    fn entry_prio_flag_defaults_on_and_honors_off_values() {
+        assert!(parse_entry_prio_enabled(None));
+        assert!(parse_entry_prio_enabled(Some("")));
         assert!(parse_entry_prio_enabled(Some("1")));
         assert!(parse_entry_prio_enabled(Some("on")));
         assert!(parse_entry_prio_enabled(Some("true")));
         assert!(parse_entry_prio_enabled(Some(" ON ")));
         assert!(parse_entry_prio_enabled(Some("TRUE")));
+        if std::env::var_os("LARP_ENTRY_PRIO").is_none() {
+            assert!(entry_prio_enabled());
+        }
+
+        assert!(!parse_entry_prio_enabled(Some("0")));
+        assert!(!parse_entry_prio_enabled(Some(" 0 ")));
+        assert!(!parse_entry_prio_enabled(Some("off")));
+        assert!(!parse_entry_prio_enabled(Some("OFF")));
+        assert!(!parse_entry_prio_enabled(Some("false")));
+        assert!(!parse_entry_prio_enabled(Some("no")));
     }
 
     #[test]
