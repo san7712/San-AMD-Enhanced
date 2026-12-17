@@ -7102,6 +7102,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
+    let _watchdog = crate::pipeline::watchdog_wait();
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
@@ -16072,6 +16073,7 @@ impl Host {
                 && whole
                 && over.is_empty()
                 && !crate::overlay::shown()
+                && !crate::xefg::presents()
                 && self.present_copy_shown(shown, &back)
             {
                 {
@@ -16159,9 +16161,11 @@ impl Host {
             // XeSS frame generation: the frame's inputs, with the picture before the interface planes as the HUD-less
             // one (same size as the back buffer only when copied whole; else generation pauses for the frame).
             if whole {
-                crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]);
+                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                    copy.hold(Box::new(inputs));
+                }
             } else {
-                crate::xefg::tag(list, texture, D3D12_RESOURCE_STATES(0x40 | 0x80), [own.0, own.1]);
+                crate::xefg::pause();
             }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.

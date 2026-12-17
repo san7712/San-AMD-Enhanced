@@ -1079,6 +1079,14 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
+pub use make::WatchdogWaitGuard;
+
+/// Marks the current scope as a long blocking wait so the title's 30 s watchdog
+/// heartbeat stays fed until the returned guard drops ([`make::watchdog_wait`]).
+pub fn watchdog_wait() -> WatchdogWaitGuard {
+    make::watchdog_wait()
+}
+
 /// Whether the title is kept at its menu while its pipelines are made
 /// (`make::holding_input`).
 pub fn holding_input() -> bool {

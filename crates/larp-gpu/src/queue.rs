@@ -353,6 +353,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 }
 
 fn drain_held(all: bool) {
+    let _watchdog = crate::pipeline::watchdog_wait();
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;

@@ -937,6 +937,24 @@ fn feeds_always() -> bool {
 
 /// Title threads waiting in [`wait_for`] now.
 static IN_WAIT: AtomicU64 = AtomicU64::new(0);
+/// Threads blocked in long host/driver/DirectStorage waits ([`watchdog_wait`]).
+static HOST_WAIT: AtomicU64 = AtomicU64::new(0);
+
+/// Keeps the title's 30 s watchdog heartbeat fed while a thread is in a long
+/// blocking wait (pipeline drain, queue settle, list translation, DirectStorage).
+pub struct WatchdogWaitGuard;
+
+impl Drop for WatchdogWaitGuard {
+    fn drop(&mut self) {
+        HOST_WAIT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Marks the current scope as a long blocking wait for the title's 30 s watchdog.
+pub(crate) fn watchdog_wait() -> WatchdogWaitGuard {
+    HOST_WAIT.fetch_add(1, Ordering::Relaxed);
+    WatchdogWaitGuard
+}
 
 /// A stretch of time in which title threads waited for pipelines
 /// ([`wait_for`]), from the first wait to the last one's end with less
@@ -1150,6 +1168,7 @@ fn feeder() {
                 if at != 0
                     && (queue_feeds()
                         || IN_WAIT.load(Ordering::Relaxed) != 0
+                        || HOST_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
                         || feeds_always())
                 {
@@ -2982,5 +3001,15 @@ mod tests {
             assert_eq!(made + waiting, initial_of);
         }
         assert_eq!(done - batch_from, 8_000);
+    }
+
+    #[test]
+    fn watchdog_wait_tracks_active_blocking_waits() {
+        let baseline = HOST_WAIT.load(Ordering::Relaxed);
+        {
+            let _guard = watchdog_wait();
+            assert_eq!(HOST_WAIT.load(Ordering::Relaxed), baseline + 1);
+        }
+        assert_eq!(HOST_WAIT.load(Ordering::Relaxed), baseline);
     }
 }

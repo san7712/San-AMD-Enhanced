@@ -472,13 +472,19 @@ impl Recording {
     /// has taken it.
     fn wait(self: &Arc<Self>, whole: bool) {
         let target = self.handed.load(Acquire);
-        loop {
-            let finished = if whole {
+        let is_done = || {
+            if whole {
                 self.done()
             } else {
                 self.translated.load(Acquire) >= target
-            };
-            if finished {
+            }
+        };
+        if is_done() {
+            return;
+        }
+        let _watchdog = crate::pipeline::watchdog_wait();
+        loop {
+            if is_done() {
                 return;
             }
             if self.claim() {
@@ -486,12 +492,7 @@ impl Recording {
                 continue;
             }
             let inner = held(&self.inner);
-            let finished = if whole {
-                self.done()
-            } else {
-                self.translated.load(Acquire) >= target
-            };
-            if finished {
+            if is_done() {
                 return;
             }
             self.waiters.fetch_add(1, AcqRel);
@@ -852,6 +853,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     if !pending.is_empty() {
+        let _watchdog = crate::pipeline::watchdog_wait();
         let _drain_boost = DrainPriorityGuard::enter();
         let mut first_claimed: Option<Arc<Recording>> = None;
         {

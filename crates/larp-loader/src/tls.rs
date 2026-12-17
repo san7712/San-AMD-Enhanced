@@ -41,6 +41,17 @@ pub fn title_tls_index() -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
+fn tls_elide_enabled_for(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+fn tls_elide_enabled() -> bool {
+    tls_elide_enabled_for(std::env::var("LARP_TLS_ELIDE").ok().as_deref())
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -61,10 +72,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     }
     let thunks = thunks(near(base, info.size_of_image as usize)?, index)?;
     let tls_idx_rva = (index_at as usize).wrapping_sub(base);
-    let elide_on = !matches!(
-        std::env::var("LARP_TLS_ELIDE").ok().as_deref().map(str::trim),
-        Some("0" | "false" | "off" | "no")
-    );
+    let elide_on = tls_elide_enabled();
     let keep_idx_on = !matches!(
         std::env::var("LARP_TLS_KEEP_INDEX").ok().as_deref().map(str::trim),
         Some("0" | "false" | "off" | "no")
@@ -1598,5 +1606,20 @@ mod tests {
         assert_eq!(rewrites[0].off, f2_scaled_off);
         assert_eq!(rewrites[0].base_reg, 1); // rcx
         assert_eq!(rewrites[0].dst_reg, 0);  // rax
+    }
+
+    #[test]
+    fn tls_elide_defaults_off_and_honors_explicit_opt_in() {
+        assert!(!tls_elide_enabled_for(None));
+        assert!(!tls_elide_enabled_for(Some("")));
+        assert!(!tls_elide_enabled_for(Some("0")));
+        assert!(!tls_elide_enabled_for(Some("false")));
+        assert!(!tls_elide_enabled_for(Some("off")));
+        assert!(!tls_elide_enabled_for(Some("no")));
+        assert!(tls_elide_enabled_for(Some("1")));
+        assert!(tls_elide_enabled_for(Some(" 1 ")));
+        assert!(tls_elide_enabled_for(Some("true")));
+        assert!(tls_elide_enabled_for(Some("on")));
+        assert!(tls_elide_enabled_for(Some(" YES ")));
     }
 }
