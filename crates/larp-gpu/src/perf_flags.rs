@@ -275,6 +275,26 @@ pub(crate) fn memory_look_aside() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_pieces_size_index() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_PIECES_SIZE_INDEX",
+        "O(log N) best-fit size index for pieces free-list",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_stage_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_STAGE_FAST",
+        "stage_lists scratch reuse, 64 KiB Built keep cap, and standing-table fast path",
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpillTrimMode {
     Auto,

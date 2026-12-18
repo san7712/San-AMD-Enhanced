@@ -110,7 +110,7 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
@@ -243,13 +243,96 @@ impl Piece {
     }
 }
 
+/// Free unit runs of a large buffer, indexed both by starting unit
+/// (`free`: `first -> len`) for O(log N) neighbor coalescing and by
+/// `(len, first)` (`free_by_size`) for O(log N) best-fit allocation.
+/// Both maps are maintained in strict 1-to-1 lockstep.
+struct FreeList {
+    free: BTreeMap<u32, u32>,
+    free_by_size: BTreeSet<(u32, u32)>,
+}
+
+impl FreeList {
+    fn new(units: u32) -> Self {
+        let mut free = BTreeMap::new();
+        let mut free_by_size = BTreeSet::new();
+        if units > 0 {
+            free.insert(0, units);
+            free_by_size.insert((units, 0));
+        }
+        Self { free, free_by_size }
+    }
+
+    /// `n` units from a free run that has them.
+    fn take_units(&mut self, n: u32) -> Option<u32> {
+        self.take_units_mode(n, crate::perf_flags::opt_pieces_size_index())
+    }
+
+    /// Takes `n` units using either the O(log N) best-fit size index (`indexed = true`)
+    /// or the legacy O(N) first-fit scan (`indexed = false`).
+    fn take_units_mode(&mut self, n: u32, indexed: bool) -> Option<u32> {
+        if n == 0 {
+            return None;
+        }
+        let (first, len) = if indexed {
+            let &(len, first) = self.free_by_size.range((n, 0)..).next()?;
+            (first, len)
+        } else {
+            let (&first, &len) = self.free.iter().find(|&(_, &len)| len >= n)?;
+            (first, len)
+        };
+        let removed_map = self.free.remove(&first);
+        let removed_set = self.free_by_size.remove(&(len, first));
+        debug_assert_eq!(removed_map, Some(len));
+        debug_assert!(removed_set);
+        if len > n {
+            let rem_first = first + n;
+            let rem_len = len - n;
+            let prev = self.free.insert(rem_first, rem_len);
+            let inserted = self.free_by_size.insert((rem_len, rem_first));
+            debug_assert!(prev.is_none());
+            debug_assert!(inserted);
+        }
+        Some(first)
+    }
+
+    /// Units `[first, first + n)` free again, joined with their neighbours.
+    fn give(&mut self, mut first: u32, mut n: u32) {
+        if n == 0 {
+            return;
+        }
+        if let Some((&a, &len)) = self.free.range(..first).next_back()
+            && a + len == first
+        {
+            let removed_map = self.free.remove(&a);
+            let removed_set = self.free_by_size.remove(&(len, a));
+            debug_assert_eq!(removed_map, Some(len));
+            debug_assert!(removed_set);
+            first = a;
+            n += len;
+        }
+        let right = first + n;
+        if let Some(&len) = self.free.get(&right) {
+            let removed_map = self.free.remove(&right);
+            let removed_set = self.free_by_size.remove(&(len, right));
+            debug_assert_eq!(removed_map, Some(len));
+            debug_assert!(removed_set);
+            n += len;
+        }
+        let prev = self.free.insert(first, n);
+        let inserted = self.free_by_size.insert((n, first));
+        debug_assert!(prev.is_none());
+        debug_assert!(inserted);
+    }
+}
+
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    free: Option<FreeList>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -359,7 +442,7 @@ impl State {
             match rest {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     if let Some(span) = span {
                         dropped.push(SettledDrop::Span(span));
@@ -455,7 +538,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(|| FreeList::new(UNITS));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -480,7 +563,7 @@ impl State {
         let mut found = None;
         for (&slot, b) in &mut self.buffers {
             let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
+            if let Some(first) = free.take_units(n) {
                 found = Some((slot, first));
                 break;
             }
@@ -490,7 +573,7 @@ impl State {
             None => {
                 let slot = self.new_buffer(1, LARGE, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
+                (slot, free.take_units(n)?)
             }
         };
         let offset = u64::from(first) * UNIT;
@@ -500,7 +583,7 @@ impl State {
                 Some(span) => Some(span),
                 None => {
                     if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     add(NO_BUFFER, 1);
                     return None;
@@ -629,32 +712,6 @@ fn upload(len: u64) -> Option<Cut> {
     drop(g);
     drop(spare);
     Some(cut)
-}
-
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
-    }
-    Some(first)
-}
-
-/// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
-    {
-        free.remove(&a);
-        first = a;
-        n += len;
-    }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
-    }
-    free.insert(first, n);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -1618,5 +1675,186 @@ mod tests {
         cancel.join().unwrap();
         release_room(state(), 37);
         assert_eq!(state().as_ref().unwrap().bytes, 0);
+    }
+
+    fn assert_free_list_consistent(fl: &FreeList, expected_total: u32) {
+        assert_eq!(
+            fl.free.len(),
+            fl.free_by_size.len(),
+            "free and free_by_size length mismatch"
+        );
+        let mut total = 0u32;
+        let mut prev_end: Option<u32> = None;
+        for (&first, &len) in &fl.free {
+            assert!(len > 0, "zero-length run at {first}");
+            assert!(
+                fl.free_by_size.contains(&(len, first)),
+                "missing ({len}, {first}) in free_by_size"
+            );
+            if let Some(end) = prev_end {
+                assert!(
+                    end < first,
+                    "runs overlap or were not coalesced: prev_end={end}, next_first={first}"
+                );
+            }
+            prev_end = Some(first + len);
+            total += len;
+        }
+        assert_eq!(total, expected_total, "free unit total mismatch");
+    }
+
+    #[test]
+    fn free_list_exact_fit_and_split() {
+        for indexed in [true, false] {
+            let mut fl = FreeList::new(100);
+            assert_free_list_consistent(&fl, 100);
+
+            // Split initial run.
+            assert_eq!(fl.take_units_mode(30, indexed), Some(0));
+            assert_free_list_consistent(&fl, 70);
+            assert_eq!(fl.free.get(&30), Some(&70));
+
+            // Carve more to create multiple free runs of sizes 10 (at 0) and 40 (at 60).
+            assert_eq!(fl.take_units_mode(30, indexed), Some(30));
+            fl.give(0, 10);
+            assert_free_list_consistent(&fl, 50);
+
+            if indexed {
+                // Best-fit: request 10 should pick exact-fit run at 0 instead of splitting 40 at 60.
+                assert_eq!(fl.take_units_mode(10, true), Some(0));
+                assert_free_list_consistent(&fl, 40);
+                assert!(!fl.free.contains_key(&0));
+
+                // Tie-breaking by lowest `first`: create two runs of size 10 at 15 and 60.
+                fl.give(15, 10);
+                assert_eq!(fl.take_units_mode(40, true), Some(60));
+                fl.give(60, 10);
+                assert_free_list_consistent(&fl, 20);
+                assert_eq!(fl.take_units_mode(10, true), Some(15));
+                assert_free_list_consistent(&fl, 10);
+                assert_eq!(fl.take_units_mode(10, true), Some(60));
+                assert_free_list_consistent(&fl, 0);
+            } else {
+                // Exact fit at 0 in linear mode too.
+                assert_eq!(fl.take_units_mode(10, false), Some(0));
+                assert_free_list_consistent(&fl, 40);
+                assert_eq!(fl.take_units_mode(40, false), Some(60));
+                assert_free_list_consistent(&fl, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn free_list_coalesce_left_right_both() {
+        let mut fl = FreeList::new(100);
+        // Allocate four adjacent chunks: [0..20), [20..50), [50..75), [75..100).
+        let a = fl.take_units_mode(20, true).unwrap();
+        let b = fl.take_units_mode(30, true).unwrap();
+        let c = fl.take_units_mode(25, true).unwrap();
+        let d = fl.take_units_mode(25, true).unwrap();
+        assert_eq!((a, b, c, d), (0, 20, 50, 75));
+        assert_free_list_consistent(&fl, 0);
+
+        // Free [0..20) and [50..75) so [20..50) has both left and right free neighbors.
+        fl.give(0, 20);
+        assert_free_list_consistent(&fl, 20);
+        fl.give(50, 25);
+        assert_free_list_consistent(&fl, 45);
+        assert_eq!(fl.free.len(), 2);
+
+        // Freeing [20..50) coalesces with both left ([0..20)) and right ([50..75)).
+        fl.give(20, 30);
+        assert_free_list_consistent(&fl, 75);
+        assert_eq!(fl.free.len(), 1);
+        assert_eq!(fl.free.get(&0), Some(&75));
+
+        // Left-only coalesce with [75..100).
+        fl.give(75, 25);
+        assert_free_list_consistent(&fl, 100);
+        assert_eq!(fl.free.len(), 1);
+        assert_eq!(fl.free.get(&0), Some(&100));
+
+        // Right-only coalesce: split [0..20) and [20..100), free [20..100) then [0..20).
+        let x = fl.take_units_mode(20, true).unwrap();
+        let y = fl.take_units_mode(80, true).unwrap();
+        assert_eq!((x, y), (0, 20));
+        fl.give(20, 80);
+        assert_free_list_consistent(&fl, 80);
+        fl.give(0, 20);
+        assert_free_list_consistent(&fl, 100);
+        assert_eq!(fl.free.get(&0), Some(&100));
+    }
+
+    #[test]
+    fn free_list_none_when_no_run_fits() {
+        for indexed in [true, false] {
+            let mut fl = FreeList::new(64);
+            assert_eq!(fl.take_units_mode(40, indexed), Some(0));
+            assert_eq!(fl.take_units_mode(24, indexed), Some(40));
+            // Fragmented: two free runs of 12 and 8.
+            fl.give(0, 12);
+            fl.give(40, 8);
+            assert_free_list_consistent(&fl, 20);
+
+            let before_free = fl.free.clone();
+            let before_size = fl.free_by_size.clone();
+            assert_eq!(fl.take_units_mode(13, indexed), None);
+            assert_eq!(fl.free, before_free);
+            assert_eq!(fl.free_by_size, before_size);
+            assert_free_list_consistent(&fl, 20);
+        }
+    }
+
+    #[test]
+    fn free_list_randomized_stress() {
+        const CAP: u32 = 4096;
+        for indexed in [true, false] {
+            let mut fl = FreeList::new(CAP);
+            let mut live: Vec<(u32, u32)> = Vec::new();
+            let mut live_units = 0u32;
+            let mut rng = 0x9e37_79b9_7f4a_7c15u64 ^ u64::from(indexed);
+            let mut next = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+
+            for _ in 0..5000 {
+                let do_alloc = live.is_empty() || (next() % 100) < 55;
+                if do_alloc {
+                    let want = ((next() % 128) + 1) as u32;
+                    if let Some(first) = fl.take_units_mode(want, indexed) {
+                        assert!(first + want <= CAP);
+                        for &(lf, ln) in &live {
+                            assert!(
+                                first + want <= lf || lf + ln <= first,
+                                "allocated [{first}, {}) overlaps live [{lf}, {})",
+                                first + want,
+                                lf + ln
+                            );
+                        }
+                        live.push((first, want));
+                        live_units += want;
+                    }
+                } else {
+                    let idx = (next() as usize) % live.len();
+                    let (first, len) = live.swap_remove(idx);
+                    live_units -= len;
+                    fl.give(first, len);
+                }
+                assert_free_list_consistent(&fl, CAP - live_units);
+            }
+
+            while let Some((first, len)) = live.pop() {
+                live_units -= len;
+                fl.give(first, len);
+                assert_free_list_consistent(&fl, CAP - live_units);
+            }
+            assert_eq!(fl.free.len(), 1);
+            assert_eq!(fl.free.get(&0), Some(&CAP));
+            assert_eq!(fl.free_by_size.len(), 1);
+            assert!(fl.free_by_size.contains(&(CAP, 0)));
+        }
     }
 }
