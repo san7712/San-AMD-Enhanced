@@ -2,7 +2,7 @@
 
 **San AMD-Enhanced** is an AMD Radeon–focused Direct3D 12 runtime build and native Windows launcher (`SanLauncher.exe`) designed for high-stability, low-overhead gameplay on Windows 10/11 x64.
 
-> **Experimental Release Channel:** `v1.5.1-rc1` (**Experimental Release Candidate**)
+> **Stable Release:** `v1.5.2`
 > - **Primary Verified Hardware:** **AMD RDNA 4 (Radeon RX 9000 Series, Windows 11)**
 > - **Supported (Gated):** **AMD RDNA 3 (Radeon RX 7000 Series)** with automatic OS/hardware feature gating
 > - **Untested & Experimental:** **AMD RDNA 2 (Radeon RX 6000 Series)** — community testers and diagnostic logs are welcome
@@ -60,7 +60,7 @@
 ## `SanLauncher.exe` Usage Guide
 
 ### 1. First-Time Setup
-1. Download **`San-AMD-Enhanced-1.5.1-rc1-Setup.exe`** *(one-click installer)* or **`San-AMD-Enhanced-1.5.1-rc1-Portable.zip`** from [Releases](https://github.com/san7712/San-AMD-Enhanced/releases).
+1. Download **`San-AMD-Enhanced-1.5.2-Setup.exe`** *(one-click installer)* or **`San-AMD-Enhanced-1.5.2-Portable.zip`** from [Releases](https://github.com/san7712/San-AMD-Enhanced/releases).
 2. Open **`SanLauncher.exe`** and go to the **`Setup`** menu to select your unpacked game folder.
 3. Verify runtime dependencies in the built-in **`bin\fsr` DLL Manager** (note: **built-in FidelityFX CAS works directly inside the runtime and needs no external DLL**).
 4. Click **`Apply Recommended`** to configure optimal defaults for your detected Radeon GPU and VRAM capacity.

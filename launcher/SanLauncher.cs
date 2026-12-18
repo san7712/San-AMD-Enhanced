@@ -26,8 +26,8 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("San AMD-Enhanced Launcher")]
 [assembly: System.Reflection.AssemblyProduct("San AMD-Enhanced")]
-[assembly: System.Reflection.AssemblyVersion("1.5.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.2.0")]
 
 public sealed class F10Option
 {
@@ -190,7 +190,7 @@ public class SanLauncherWindow : Window
                (physGb <= LowRamPagefileTriggerGb && pagefileGb < MinRecommendedPagefileGb);
     }
 
-    private const string DefaultAppVersion = "1.5.1";
+    private const string DefaultAppVersion = "1.5.2";
 
     private readonly string baseDir;
     private readonly string cfgPath;
@@ -8172,7 +8172,7 @@ public class SanLauncherWindow : Window
             "$deadline = (Get-Date).AddSeconds(30)",
             "while ((Get-Process -Id $parentPid -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) { Start-Sleep -Milliseconds 250 }",
             "Start-Sleep -Milliseconds 300",
-            "foreach ($dir in @('bin', 'shaders', 'locales')) {",
+            "foreach ($dir in @('bin', 'shaders', 'locales', 'mods')) {",
             "  $s = Join-Path $src $dir",
             "  if (Test-Path -LiteralPath $s) {",
             "    $d = Join-Path $dst $dir",
@@ -8181,9 +8181,22 @@ public class SanLauncherWindow : Window
             "    Get-ChildItem -LiteralPath $s -Recurse -File | ForEach-Object {",
             "      $rel = $_.FullName.Substring($sPrefix.Length)",
             "      $destFile = Join-Path $d $rel",
-            "      $destParent = Split-Path -Parent $destFile",
-            "      if (-not (Test-Path -LiteralPath $destParent)) { New-Item -ItemType Directory -Force -Path $destParent | Out-Null }",
-            "      Copy-WithRetry -From $_.FullName -To $destFile | Out-Null",
+            "      $skip = $false",
+            "      if ($dir -ieq 'bin' -and ($rel -ieq 'vise.ini' -or $rel -ieq 'plugins\\vise-menu-settings.json') -and (Test-Path -LiteralPath $destFile)) { $skip = $true }",
+            "      if ($dir -ieq 'mods' -and ($_.Extension -in @('.ini', '.json', '.cfg')) -and (Test-Path -LiteralPath $destFile)) { $skip = $true }",
+            "      if (-not $skip) {",
+            "        if ($dir -ieq 'bin' -and $rel -ieq 'xinput1_4.dll.disabled') {",
+            "          $activeVise = Join-Path $d 'xinput1_4.dll'",
+            "          if (Test-Path -LiteralPath $activeVise) { $destFile = $activeVise }",
+            "        }",
+            "        if ($dir -ieq 'mods' -and $rel -ieq 'vi_radio.asi.disabled') {",
+            "          $activeRadio = Join-Path $d 'vi_radio.asi'",
+            "          if (Test-Path -LiteralPath $activeRadio) { $destFile = $activeRadio }",
+            "        }",
+            "        $destParent = Split-Path -Parent $destFile",
+            "        if (-not (Test-Path -LiteralPath $destParent)) { New-Item -ItemType Directory -Force -Path $destParent | Out-Null }",
+            "        Copy-WithRetry -From $_.FullName -To $destFile | Out-Null",
+            "      }",
             "    }",
             "  }",
             "}",
@@ -8964,6 +8977,10 @@ public class SanLauncherWindow : Window
                 if (!File.Exists(xinputActive) && File.Exists(xinputDisabled))
                 {
                     File.Move(xinputDisabled, xinputActive);
+                }
+                else if (File.Exists(xinputActive) && File.Exists(xinputDisabled))
+                {
+                    File.Delete(xinputDisabled);
                 }
                 string mnkActive = System.IO.Path.Combine(pluginsDir, "vise-mnk.asi");
                 if (File.Exists(mnkActive))
