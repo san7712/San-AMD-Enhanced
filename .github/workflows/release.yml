@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version without leading v (e.g. 1.4.1)'
+        description: 'Release version without leading v (e.g. 1.5.2)'
         required: true
-        default: '1.4.1'
+        default: '1.5.2'
   workflow_call:
     inputs:
       release_tag:
@@ -127,6 +127,9 @@ jobs:
           if (Test-Path "locales") {
             New-Item -ItemType Directory -Force -Path "$stage\locales" | Out-Null
             Copy-Item "locales\*" "$stage\locales\" -Recurse -Force
+          }
+          if (Test-Path "launcher\vise") {
+            Copy-Item "launcher\vise\*" "$stage\bin\" -Recurse -Force
           }
           if (Test-Path "launcher\mods") {
             New-Item -ItemType Directory -Force -Path "$stage\mods" | Out-Null
@@ -251,7 +254,13 @@ jobs:
             "stage\bin\D3D12\d3d12SDKLayers.dll",
             "stage\bin\fsr\amd_fidelityfx_loader_dx12.dll",
             "stage\bin\fsr\amd_fidelityfx_upscaler_dx12.dll",
-            "stage\bin\fsr\amd_fidelityfx_framegeneration_dx12.dll"
+            "stage\bin\fsr\amd_fidelityfx_framegeneration_dx12.dll",
+            "stage\bin\xinput1_4.dll.disabled",
+            "stage\bin\vise_core.dll",
+            "stage\bin\ViceHook.dll",
+            "stage\bin\vise.ini",
+            "stage\bin\plugins\vise-menu.asi",
+            "stage\mods\vi_radio.asi.disabled"
           )
           foreach ($req in $required) {
             if (-not (Test-Path $req)) { throw "Staged file missing: $req" }

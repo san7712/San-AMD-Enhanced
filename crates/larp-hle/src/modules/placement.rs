@@ -530,6 +530,167 @@ fn report() {
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
+const TRAMPOLINE_RVA: usize = 0x221_5ea0;
+const SUBRENDER_RVA: usize = 0x43c_4140;
+const RENDER_WRAPPER_RVA: usize = 0x23c_efb0;
+const RENDER_RVA: usize = 0x23c_efe0;
+const WORKER_RVA: usize = 0x221_c1f0;
+const DEFAULT_AUDIO_PRIO: i32 = 0;
+const DEFAULT_JOB_PRIO: i32 = 0;
+
+/// Maps `CreateThread` handle -> real RAGE 9 thread entry RVA (when started
+/// via the title's trampoline at `title+0x2215ea0`) so `SetThreadPriority`
+/// can fix console-vs-PC priority inversions when `LARP_ENTRY_PRIO` is on (default `1`).
+static THREAD_ENTRY_RVA: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
+
+fn parse_entry_prio_enabled(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_none_or(|v| {
+        !matches!(
+            v.to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// Whether entry-aware `SetThreadPriority` routing is enabled (`LARP_ENTRY_PRIO`,
+/// default ON `1` when unset; `0`/`off`/`false`/`no` disables).
+pub(crate) fn entry_prio_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_entry_prio_enabled(std::env::var("LARP_ENTRY_PRIO").ok().as_deref()))
+}
+
+fn parse_clamped_prio(raw: Option<&str>, default: i32, min: i32, max: i32) -> i32 {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(default)
+        .clamp(min, max)
+}
+
+fn audio_prio() -> i32 {
+    static PRIO: OnceLock<i32> = OnceLock::new();
+    *PRIO.get_or_init(|| {
+        parse_clamped_prio(
+            std::env::var("LARP_AUDIO_PRIO").ok().as_deref(),
+            DEFAULT_AUDIO_PRIO,
+            -2,
+            15,
+        )
+    })
+}
+
+fn job_prio() -> i32 {
+    static PRIO: OnceLock<i32> = OnceLock::new();
+    *PRIO.get_or_init(|| {
+        parse_clamped_prio(
+            std::env::var("LARP_JOB_PRIO").ok().as_deref(),
+            DEFAULT_JOB_PRIO,
+            -2,
+            2,
+        )
+    })
+}
+
+fn extract_trampoline_entry_rva(
+    base: usize,
+    start: usize,
+    parameter: *const c_void,
+) -> Option<usize> {
+    if base == 0 || start.checked_sub(base) != Some(TRAMPOLINE_RVA) {
+        return None;
+    }
+    if parameter.is_null() || (parameter as usize) < 0x1_0000 {
+        return None;
+    }
+    // SAFETY: `start` is the title's thread-start trampoline at `title+0x2215ea0`,
+    // whose parameter points to `[real_fn, real_arg, handle]`.
+    let real_fn = unsafe { (parameter as *const usize).read_unaligned() };
+    real_fn.checked_sub(base).filter(|&rva| rva > 0)
+}
+
+fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mut c_void) {
+    if thread.is_null() || start.is_null() || parameter.is_null() {
+        return;
+    }
+    let Some(base) = crate::runtime::main_image() else {
+        return;
+    };
+    let Some(rva) = extract_trampoline_entry_rva(base, start as usize, parameter.cast_const())
+    else {
+        return;
+    };
+    let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(std::collections::HashMap::new)
+        .insert(thread as usize, rva);
+}
+
+fn classify_priority_for_rva(rva: Option<usize>, priority: i32, audio: i32, job: i32) -> i32 {
+    let Some(rva) = rva else {
+        return priority;
+    };
+    match rva {
+        // Subrender recording workers (0 -> +2 HIGHEST)
+        SUBRENDER_RVA if priority < 2 => 2,
+        // Render thread (+1 -> +2 HIGHEST); `0x23cefb0` tail-calls `0x23cefe0`.
+        RENDER_WRAPPER_RVA | RENDER_RVA if priority < 2 => 2,
+        // Audio mix worker (TIME_CRITICAL +15 -> `LARP_AUDIO_PRIO`, default 0)
+        WORKER_RVA if priority == 15 => audio.clamp(-2, 15),
+        // SysDependency job workers (+2 -> `LARP_JOB_PRIO`, default 0)
+        WORKER_RVA if priority == 2 => job.clamp(-2, 2),
+        _ => priority,
+    }
+}
+
+/// Adjusts console thread priorities that cause priority inversions on PCs when
+/// `LARP_ENTRY_PRIO=1`: boosts `Subrender` (`0x43c4140`) and `Render`
+/// (`0x23cefb0` / `0x23cefe0`) to `+2`, and lowers `0x221c1f0` Audio Mix (`+15`
+/// -> `LARP_AUDIO_PRIO`) and `SysDependency` (`+2` -> `LARP_JOB_PRIO`).
+pub(crate) fn classify_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
+    let audio = audio_prio();
+    let job = job_prio();
+    static ACTIVATED: std::sync::Once = std::sync::Once::new();
+    ACTIVATED.call_once(|| {
+        tracing::info!(
+            audio_prio = audio,
+            job_prio = job,
+            "SetThreadPriority: entry-aware priority routing active (LARP_ENTRY_PRIO=1, LARP_AUDIO_PRIO={audio}, LARP_JOB_PRIO={job})"
+        );
+    });
+    let rva = THREAD_ENTRY_RVA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&(thread as usize)).copied());
+    let given = classify_priority_for_rva(rva, priority, audio, job);
+    if let Some(rva) = rva
+        && given != priority
+    {
+        tracing::info!(
+            entry = format_args!("title+{rva:#x}"),
+            from = priority,
+            to = given,
+            "thread priority adjusted for PC scheduling"
+        );
+    }
+    given
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_thread_entry(thread: *mut c_void, rva: Option<usize>) {
+    let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
+    match rva {
+        Some(rva) => {
+            map.get_or_insert_with(std::collections::HashMap::new)
+                .insert(thread as usize, rva);
+        }
+        None => {
+            if let Some(m) = map.as_mut() {
+                m.remove(&(thread as usize));
+            }
+        }
+    }
+}
+
 /// A title image's new thread, bound where the title's threads run (the
 /// module's text) before it runs: created suspended, bound, then let go
 /// unless the title asked for it suspended.
@@ -542,6 +703,8 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let orig_start = start;
+    let orig_parameter = parameter;
     let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
         // SAFETY: the title passes a thread start routine.
         let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
@@ -560,11 +723,18 @@ pub extern "system" fn CreateThread(
         thread
     };
     if bound_to().is_none() {
-        return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+        let thread = free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+        if entry_prio_enabled() {
+            record_thread_entry(thread, orig_start, orig_parameter);
+        }
+        return thread;
     }
     let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
     if thread.is_null() {
         return thread;
+    }
+    if entry_prio_enabled() {
+        record_thread_entry(thread, orig_start, orig_parameter);
     }
     bind(thread, Side::Title);
     if flags & CREATE_SUSPENDED == 0 {
@@ -801,5 +971,110 @@ mod tests {
             assert_eq!(seen[0] & FTZ_DAZ, FTZ_DAZ, "mxcsr {:#x}", seen[0]);
         }
         host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
+    }
+
+    #[test]
+    fn entry_prio_flag_defaults_on_and_honors_off_values() {
+        assert!(parse_entry_prio_enabled(None));
+        assert!(parse_entry_prio_enabled(Some("")));
+        assert!(parse_entry_prio_enabled(Some("1")));
+        assert!(parse_entry_prio_enabled(Some("on")));
+        assert!(parse_entry_prio_enabled(Some("true")));
+        assert!(parse_entry_prio_enabled(Some(" ON ")));
+        assert!(parse_entry_prio_enabled(Some("TRUE")));
+        if std::env::var_os("LARP_ENTRY_PRIO").is_none() {
+            assert!(entry_prio_enabled());
+        }
+
+        assert!(!parse_entry_prio_enabled(Some("0")));
+        assert!(!parse_entry_prio_enabled(Some(" 0 ")));
+        assert!(!parse_entry_prio_enabled(Some("off")));
+        assert!(!parse_entry_prio_enabled(Some("OFF")));
+        assert!(!parse_entry_prio_enabled(Some("false")));
+        assert!(!parse_entry_prio_enabled(Some("no")));
+    }
+
+    #[test]
+    fn entry_prio_classifier_maps_known_threads_and_falls_back() {
+        // Subrender (`0x43c4140`) boosts `< 2 -> 2`.
+        assert_eq!(classify_priority_for_rva(Some(SUBRENDER_RVA), 0, 0, 0), 2);
+        assert_eq!(classify_priority_for_rva(Some(SUBRENDER_RVA), 1, 0, 0), 2);
+        assert_eq!(classify_priority_for_rva(Some(SUBRENDER_RVA), 2, 0, 0), 2);
+        assert_eq!(classify_priority_for_rva(Some(SUBRENDER_RVA), 15, 0, 0), 15);
+
+        // Render (`0x23cefb0` / `0x23cefe0`) boosts `< 2 -> 2`.
+        assert_eq!(classify_priority_for_rva(Some(RENDER_WRAPPER_RVA), 1, 0, 0), 2);
+        assert_eq!(classify_priority_for_rva(Some(RENDER_RVA), 0, 0, 0), 2);
+        assert_eq!(classify_priority_for_rva(Some(RENDER_RVA), 2, 0, 0), 2);
+
+        // Audio Mix (`0x221c1f0` +15 -> `LARP_AUDIO_PRIO`, default 0, clamped `-2..=15`).
+        assert_eq!(classify_priority_for_rva(Some(WORKER_RVA), 15, 0, 0), 0);
+        assert_eq!(classify_priority_for_rva(Some(WORKER_RVA), 15, 1, 0), 1);
+        assert_eq!(classify_priority_for_rva(Some(WORKER_RVA), 15, -5, 0), -2);
+        assert_eq!(classify_priority_for_rva(Some(WORKER_RVA), 15, 99, 0), 15);
+
+        // SysDependency (`0x221c1f0` +2 -> `LARP_JOB_PRIO`, default 0, clamped `-2..=2`).
+        assert_eq!(classify_priority_for_rva(Some(WORKER_RVA), 2, 0, 0), 0);
+        assert_eq!(classify_priority_for_rva(Some(WORKER_RVA), 2, 0, -1), -1);
+        assert_eq!(classify_priority_for_rva(Some(WORKER_RVA), 2, 0, -9), -2);
+        assert_eq!(classify_priority_for_rva(Some(WORKER_RVA), 2, 0, 99), 2);
+        assert_eq!(classify_priority_for_rva(Some(WORKER_RVA), 0, 1, 1), 0);
+
+        // Unknown thread / unknown RVA passes priority through unchanged.
+        assert_eq!(classify_priority_for_rva(None, 2, 0, 0), 2);
+        assert_eq!(classify_priority_for_rva(None, 15, 0, 0), 15);
+        assert_eq!(classify_priority_for_rva(Some(0x123_4560), 1, 0, 0), 1);
+    }
+
+    #[test]
+    fn audio_and_job_prio_env_parsing_and_clamping() {
+        assert_eq!(parse_clamped_prio(None, DEFAULT_AUDIO_PRIO, -2, 15), 0);
+        assert_eq!(parse_clamped_prio(Some(" "), DEFAULT_AUDIO_PRIO, -2, 15), 0);
+        assert_eq!(parse_clamped_prio(Some("bad"), DEFAULT_AUDIO_PRIO, -2, 15), 0);
+        assert_eq!(parse_clamped_prio(Some(" 2 "), DEFAULT_AUDIO_PRIO, -2, 15), 2);
+        assert_eq!(parse_clamped_prio(Some("-9"), DEFAULT_AUDIO_PRIO, -2, 15), -2);
+        assert_eq!(parse_clamped_prio(Some("99"), DEFAULT_AUDIO_PRIO, -2, 15), 15);
+
+        assert_eq!(parse_clamped_prio(None, DEFAULT_JOB_PRIO, -2, 2), 0);
+        assert_eq!(parse_clamped_prio(Some("-4"), DEFAULT_JOB_PRIO, -2, 2), -2);
+        assert_eq!(parse_clamped_prio(Some("7"), DEFAULT_JOB_PRIO, -2, 2), 2);
+        assert_eq!(parse_clamped_prio(Some("1"), DEFAULT_JOB_PRIO, -2, 2), 1);
+    }
+
+    #[test]
+    fn trampoline_entry_rva_guards() {
+        let base = 0x14000_0000usize;
+        let wrapper = [base + SUBRENDER_RVA, 0x1111, 0x2222];
+        assert_eq!(
+            extract_trampoline_entry_rva(base, base + TRAMPOLINE_RVA, wrapper.as_ptr().cast()),
+            Some(SUBRENDER_RVA)
+        );
+        // Non-trampoline start address is ignored.
+        assert_eq!(
+            extract_trampoline_entry_rva(base, base + 0x1000, wrapper.as_ptr().cast()),
+            None
+        );
+        // Start below base, zero base, null/low parameter, or real_fn below base are ignored.
+        assert_eq!(
+            extract_trampoline_entry_rva(base, base - 0x10, wrapper.as_ptr().cast()),
+            None
+        );
+        assert_eq!(
+            extract_trampoline_entry_rva(0, TRAMPOLINE_RVA, wrapper.as_ptr().cast()),
+            None
+        );
+        assert_eq!(
+            extract_trampoline_entry_rva(base, base + TRAMPOLINE_RVA, std::ptr::null()),
+            None
+        );
+        assert_eq!(
+            extract_trampoline_entry_rva(base, base + TRAMPOLINE_RVA, 0x1000 as *const c_void),
+            None
+        );
+        let below_base = [base - 0x1000, 0, 0];
+        assert_eq!(
+            extract_trampoline_entry_rva(base, base + TRAMPOLINE_RVA, below_base.as_ptr().cast()),
+            None
+        );
     }
 }

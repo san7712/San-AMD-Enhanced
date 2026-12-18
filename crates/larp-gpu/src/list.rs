@@ -265,6 +265,15 @@ impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
+
+    /// Wraps a layer-owned closed host list (e.g. `crate::heapahead`) as a `Detached`.
+    pub(crate) fn own(host: crate::host::HostList) -> Detached {
+        Detached {
+            host,
+            _uploads: Vec::new(),
+            _state: None,
+        }
+    }
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
@@ -332,7 +341,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list() -> Option<crate::host::HostList> {
+pub(crate) fn spare_list() -> Option<crate::host::HostList> {
     idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok()))
 }
 
@@ -976,6 +985,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     larp_tracy::title_thread_name("title: records lists");
+    recording_priority();
     let _zone = larp_tracy::zone!("list: reset");
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
@@ -3007,6 +3017,153 @@ pub(crate) fn table_reading(i: u32) -> Option<impl Sized> {
 /// Whether this thread is rewriting a global table.
 pub(crate) fn tables_rewriting() -> bool {
     thin::rewriting()
+}
+
+/// `LARP_OPT_RECORD_PRIORITY` (default ON): the title's recording threads run
+/// at `THREAD_PRIORITY_HIGHEST`. Called at every list reset, so a thread the
+/// title creates later is raised at its first reset and a thread that was
+/// raised is put back if the setting is switched off under it
+/// (`LARP_OPT_RECORD_PRIORITY=ab`): a priority a thread had is never
+/// lowered below where it was.
+///
+/// Unset or `1` (or `on`) raises them for the run; `ab` switches the setting
+/// at every frame-rate line of the log, which then says which way the frames
+/// above it ran, for an A/B measurement in one run; `0` (or `off`) leaves
+/// every thread as the title made it.
+///
+/// Off Windows this is a silent no-op: the setting is never read there
+/// ([`crate::perf_flags::opt_record_priority`] reports 0), so no thread is
+/// raised, named or logged.
+fn recording_priority() {
+    let mode = crate::perf_flags::opt_record_priority();
+    if mode == 0 {
+        return;
+    }
+    let want = record_priority_wanted(
+        mode,
+        RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    #[cfg(not(windows))]
+    let _ = want;
+    #[cfg(windows)]
+    {
+        use std::cell::Cell;
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority,
+            THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST,
+        };
+        /// Not looked at yet.
+        const UNSEEN: i32 = i32::MIN;
+        /// At `HIGHEST` or above already, or its priority unreadable: left
+        /// as it is for the run.
+        const LEFT: i32 = i32::MAX;
+        thread_local! {
+            /// `UNSEEN`, `LEFT`, or the priority the thread had when it was
+            /// raised.
+            static RAISED_FROM: Cell<i32> = const { Cell::new(UNSEEN) };
+            /// Whether this thread was named in the log yet.
+            static NAMED: Cell<bool> = const { Cell::new(false) };
+        }
+        RAISED_FROM.with(|from| {
+            let was = from.get();
+            if was == LEFT || (want == (was != UNSEEN)) {
+                return;
+            }
+            // SAFETY: the pseudo-handle of this thread.
+            unsafe {
+                let thread = GetCurrentThread();
+                if want && was == UNSEEN {
+                    // `THREAD_PRIORITY_ERROR_RETURN` is i32::MAX: left alone.
+                    let now = GetThreadPriority(thread);
+                    let raised = now < THREAD_PRIORITY_HIGHEST.0
+                        && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
+                    from.set(if raised { now } else { LEFT });
+                    // Once a thread: which threads these are, for a trace of
+                    // the scheduler beside the log.
+                    if !NAMED.with(|n| n.replace(true)) {
+                        tracing::info!(
+                            thread = GetCurrentThreadId(),
+                            priority = now,
+                            "recording threads: a thread that records the title's lists {}",
+                            if raised { "raised to HIGHEST" } else { "left as it is" },
+                        );
+                    }
+                } else if !want && was != UNSEEN && SetThreadPriority(thread, THREAD_PRIORITY(was)).is_ok()
+                {
+                    from.set(UNSEEN);
+                }
+            }
+        });
+    }
+}
+
+/// `LARP_OPT_RECORD_PRIORITY=ab`: whether the recording threads run raised
+/// until the next frame-rate line.
+static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the recording threads are to run raised now ([`recording_priority`]),
+/// for a setting `mode` ([`crate::perf_flags::opt_record_priority`]) at `ab`
+/// phase `phase`.
+fn record_priority_wanted(mode: u8, phase: bool) -> bool {
+    match mode {
+        0 => false,
+        1 => true,
+        _ => phase,
+    }
+}
+
+/// At each frame-rate line of the log: with `LARP_OPT_RECORD_PRIORITY=ab`,
+/// says how the recording threads ran over its frames and switches for the
+/// next ones (each thread follows at its next list reset). Off Windows the
+/// mode is always 0, so this never switches and never says anything.
+pub(crate) fn record_priority_line() {
+    if crate::perf_flags::record_priority_if_read() != 2 {
+        return;
+    }
+    let was = RECORD_PRIORITY_PHASE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        "recording threads (LARP_OPT_RECORD_PRIORITY=ab): {} over the frames of the line above, {} from now",
+        if was { "raised" } else { "as the title made them" },
+        if was { "as the title made them" } else { "raised" },
+    );
+}
+
+#[cfg(test)]
+mod record_priority_tests {
+    use super::record_priority_wanted;
+
+    #[test]
+    fn disabled_never_raises() {
+        assert!(!record_priority_wanted(0, false));
+        assert!(!record_priority_wanted(0, true));
+    }
+
+    #[test]
+    fn on_always_raises() {
+        assert!(record_priority_wanted(1, false));
+        assert!(record_priority_wanted(1, true));
+    }
+
+    #[test]
+    fn ab_follows_the_frame_rate_lines() {
+        assert!(!record_priority_wanted(2, false));
+        assert!(record_priority_wanted(2, true));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn inert_off_windows() {
+        assert_eq!(crate::perf_flags::opt_record_priority(), 0);
+        assert_eq!(crate::perf_flags::record_priority_if_read(), 0);
+        assert!(!record_priority_wanted(0, false));
+        assert!(!record_priority_wanted(0, true));
+        super::record_priority_line();
+        assert!(
+            super::RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed),
+            "the `ab` phase starts raised; an inert line must leave it"
+        );
+    }
 }
 
 /// Persistent table `i` is about to be written (`crate::tablefill`).

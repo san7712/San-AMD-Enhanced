@@ -44,6 +44,7 @@ mod cullfirst;
 mod ownedslab;
 mod poolheap;
 mod copyheaps;
+pub(crate) mod heapahead;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]

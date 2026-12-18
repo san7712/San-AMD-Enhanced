@@ -353,6 +353,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 }
 
 fn drain_held(all: bool) {
+    let _watchdog = crate::pipeline::watchdog_wait();
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -761,6 +762,25 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
+            if let Some(ahead) = crate::heapahead::before(lists) {
+                let mut held = lock(&queue(this).held);
+                if held.is_empty() && crate::host::late() {
+                    drop(held);
+                    host.execute_late(
+                        vec![ahead],
+                        vec![0],
+                        crate::queues::for_kind(queue(this).kind),
+                        [0; 2],
+                    );
+                } else {
+                    held.push(Held::Run(vec![ahead], vec![0], [0; 2], HeldRunToken::new()));
+                    drop(held);
+                    let mut waiting = lock(&WAITING);
+                    if !waiting.contains(&(this as usize)) {
+                        waiting.push(this as usize);
+                    }
+                }
+            }
             submit_cut(this, lists, title_lists);
             return;
         }
@@ -1176,6 +1196,11 @@ extern "system" fn present(
             let _ = (shown, first_resource);
         }
     }
+    // Kick next frame's ahead-of-frame view-heap pass AFTER `host.present()` so
+    // `larp-heap-ahead` never competes with Present / DLSS FG evaluation or
+    // `Shown::Generated(0)` submission, while still running ahead of the next
+    // frame's first `ExecuteCommandLists`.
+    crate::heapahead::kick();
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);

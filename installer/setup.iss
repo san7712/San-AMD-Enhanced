@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.0"
+  #define MyAppVersion "1.5.2"
 #endif
 
 [Setup]
@@ -34,7 +34,13 @@ VersionInfoTextVersion={#MyAppVersion}
 Name: "desktopicon"; Description: "Create a Desktop shortcut"; GroupDescription: "Shortcuts:"
 
 [Files]
-Source: "..\stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\stage\*"; DestDir: "{app}"; Excludes: "bin\vise.ini,bin\plugins\vise-menu-settings.json,bin\xinput1_4.dll.disabled,mods\vi_radio.asi.disabled"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\stage\bin\vise.ini"; DestDir: "{app}\bin"; Flags: onlyifdoesntexist
+Source: "..\stage\bin\plugins\vise-menu-settings.json"; DestDir: "{app}\bin\plugins"; Flags: onlyifdoesntexist
+Source: "..\stage\bin\xinput1_4.dll.disabled"; DestDir: "{app}\bin"; Flags: ignoreversion; Check: not FileExists(ExpandConstant('{app}\bin\xinput1_4.dll'))
+Source: "..\stage\bin\xinput1_4.dll.disabled"; DestDir: "{app}\bin"; DestName: "xinput1_4.dll"; Flags: ignoreversion; Check: FileExists(ExpandConstant('{app}\bin\xinput1_4.dll'))
+Source: "..\stage\mods\vi_radio.asi.disabled"; DestDir: "{app}\mods"; Flags: ignoreversion; Check: not FileExists(ExpandConstant('{app}\mods\vi_radio.asi'))
+Source: "..\stage\mods\vi_radio.asi.disabled"; DestDir: "{app}\mods"; DestName: "vi_radio.asi"; Flags: ignoreversion; Check: FileExists(ExpandConstant('{app}\mods\vi_radio.asi'))
 Source: "..\stage\bin\D3D12\D3D12Core.dll"; DestDir: "{app}\bin\D3D12"; Flags: ignoreversion
 Source: "..\stage\bin\D3D12\d3d12SDKLayers.dll"; DestDir: "{app}\bin\D3D12"; Flags: ignoreversion
 
@@ -42,6 +48,7 @@ Source: "..\stage\bin\D3D12\d3d12SDKLayers.dll"; DestDir: "{app}\bin\D3D12"; Fla
 Name: "{app}\bin\D3D12"
 Name: "{app}\cache"
 Name: "{app}\data"
+Name: "{app}\mods"
 
 [InstallDelete]
 Type: files; Name: "{app}\bin\D3D12Core.dll"

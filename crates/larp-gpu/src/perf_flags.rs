@@ -125,6 +125,27 @@ pub(crate) fn heap_pass_claim() -> bool {
 }
 
 #[inline]
+pub(crate) fn fast_heap_pass() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_FAST_HEAP_PASS",
+        "incremental Picks tracking (by_entry, WatchIndex, spans_vec)",
+    )
+}
+
+#[inline]
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) fn heap_held_snap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_HEAP_HELD_SNAP",
+        "64-bucket COW HeapHeldSet snapshot in heap_buffers",
+    )
+}
+
+#[inline]
 pub(crate) fn wddm_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(
@@ -545,6 +566,75 @@ pub(crate) fn pacing_smooth() -> bool {
     )
 }
 
+/// `LARP_OPT_RECORD_PRIORITY` (default ON): 1 (unset, `1`, `on`, `true`,
+/// `yes`) raises the title's recording threads to `THREAD_PRIORITY_HIGHEST`
+/// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
+/// frame-rate line, for a measurement in one run; 0 (`0`, `off`, `false`,
+/// `no`) leaves them as the title made them.
+///
+/// Windows only: off Windows the setting is not read here at all and every
+/// reader reports 0, so raising the threads and the `ab` line are silent
+/// no-ops.
+pub(crate) fn opt_record_priority() -> u8 {
+    #[cfg(windows)]
+    {
+        *RECORD_PRIORITY.get_or_init(|| {
+            let mode = record_priority_mode(std::env::var_os("LARP_OPT_RECORD_PRIORITY").as_deref());
+            tracing::info!(
+                mode,
+                "perf: title recording threads at HIGHEST priority (LARP_OPT_RECORD_PRIORITY)"
+            );
+            mode
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// [`opt_record_priority`]'s mode, read once.
+#[cfg(windows)]
+static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
+
+/// [`opt_record_priority`]'s mode if it has been read (at the first reset of
+/// a title list), else 0, without reading it: a report line asks this and
+/// says nothing of the setting before the title has recorded anything.
+/// Off Windows this is 0 without reading, like [`opt_record_priority`].
+pub(crate) fn record_priority_if_read() -> u8 {
+    #[cfg(windows)]
+    {
+        RECORD_PRIORITY.get().copied().unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Parses `LARP_OPT_RECORD_PRIORITY` (default ON = `1`): `0`/`off`/`false`/`no`
+/// maps to `0`, `ab` maps to `2`, and unset/empty/`1`/`on`/`true`/`yes`
+/// (or unrecognized values, with a warning) maps to `1`.
+#[cfg(any(windows, test))]
+pub(crate) fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
+    let Some(v) = value else {
+        return 1;
+    };
+    let s = v.to_string_lossy();
+    match s.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => 0,
+        "ab" => 2,
+        "" | "1" | "on" | "true" | "yes" => 1,
+        other => {
+            tracing::warn!(
+                value = other,
+                "LARP_OPT_RECORD_PRIORITY={other:?} unrecognized; defaulting to ON (1)"
+            );
+            1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
@@ -615,5 +705,30 @@ mod tests {
         assert!(is_proxy_sibling_name("ReShade64.dll"));
         assert!(is_proxy_sibling_name("shader_tuner.addon64"));
         assert!(!is_proxy_sibling_name("larp.exe"));
+    }
+
+    #[test]
+    fn record_priority_defaults_on_and_supports_off_and_ab() {
+        use super::record_priority_mode;
+        for (v, mode) in [
+            (None, 1),
+            (Some(""), 1),
+            (Some("1"), 1),
+            (Some(" on "), 1),
+            (Some("ON"), 1),
+            (Some("true"), 1),
+            (Some("yes"), 1),
+            (Some("0"), 0),
+            (Some(" 0\r\n"), 0),
+            (Some("off"), 0),
+            (Some("OFF"), 0),
+            (Some("false"), 0),
+            (Some("no"), 0),
+            (Some("ab"), 2),
+            (Some("AB\r\n"), 2),
+            (Some("unexpected"), 1),
+        ] {
+            assert_eq!(record_priority_mode(v.map(OsStr::new)), mode, "{v:?}");
+        }
     }
 }

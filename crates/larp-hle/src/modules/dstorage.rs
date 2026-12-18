@@ -979,13 +979,16 @@ fn close_lane(id: u64) {
         dropped_requests.push(r);
     }
     lane.statuses.clear(); // releases their arrays
-    while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
-        lanes.finished_waiters += 1;
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
-        lanes.finished_waiters -= 1;
+    if lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        let _watchdog = larp_gpu::pipeline::watchdog_wait();
+        while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+            lanes.finished_waiters += 1;
+            lanes = scheduler
+                .finished
+                .wait(lanes)
+                .unwrap_or_else(|e| e.into_inner());
+            lanes.finished_waiters -= 1;
+        }
     }
     lanes.lanes.remove(&id);
     if lanes.finished_waiters > 0 {
@@ -1193,6 +1196,7 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     let mut lanes = scheduler.lock();
+    let mut _watchdog = None;
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
             return; // closed: dropped (a status releases its array)
@@ -1208,6 +1212,7 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
+        _watchdog.get_or_insert_with(larp_gpu::pipeline::watchdog_wait);
         lanes.finished_waiters += 1;
         lanes = scheduler
             .finished
