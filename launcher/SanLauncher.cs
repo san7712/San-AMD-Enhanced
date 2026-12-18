@@ -237,8 +237,9 @@ public class SanLauncherWindow : Window
     private string controlsMode = "auto";
     private string inputMode = "auto"; // "auto", "kbm", "xbox", "playstation"
     private string controlsIniCustomPath = "";
-    private string dsTriggers = "0"; // "0"=Off, "1"=Weak, "2"=Medium, "3"=Strong
+    private string dsTriggers = "0"; // "0"=Off, "1"=Title Dynamic Effects, "2"=Fixed Strong Test, "3"=PlayStation Demo Preset
     private string dsLightbar = "dynamic"; // "dynamic" or 6-hex-digit RGB
+    private bool upscalerUltraQuality = false; // Persisted Ultra Quality flag (writes valid "quality" to settings.ini + LARP_UPSCALER_SCALE=0.7692)
     private string fsrVersion = "auto"; // "auto", "3.1", "4"
     private string fsrFgVersion = "auto"; // "auto", "3.1", "4.0"
     private bool antiLag2Fg = false; // opt-in LARP_ANTILAG2_FG (default OFF)
@@ -700,12 +701,15 @@ public class SanLauncherWindow : Window
     private readonly List<Button> playConsoleBtns = new List<Button>();
     private readonly List<Button> playRtBtns = new List<Button>();
     private ComboBox cmbQuickRes;
+    private TextBlock lblQuickFsrQuality;
     private ComboBox cmbQuickFsr;
+    private TextBlock lblQuickFsrVersion;
     private ComboBox cmbQuickFsrVersion;
     private ComboBox cmbQuickFrameGen;
     private ComboBoxItem cbiQuickFsr4Fg;
     private TextBlock lblQuickFgWarn;
     private ComboBox cmbQuickSharpen;
+    private TextBlock lblQuickCasStrength;
     private ComboBox cmbQuickCasStrength;
     private ComboBox cmbQuickFps;
     private TextBox txtSettingsCustomRes;
@@ -720,7 +724,22 @@ public class SanLauncherWindow : Window
     private CheckBox chkPlaySkipIntro;
     private long? cachedCacheMb = null;
     private bool cacheScanRunning = false;
+    private bool cacheClearRunning = false;
     private bool startupDiscoveryPending = true;
+    private bool agilityScanRunning = false;
+    private readonly object cacheStampLock = new object();
+    private string cachedLarpStampKey = null;
+    private string cachedLarpStampValue = null;
+
+    // Async save status cache
+    private bool saveScanRunning = false;
+    private bool saveScanCompleted = false;
+    private bool saveOpRunning = false;
+    private bool cachedHasSaves = false;
+    private bool cachedHasStorage = false;
+    private DateTime cachedSaveLatestTime = DateTime.MinValue;
+    private int cachedBackupCount = 0;
+    private string cachedLatestBackupName = "";
 
     // Setup page controls
     private TextBox txtGameDir;
@@ -731,10 +750,18 @@ public class SanLauncherWindow : Window
     private TextBlock lblSetupFeedback;
     private ComboBox cmbSetupThreads;
     private Button btnSetupWarmup;
+    private Button btnSetupRecheck;
+    private Button btnSetupClearCache;
+    private bool setupRecheckRunning = false;
     private ProgressBar pbSetupWarmup;
     private TextBlock lblSetupWarmupStatus;
     private TextBlock lblSetupWarmupEta;
     private TextBox txtWarmupLog;
+    private TextBlock lblManagedDllsHeader;
+    private Border barManagedDllSummary;
+    private TextBlock lblManagedDllSummary;
+    private StackPanel pnlManagedDllExpandBody;
+    private bool managedDllsUserExpanded = false;
     private Button btnDownloadDlls;
     private ProgressBar pbDllDownload;
     private TextBlock lblDllDownloadStatus;
@@ -758,15 +785,44 @@ public class SanLauncherWindow : Window
 
     // Settings page controls
     private readonly Dictionary<string, Button> settingsCatBtns = new Dictionary<string, Button>();
+    private readonly Dictionary<string, UIElement> f10Rows = new Dictionary<string, UIElement>(StringComparer.OrdinalIgnoreCase);
     private Button btnSettingsPreset;
     private Button btnResetAdv;
     private StackPanel pnlSettingsContent;
     private TextBox txtSettingsSearch;
+    private DispatcherTimer settingsSearchTimer;
+    private ComboBox cmbSettingsGraphicsProfile;
+    private CheckBox chkSettingsHwRt;
+    private UIElement rowSettingsHdrPaperWhite;
+    private ComboBox cmbSettingsHdrPaperWhite;
+    private UIElement rowSettingsHdrPeakNits;
+    private ComboBox cmbSettingsHdrPeakNits;
+    private UIElement rowSettingsCasSharpness;
+    private Slider sldSettingsCasSharpness;
+    private UIElement rowSettingsFsrVersion;
+    private ComboBox cmbSettingsFsrVersion;
+    private UIElement rowSettingsPsoWait;
+    private ComboBox cmbSettingsPsoWait;
+    private UIElement rowSettingsAntiLag2Fg;
+    private CheckBox chkSettingsAntiLag2Fg;
     private CheckBox chkWeatherFix;
     private CheckBox chkSettingsSkipIntro;
     private ComboBox cmbSettingsTheme;
     private bool advancedExpanderOpen = false;
     private string activeSettingsGroup = "General";
+
+    // PS5 Pro [untested] overrides (written when PS5 Pro is selected; reset to default when switching away)
+    private static readonly string[,] Ps5ProUntestedOverrides = new string[,]
+    {
+        { "global_illumination_quality", "high" },
+        { "bvh_quality", "ultra" },
+        { "rt_directional_shadows", "high" },
+        { "rt_local_shadows", "high" },
+        { "rt_lod_light_shadows", "on" },
+        { "directional_shadow_quality", "low" },
+        { "local_shadow_quality", "low" },
+        { "shadow_alpha_shadow_quality", "high" }
+    };
 
     // Choice tables matching crates/larp-game/src/settings.rs (strictly AMD / non-NVIDIA)
     private static readonly string[] Qual4 = new string[] { "default", "low", "medium", "high", "ultra" };
@@ -972,6 +1028,8 @@ public class SanLauncherWindow : Window
         FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI");
         UseLayoutRounding = true;
         SnapsToDevicePixels = true;
+        TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+        RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
 
         ApplyThemeResources();
         InstallGlobalControlStyles();
@@ -1013,6 +1071,7 @@ public class SanLauncherWindow : Window
 
         SwitchTab("Play");
         TriggerCacheSizeScan();
+        TriggerSaveStatusScan();
         if (autoCheckUpdates)
             CheckForUpdates(false);
     }
@@ -1675,6 +1734,9 @@ public class SanLauncherWindow : Window
             string foundExe, foundDir;
             bool saveNeeded;
             ProbeGameExe(curExe, curDir, appBase, out foundExe, out foundDir, out saveNeeded);
+            // Pre-warm Agility SDK PE inspection & larp.exe SHA256 cache stamp off the UI thread
+            GetOrComputeAgilitySdkState();
+            ComputeLarpCacheStamp();
 
             try
             {
@@ -1951,13 +2013,13 @@ public class SanLauncherWindow : Window
         {
             uint len = 0;
             GetLogicalProcessorInformationEx(RelationProcessorCore, IntPtr.Zero, ref len);
-            if (len == 0 || Marshal.GetLastWin32Error() != ErrorInsufficientBuffer)
+            if (len == 0 || len > int.MaxValue || Marshal.GetLastWin32Error() != ErrorInsufficientBuffer)
                 return Math.Max(1, Environment.ProcessorCount / 2);
 
             IntPtr buf = Marshal.AllocHGlobal((int)len);
             try
             {
-                if (!GetLogicalProcessorInformationEx(RelationProcessorCore, buf, ref len))
+                if (!GetLogicalProcessorInformationEx(RelationProcessorCore, buf, ref len) || len > int.MaxValue)
                     return Math.Max(1, Environment.ProcessorCount / 2);
 
                 int cores = 0;
@@ -1994,6 +2056,67 @@ public class SanLauncherWindow : Window
         return "8-Core";
     }
 
+    private static string GetConsoleProfileDisplayName(string mode)
+    {
+        if (string.Equals(mode, "ps5-pro", StringComparison.OrdinalIgnoreCase)) return "PS5 Pro";
+        if (string.Equals(mode, "series-s", StringComparison.OrdinalIgnoreCase)) return "Series S";
+        return "Series X";
+    }
+
+    private string GetLaunchConsoleArg()
+    {
+        if (string.Equals(consoleMode, "series-s", StringComparison.OrdinalIgnoreCase))
+            return "series-s";
+        // Both "series-x" and "ps5-pro" launch with --console series-x
+        return "series-x";
+    }
+
+    private void ApplyPs5ProUntestedOverrides()
+    {
+        for (int i = 0; i < Ps5ProUntestedOverrides.GetLength(0); i++)
+            f10Values[Ps5ProUntestedOverrides[i, 0]] = Ps5ProUntestedOverrides[i, 1];
+    }
+
+    private void ClearPs5ProUntestedOverrides()
+    {
+        for (int i = 0; i < Ps5ProUntestedOverrides.GetLength(0); i++)
+            f10Values.Remove(Ps5ProUntestedOverrides[i, 0]);
+    }
+
+    private void SetGraphicsProfile(string newMode, bool saveAndRefresh)
+    {
+        if (!string.Equals(newMode, "series-x", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(newMode, "ps5-pro", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(newMode, "series-s", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        string normalized = newMode.ToLowerInvariant();
+        bool wasPs5Pro = string.Equals(consoleMode, "ps5-pro", StringComparison.OrdinalIgnoreCase);
+        bool isPs5Pro = string.Equals(normalized, "ps5-pro", StringComparison.OrdinalIgnoreCase);
+        bool iniChanged = false;
+
+        consoleMode = normalized;
+        if (isPs5Pro)
+        {
+            hwRt = true;
+            ApplyPs5ProUntestedOverrides();
+            iniChanged = true;
+        }
+        else if (wasPs5Pro)
+        {
+            ClearPs5ProUntestedOverrides();
+            iniChanged = true;
+        }
+
+        if (saveAndRefresh)
+        {
+            SaveLauncherConfig();
+            if (iniChanged)
+                SaveSettingsIni();
+            RefreshAll();
+        }
+    }
+
     private void ApplyCpuProfileEnvVars(ProcessStartInfo psi, bool constrainedMem)
     {
         if (psi == null) return;
@@ -2001,19 +2124,41 @@ public class SanLauncherWindow : Window
         if (tier == "6-Core")
         {
             if (!psi.EnvironmentVariables.ContainsKey("LARP_SUBRENDER_WORKERS"))
-                psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = "4";
+                psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = "5";
+            if (!psi.EnvironmentVariables.ContainsKey("LARP_OPT_RECORD_PRIORITY"))
+                psi.EnvironmentVariables["LARP_OPT_RECORD_PRIORITY"] = "0";
             if (!psi.EnvironmentVariables.ContainsKey("LARP_AUDIO_PRIO"))
-                psi.EnvironmentVariables["LARP_AUDIO_PRIO"] = "1";
+                psi.EnvironmentVariables["LARP_AUDIO_PRIO"] = "15";
+            if (!psi.EnvironmentVariables.ContainsKey("LARP_XMA_PRIORITY"))
+                psi.EnvironmentVariables["LARP_XMA_PRIORITY"] = "2";
+            if (string.Equals(preloadThreads, "Auto", StringComparison.OrdinalIgnoreCase))
+                psi.EnvironmentVariables["LARP_PRELOAD_THREADS"] = "low";
         }
         else if (tier == "12+ Core")
         {
             if (!psi.EnvironmentVariables.ContainsKey("LARP_SUBRENDER_WORKERS"))
                 psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = constrainedMem ? "6" : "8";
+            if (!psi.EnvironmentVariables.ContainsKey("LARP_OPT_RECORD_PRIORITY"))
+                psi.EnvironmentVariables["LARP_OPT_RECORD_PRIORITY"] = "1";
+            if (!psi.EnvironmentVariables.ContainsKey("LARP_AUDIO_PRIO"))
+                psi.EnvironmentVariables["LARP_AUDIO_PRIO"] = "2";
+            if (!psi.EnvironmentVariables.ContainsKey("LARP_XMA_PRIORITY"))
+                psi.EnvironmentVariables["LARP_XMA_PRIORITY"] = "1";
+            if (string.Equals(preloadThreads, "Auto", StringComparison.OrdinalIgnoreCase))
+                psi.EnvironmentVariables.Remove("LARP_PRELOAD_THREADS");
         }
         else
         {
             if (!psi.EnvironmentVariables.ContainsKey("LARP_SUBRENDER_WORKERS"))
                 psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = constrainedMem ? "5" : "6";
+            if (!psi.EnvironmentVariables.ContainsKey("LARP_OPT_RECORD_PRIORITY"))
+                psi.EnvironmentVariables["LARP_OPT_RECORD_PRIORITY"] = "1";
+            if (!psi.EnvironmentVariables.ContainsKey("LARP_AUDIO_PRIO"))
+                psi.EnvironmentVariables["LARP_AUDIO_PRIO"] = "2";
+            if (!psi.EnvironmentVariables.ContainsKey("LARP_XMA_PRIORITY"))
+                psi.EnvironmentVariables["LARP_XMA_PRIORITY"] = "1";
+            if (string.Equals(preloadThreads, "Auto", StringComparison.OrdinalIgnoreCase))
+                psi.EnvironmentVariables.Remove("LARP_PRELOAD_THREADS");
         }
     }
 
@@ -2200,6 +2345,80 @@ public class SanLauncherWindow : Window
         {
             agilitySdkCache = null;
         }
+        lock (cacheStampLock)
+        {
+            cachedLarpStampKey = null;
+            cachedLarpStampValue = null;
+        }
+    }
+
+    private AgilitySdkCacheEntry GetAgilitySdkStateNonBlocking()
+    {
+        string larpExe = System.IO.Path.Combine(baseDir, "bin", "larp.exe");
+        string d3dDir = System.IO.Path.Combine(baseDir, "bin", "D3D12");
+        string coreDll = System.IO.Path.Combine(d3dDir, "D3D12Core.dll");
+        string layersDll = System.IO.Path.Combine(d3dDir, "d3d12SDKLayers.dll");
+        string key = BuildFileStamp(larpExe) + "|" + BuildFileStamp(coreDll) + "|" + BuildFileStamp(layersDll);
+
+        lock (agilityCacheLock)
+        {
+            if (agilitySdkCache != null && string.Equals(agilitySdkCache.Key, key, StringComparison.Ordinal))
+                return agilitySdkCache;
+        }
+
+        TriggerAgilitySdkScan();
+
+        lock (agilityCacheLock)
+        {
+            if (agilitySdkCache != null)
+                return agilitySdkCache;
+        }
+
+        bool coreExists = File.Exists(coreDll);
+        bool layersExists = File.Exists(layersDll);
+        return new AgilitySdkCacheEntry
+        {
+            Key = "",
+            ExpectedSdk = ExpectedAgilitySdkVersionFallback,
+            Ok = coreExists && layersExists,
+            Mismatch = false,
+            CoreOk = coreExists,
+            LayersOk = layersExists,
+            CheckLabel = coreExists
+                ? ("Checking D3D12 Agility SDK " + ExpectedAgilityPackageVersion + "...")
+                : ("D3D12 Agility SDK " + ExpectedAgilityPackageVersion + " (bin\\D3D12\\D3D12Core.dll missing)"),
+            VersionTag = coreExists ? "checking" : "missing"
+        };
+    }
+
+    private void TriggerAgilitySdkScan()
+    {
+        if (agilityScanRunning) return;
+        agilityScanRunning = true;
+        Task.Run(delegate
+        {
+            try
+            {
+                GetOrComputeAgilitySdkState();
+            }
+            catch { }
+            finally
+            {
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        agilityScanRunning = false;
+                        if (!windowClosing)
+                            RefreshAll();
+                    }));
+                }
+                catch
+                {
+                    agilityScanRunning = false;
+                }
+            }
+        });
     }
 
     private AgilitySdkCacheEntry GetOrComputeAgilitySdkState()
@@ -2687,16 +2906,19 @@ public class SanLauncherWindow : Window
             SetRes("BgSidebar", "#12161F");
             SetRes("BgCard", "#171C26");
             SetRes("BgInput", "#10141D");
+            SetRes("BgDisabled", "#131720");
             SetRes("BgHover", "#1F2633");
             SetRes("BgPressed", "#283142");
             SetRes("BgPill", "#1B212E");
             SetRes("BgTooltip", "#1C2230");
             SetRes("BorderSub", "#262E3D");
             SetRes("BorderStrong", "#364156");
+            SetRes("BorderDisabled", "#202736");
             SetRes("Divider", "#222938");
             SetRes("FgPrimary", "#F3F5F8");
             SetRes("FgSecondary", "#98A2B3");
             SetRes("FgMuted", "#98A2B3");
+            SetRes("FgDisabled", "#667085");
             SetRes("Accent", "#E5484D");
             SetRes("AccentHov", "#F05A5F");
             SetRes("AccentFg", "#FFFFFF");
@@ -2721,16 +2943,19 @@ public class SanLauncherWindow : Window
             SetRes("BgSidebar", "#EBEEF3");
             SetRes("BgCard", "#FFFFFF");
             SetRes("BgInput", "#F0F3F8");
+            SetRes("BgDisabled", "#E9EDF4");
             SetRes("BgHover", "#EEF2F7");
             SetRes("BgPressed", "#DFE6F0");
             SetRes("BgPill", "#EEF2F7");
             SetRes("BgTooltip", "#FFFFFF");
             SetRes("BorderSub", "#D8DFEA");
             SetRes("BorderStrong", "#B4C0D2");
+            SetRes("BorderDisabled", "#D0D8E5");
             SetRes("Divider", "#E4E9F1");
             SetRes("FgPrimary", "#12161F");
             SetRes("FgSecondary", "#525E70");
             SetRes("FgMuted", "#525E70");
+            SetRes("FgDisabled", "#8A94A6");
             SetRes("Accent", "#C92A2A");
             SetRes("AccentHov", "#DC3838");
             SetRes("AccentFg", "#FFFFFF");
@@ -3128,10 +3353,12 @@ public class SanLauncherWindow : Window
                 kv.Value.BorderBrush = Brushes.Transparent;
             }
         }
-        ReloadSettingsIniIfChanged();
+        ReloadSettingsIniIfChanged(true);
         pageHost.Content = GetOrBuildPage(name);
         if (name == "Input")
             RefreshInputModePanel();
+        if (name == "Saves")
+            TriggerSaveStatusScan();
         if (name == "Settings")
             ShowSettingsCategory(activeSettingsGroup);
         RefreshAll();
@@ -3824,6 +4051,148 @@ public class SanLauncherWindow : Window
         }
     }
 
+    private void AppendDualSenseQuickSettings(StackPanel card)
+    {
+        card.Children.Add(MakeTitledComboRow(
+            "DualSense Trigger Resistance",
+            "Controls PlayStation DualSense adaptive trigger behavior (LARP_DS_TRIGGERS).",
+            "0 = Off, 1 = Title Dynamic Effects, 2 = Fixed Strong Test, 3 = PlayStation Demo Preset.",
+            new object[]
+            {
+                new ComboChoice("0", "Off"),
+                new ComboChoice("1", "Title Dynamic Effects"),
+                new ComboChoice("2", "Fixed Strong Test"),
+                new ComboChoice("3", "PlayStation Demo Preset")
+            },
+            dsTriggers,
+            delegate(string v)
+            {
+                dsTriggers = v;
+                SaveLauncherConfig();
+            }));
+
+        bool isCustomLb = !string.Equals(dsLightbar, "dynamic", StringComparison.OrdinalIgnoreCase);
+        card.Children.Add(MakeTitledComboRow(
+            "Light Bar Color",
+            "Let the game change your DualSense light bar automatically, or pick a custom color.",
+            "Exports LARP_DS_LIGHTBAR when a custom RGB color is selected.",
+            new object[]
+            {
+                new ComboChoice("dynamic", "Match Game (Dynamic)"),
+                new ComboChoice("custom", "Custom Color")
+            },
+            isCustomLb ? "custom" : "dynamic",
+            delegate(string v)
+            {
+                if (v == "dynamic")
+                    dsLightbar = "dynamic";
+                else if (string.Equals(dsLightbar, "dynamic", StringComparison.OrdinalIgnoreCase))
+                    dsLightbar = "E5484D";
+                SaveLauncherConfig();
+                RefreshInputModePanel();
+            }));
+
+        if (isCustomLb)
+        {
+            string curHex;
+            if (!TryNormalizeHexRgb(dsLightbar, out curHex))
+                curHex = "E5484D";
+
+            Grid hexRow = new Grid { Margin = new Thickness(0, 8, 0, 6) };
+            hexRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            hexRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(130) });
+            hexRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            Border swatch = new Border
+            {
+                Width = 32,
+                Height = 32,
+                CornerRadius = new CornerRadius(7),
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 0, 10, 0),
+                Background = new SolidColorBrush(HexRgbToColor(curHex))
+            };
+            swatch.SetResourceReference(Border.BorderBrushProperty, "BorderSub");
+            hexRow.Children.Add(swatch);
+
+            TextBox txtHex = new TextBox
+            {
+                Text = curHex,
+                MaxLength = 7,
+                Height = 32,
+                Padding = new Thickness(10, 5, 10, 5),
+                FontFamily = new FontFamily("Consolas, Courier New"),
+                FontSize = 13,
+                VerticalContentAlignment = VerticalAlignment.Center
+            };
+            txtHex.SetResourceReference(TextBox.BackgroundProperty, "BgInput");
+            txtHex.SetResourceReference(TextBox.ForegroundProperty, "FgPrimary");
+            txtHex.SetResourceReference(TextBox.CaretBrushProperty, "FgPrimary");
+            txtHex.SetResourceReference(TextBox.BorderBrushProperty, "BorderSub");
+            Grid.SetColumn(txtHex, 1);
+            hexRow.Children.Add(txtHex);
+
+            TextBlock lblHexStatus = new TextBlock
+            {
+                Text = "6-character color code (e.g. E5484D)",
+                FontSize = 11.5,
+                Margin = new Thickness(10, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            lblHexStatus.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+            Grid.SetColumn(lblHexStatus, 2);
+            hexRow.Children.Add(lblHexStatus);
+
+            txtHex.TextChanged += delegate
+            {
+                if (suppressSync) return;
+                string norm;
+                if (TryNormalizeHexRgb(txtHex.Text, out norm))
+                {
+                    dsLightbar = norm;
+                    swatch.Background = new SolidColorBrush(HexRgbToColor(norm));
+                    lblHexStatus.Text = "Color applied: #" + norm;
+                    lblHexStatus.SetResourceReference(TextBlock.ForegroundProperty, "OkGreen");
+                    SaveLauncherConfig();
+                }
+                else
+                {
+                    lblHexStatus.Text = "Enter 6 hex characters (0-9, A-F)";
+                    lblHexStatus.SetResourceReference(TextBlock.ForegroundProperty, "WarnAmber");
+                }
+            };
+            card.Children.Add(hexRow);
+
+            // Quick RGB Swatch Presets
+            WrapPanel presets = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
+            string[,] presetColors = new string[,]
+            {
+                { "Crimson", "E5484D" },
+                { "PS Blue", "00439C" },
+                { "Amber", "F59E0B" },
+                { "Magenta", "EC4899" },
+                { "White", "FFFFFF" }
+            };
+            for (int p = 0; p < presetColors.GetLength(0); p++)
+            {
+                string pName = presetColors[p, 0];
+                string pHex = presetColors[p, 1];
+                Button pb = MakeButton(pName, "BgInput", "FgPrimary", 0, 28, 11.5, false);
+                pb.Padding = new Thickness(10, 0, 10, 0);
+                pb.Margin = new Thickness(0, 0, 6, 4);
+                pb.ToolTip = pName + " (#" + pHex + ")";
+                pb.Click += delegate
+                {
+                    dsLightbar = pHex;
+                    SaveLauncherConfig();
+                    RefreshInputModePanel();
+                };
+                presets.Children.Add(pb);
+            }
+            card.Children.Add(presets);
+        }
+    }
+
     private void RefreshInputModePanel()
     {
         CancelKeybindCapture();
@@ -3844,16 +4213,73 @@ public class SanLauncherWindow : Window
 
             if (inputMode == "auto")
             {
-                card.Children.Add(MakeSectionLabel("AUTO DETECT"));
+                card.Children.Add(MakeSectionLabel("AUTO DETECT — QUICK SETTINGS"));
                 TextBlock desc = new TextBlock
                 {
-                    Text = "Automatically switches between controller and keyboard & mouse as you play.",
+                    Text = "Automatically switches between controller and keyboard & mouse as you play. Tune DualSense and mouse defaults below.",
                     FontSize = 12.5,
                     TextWrapping = TextWrapping.Wrap,
-                    Margin = new Thickness(0, 4, 0, 2)
+                    Margin = new Thickness(0, 4, 0, 6)
                 };
                 desc.SetResourceReference(TextBlock.ForegroundProperty, "FgSecondary");
                 card.Children.Add(desc);
+
+                AppendDualSenseQuickSettings(card);
+
+                Border autoDiv = MakeDivider();
+                autoDiv.Margin = new Thickness(0, 12, 0, 10);
+                card.Children.Add(autoDiv);
+
+                card.Children.Add(MakeSectionLabel("MOUSE QUICK SETTINGS"));
+                card.Children.Add(MakeTitledComboRow(
+                    "Mouse Sensitivity",
+                    "Adjust how fast the camera turns when using keyboard & mouse.",
+                    "Synced two-way with controls.ini and LARP_MOUSE_SENS.",
+                    new object[] { "0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0" },
+                    mouseSensitivity,
+                    delegate(string v)
+                    {
+                        mouseSensitivity = v;
+                        SaveControlsIni();
+                        SaveLauncherConfig();
+                    }));
+
+                card.Children.Add(MakeTitledToggleRow(
+                    "Invert Vertical Look",
+                    "Flip up and down mouse camera movement.",
+                    "Synced two-way with controls.ini and LARP_MOUSE_INVERT_Y.",
+                    mouseInvertY,
+                    delegate(bool b)
+                    {
+                        mouseInvertY = b;
+                        SaveControlsIni();
+                        SaveLauncherConfig();
+                    }));
+
+                DockPanel kbmHintRow = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
+                Button btnEditBinds = MakeButton("Edit Keybindings (KBM)", "BgInput", "FgPrimary", 174, 30, 11.5, true);
+                btnEditBinds.Click += delegate
+                {
+                    inputMode = "kbm";
+                    SyncLegacyInputFields();
+                    SaveLauncherConfig();
+                    RefreshInputModePanel();
+                    RefreshAll();
+                };
+                DockPanel.SetDock(btnEditBinds, Dock.Right);
+                kbmHintRow.Children.Add(btnEditBinds);
+
+                TextBlock kbmHintText = new TextBlock
+                {
+                    Text = "Need full keyboard remapping or custom controls.ini? Switch to KBM mode.",
+                    FontSize = 11.5,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 0, 12, 0)
+                };
+                kbmHintText.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+                kbmHintRow.Children.Add(kbmHintText);
+                card.Children.Add(kbmHintRow);
             }
             else if (inputMode == "kbm")
             {
@@ -3997,13 +4423,32 @@ public class SanLauncherWindow : Window
                 card.Children.Add(MakeSectionLabel("XBOX CONTROLLER"));
                 TextBlock desc = new TextBlock
                 {
-                    Text = "Plays with an Xbox controller and displays standard Xbox button prompts throughout menus and gameplay.",
+                    Text = "Locks controller input with native Xbox Series X|S / Xbox One button prompts throughout menus and gameplay.",
                     FontSize = 12.5,
                     TextWrapping = TextWrapping.Wrap,
-                    Margin = new Thickness(0, 4, 0, 2)
+                    Margin = new Thickness(0, 4, 0, 10)
                 };
                 desc.SetResourceReference(TextBlock.ForegroundProperty, "FgSecondary");
                 card.Children.Add(desc);
+
+                Border infoBox = new Border
+                {
+                    CornerRadius = new CornerRadius(8),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(12, 9, 12, 9),
+                    Margin = new Thickness(0, 0, 0, 4)
+                };
+                infoBox.SetResourceReference(Border.BackgroundProperty, "BgInput");
+                infoBox.SetResourceReference(Border.BorderBrushProperty, "BorderSub");
+                TextBlock xbInfo = new TextBlock
+                {
+                    Text = "Active Flags: LARP_CONTROLS=pad  \u2022  LARP_PROMPTS=xbox  \u2022  Native XInput / SDL3 controller rumble supported automatically.",
+                    FontSize = 11.5,
+                    TextWrapping = TextWrapping.Wrap
+                };
+                xbInfo.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+                infoBox.Child = xbInfo;
+                card.Children.Add(infoBox);
             }
             else if (inputMode == "playstation")
             {
@@ -4019,144 +4464,7 @@ public class SanLauncherWindow : Window
                 psDesc.SetResourceReference(TextBlock.ForegroundProperty, "FgSecondary");
                 card.Children.Add(psDesc);
 
-                card.Children.Add(MakeTitledComboRow(
-                    "DualSense Trigger Resistance",
-                    "Adjust how much resistance you feel on DualSense adaptive triggers.",
-                    "Adjust how much resistance you feel on DualSense adaptive triggers.",
-                    new object[]
-                    {
-                        new ComboChoice("0", "Off"),
-                        new ComboChoice("1", "Weak"),
-                        new ComboChoice("2", "Medium"),
-                        new ComboChoice("3", "Strong")
-                    },
-                    dsTriggers,
-                    delegate(string v)
-                    {
-                        dsTriggers = v;
-                        SaveLauncherConfig();
-                    }));
-
-                bool isCustomLb = !string.Equals(dsLightbar, "dynamic", StringComparison.OrdinalIgnoreCase);
-                card.Children.Add(MakeTitledComboRow(
-                    "Light Bar Color",
-                    "Let the game change your controller light bar automatically, or pick a custom color.",
-                    "Let the game change your controller light bar automatically, or pick a custom color.",
-                    new object[]
-                    {
-                        new ComboChoice("dynamic", "Match Game (Dynamic)"),
-                        new ComboChoice("custom", "Custom Color")
-                    },
-                    isCustomLb ? "custom" : "dynamic",
-                    delegate(string v)
-                    {
-                        if (v == "dynamic")
-                            dsLightbar = "dynamic";
-                        else if (string.Equals(dsLightbar, "dynamic", StringComparison.OrdinalIgnoreCase))
-                            dsLightbar = "E5484D";
-                        SaveLauncherConfig();
-                        RefreshInputModePanel();
-                    }));
-
-                if (isCustomLb)
-                {
-                    string curHex;
-                    if (!TryNormalizeHexRgb(dsLightbar, out curHex))
-                        curHex = "E5484D";
-
-                    Grid hexRow = new Grid { Margin = new Thickness(0, 8, 0, 6) };
-                    hexRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                    hexRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(130) });
-                    hexRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-                    Border swatch = new Border
-                    {
-                        Width = 32,
-                        Height = 32,
-                        CornerRadius = new CornerRadius(7),
-                        BorderThickness = new Thickness(1),
-                        Margin = new Thickness(0, 0, 10, 0),
-                        Background = new SolidColorBrush(HexRgbToColor(curHex))
-                    };
-                    swatch.SetResourceReference(Border.BorderBrushProperty, "BorderSub");
-                    hexRow.Children.Add(swatch);
-
-                    TextBox txtHex = new TextBox
-                    {
-                        Text = curHex,
-                        MaxLength = 7,
-                        Height = 32,
-                        Padding = new Thickness(10, 5, 10, 5),
-                        FontFamily = new FontFamily("Consolas, Courier New"),
-                        FontSize = 13,
-                        VerticalContentAlignment = VerticalAlignment.Center
-                    };
-                    txtHex.SetResourceReference(TextBox.BackgroundProperty, "BgInput");
-                    txtHex.SetResourceReference(TextBox.ForegroundProperty, "FgPrimary");
-                    txtHex.SetResourceReference(TextBox.CaretBrushProperty, "FgPrimary");
-                    txtHex.SetResourceReference(TextBox.BorderBrushProperty, "BorderSub");
-                    Grid.SetColumn(txtHex, 1);
-                    hexRow.Children.Add(txtHex);
-
-                    TextBlock lblHexStatus = new TextBlock
-                    {
-                        Text = "6-character color code (e.g. E5484D)",
-                        FontSize = 11.5,
-                        Margin = new Thickness(10, 0, 0, 0),
-                        VerticalAlignment = VerticalAlignment.Center
-                    };
-                    lblHexStatus.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
-                    Grid.SetColumn(lblHexStatus, 2);
-                    hexRow.Children.Add(lblHexStatus);
-
-                    txtHex.TextChanged += delegate
-                    {
-                        if (suppressSync) return;
-                        string norm;
-                        if (TryNormalizeHexRgb(txtHex.Text, out norm))
-                        {
-                            dsLightbar = norm;
-                            swatch.Background = new SolidColorBrush(HexRgbToColor(norm));
-                            lblHexStatus.Text = "Color applied: #" + norm;
-                            lblHexStatus.SetResourceReference(TextBlock.ForegroundProperty, "OkGreen");
-                            SaveLauncherConfig();
-                        }
-                        else
-                        {
-                            lblHexStatus.Text = "Enter 6 hex characters (0-9, A-F)";
-                            lblHexStatus.SetResourceReference(TextBlock.ForegroundProperty, "WarnAmber");
-                        }
-                    };
-                    card.Children.Add(hexRow);
-
-                    // Quick RGB Swatch Presets
-                    WrapPanel presets = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
-                    string[,] presetColors = new string[,]
-                    {
-                        { "Crimson", "E5484D" },
-                        { "PS Blue", "00439C" },
-                        { "Amber", "F59E0B" },
-                        { "Magenta", "EC4899" },
-                        { "White", "FFFFFF" }
-                    };
-                    for (int p = 0; p < presetColors.GetLength(0); p++)
-                    {
-                        string pName = presetColors[p, 0];
-                        string pHex = presetColors[p, 1];
-                        Button pb = MakeButton(pName, "BgInput", "FgPrimary", 0, 28, 11.5, false);
-                        pb.Padding = new Thickness(10, 0, 10, 0);
-                        pb.Margin = new Thickness(0, 0, 6, 4);
-                        pb.ToolTip = pName + " (#" + pHex + ")";
-                        pb.Click += delegate
-                        {
-                            dsLightbar = pHex;
-                            SaveLauncherConfig();
-                            RefreshInputModePanel();
-                        };
-                        presets.Children.Add(pb);
-                    }
-                    card.Children.Add(presets);
-                }
+                AppendDualSenseQuickSettings(card);
             }
 
             pnlInputDynamic.Children.Add(MakeCard(card));
@@ -4445,40 +4753,48 @@ public class SanLauncherWindow : Window
         cardPlayWarmup.Visibility = Visibility.Collapsed;
         sp.Children.Add(cardPlayWarmup);
 
-        // Quick Tuning Card (4 Symmetrical Rows, 38px controls, 16px gutters)
+        // Quick Tuning Card (Full-width 3-way Graphics Profile bar + 4 Symmetrical 2-column Rows, 38px controls, 16px gutters)
         StackPanel qStack = new StackPanel();
         qStack.Children.Add(MakeSectionLabel("QUICK TUNING"));
 
-        // Row 1 (3 columns: 1* | 1* | 1*): Graphics Profile | Ray Tracing | Frame Rate Cap
-        Grid row1 = new Grid { Margin = new Thickness(0, 10, 0, 12) };
-        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
-        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
-        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
-        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
-        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
-
-        // Graphics Profile
-        StackPanel colConsole = new StackPanel();
+        // Row 0 (Full-width 3-way segmented bar: Series X | PS5 Pro | Series S)
+        StackPanel colConsole = new StackPanel { Margin = new Thickness(0, 10, 0, 12) };
         colConsole.Children.Add(MakeFieldLabel("Graphics Profile"));
         Grid cRow = new Grid { Margin = new Thickness(0) };
         cRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         cRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
         cRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        string[] cVals = new string[] { "series-x", "series-s" };
-        string[] cLabs = new string[] { "Series X", "Series S" };
+        cRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+        cRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        string[] cVals = new string[] { "series-x", "ps5-pro", "series-s" };
+        string[] cLabs = new string[] { "Series X", "PS5 Pro", "Series S" };
+        string[] cTips = new string[]
+        {
+            "Xbox Series X profile: full console fidelity with standard settings.",
+            "PS5 Pro profile: launches Series X + Hardware RT with enhanced GI, Ultra BVH, and RT shadow overrides in settings.ini.",
+            "Xbox Series S profile: lighter GPU & VRAM footprint for 8\u201312 GB GPUs."
+        };
+        playConsoleBtns.Clear();
         for (int i = 0; i < cVals.Length; i++)
         {
             string cv = cVals[i];
-            Button cb = MakeButton(cLabs[i], "BgInput", "FgPrimary", 0, 38, 12, true);
-            cb.Padding = new Thickness(10, 0, 10, 0);
+            Button cb = MakeButton(cLabs[i], "BgInput", "FgPrimary", 0, 38, 12.5, true);
+            cb.Padding = new Thickness(12, 0, 12, 0);
             cb.Tag = cv;
-            cb.Click += delegate { consoleMode = cv; SaveLauncherConfig(); RefreshAll(); };
+            cb.ToolTip = cTips[i];
+            cb.Click += delegate { SetGraphicsProfile(cv, true); };
             playConsoleBtns.Add(cb);
-            Grid.SetColumn(cb, i == 0 ? 0 : 2);
+            Grid.SetColumn(cb, i * 2);
             cRow.Children.Add(cb);
         }
         colConsole.Children.Add(cRow);
-        row1.Children.Add(colConsole);
+        qStack.Children.Add(colConsole);
+
+        // Row 1 (2 columns: 1* | 1*): Ray Tracing | Frame Rate Cap
+        Grid row1 = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 
         // Ray Tracing
         StackPanel colRt = new StackPanel();
@@ -4489,6 +4805,7 @@ public class SanLauncherWindow : Window
         rtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         bool[] rtVals = new bool[] { true, false };
         string[] rtLabs = new string[] { "RT On", "RT Off" };
+        playRtBtns.Clear();
         for (int i = 0; i < rtVals.Length; i++)
         {
             bool rv = rtVals[i];
@@ -4501,7 +4818,7 @@ public class SanLauncherWindow : Window
             rtRow.Children.Add(rb);
         }
         colRt.Children.Add(rtRow);
-        Grid.SetColumn(colRt, 2);
+        Grid.SetColumn(colRt, 0);
         row1.Children.Add(colRt);
 
         // Frame Rate Cap
@@ -4518,7 +4835,7 @@ public class SanLauncherWindow : Window
             RefreshAll();
         };
         colFps.Children.Add(cmbQuickFps);
-        Grid.SetColumn(colFps, 4);
+        Grid.SetColumn(colFps, 2);
         row1.Children.Add(colFps);
 
         qStack.Children.Add(row1);
@@ -4543,20 +4860,18 @@ public class SanLauncherWindow : Window
         row2.Children.Add(colRes);
 
         StackPanel colFsr = new StackPanel();
-        TextBlock lblFsrQuality = MakeFieldLabel("Upscaler Quality");
-        lblFsrQuality.ToolTip = "Internal render resolution scale for AMD FSR / Intel XeSS";
-        colFsr.Children.Add(lblFsrQuality);
+        lblQuickFsrQuality = MakeFieldLabel("Upscaler Quality");
+        lblQuickFsrQuality.ToolTip = "Internal render resolution scale for the active upscaler (AMD FSR or Intel XeSS).";
+        colFsr.Children.Add(lblQuickFsrQuality);
         cmbQuickFsr = MakeCombo(BuildFsrQualityChoices());
         cmbQuickFsr.Height = 38;
         cmbQuickFsr.Margin = new Thickness(0);
-        cmbQuickFsr.ToolTip = "Internal render resolution scale for AMD FSR / Intel XeSS";
+        cmbQuickFsr.ToolTip = "Internal render resolution scale for the active upscaler (AMD FSR or Intel XeSS).";
+        ToolTipService.SetShowOnDisabled(cmbQuickFsr, true);
         cmbQuickFsr.SelectionChanged += delegate
         {
             if (suppressSync || cmbQuickFsr.SelectedItem == null) return;
             string picked = GetComboRawValue(cmbQuickFsr);
-            if (!string.Equals(picked, "default", StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(GetF10Value("upscaler"), "off", StringComparison.OrdinalIgnoreCase))
-                f10Values["upscaler"] = "fsr";
             SetF10Value("upscaler_mode", picked);
         };
         colFsr.Children.Add(cmbQuickFsr);
@@ -4572,9 +4887,9 @@ public class SanLauncherWindow : Window
         row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         StackPanel colFsrVer = new StackPanel();
-        TextBlock lblFsrVer = MakeFieldLabel("FSR Version");
-        lblFsrVer.ToolTip = "Select AMD FSR 3.1 or FSR 4 (4.1.2) upscaling (enabled on RDNA 3 & RDNA 4).";
-        colFsrVer.Children.Add(lblFsrVer);
+        lblQuickFsrVersion = MakeFieldLabel("FSR Version");
+        lblQuickFsrVersion.ToolTip = "Select AMD FSR 3.1 or FSR 4 (4.1.2) upscaling (enabled on RDNA 3 & RDNA 4).";
+        colFsrVer.Children.Add(lblQuickFsrVersion);
         cmbQuickFsrVersion = MakeCombo(new object[]
         {
             new ComboChoice("auto", "Auto"),
@@ -4584,6 +4899,7 @@ public class SanLauncherWindow : Window
         cmbQuickFsrVersion.Height = 38;
         cmbQuickFsrVersion.Margin = new Thickness(0);
         cmbQuickFsrVersion.ToolTip = "Select AMD FSR 3.1 or FSR 4 (4.1.2) upscaling (enabled on RDNA 3 & RDNA 4).";
+        ToolTipService.SetShowOnDisabled(cmbQuickFsrVersion, true);
         cmbQuickFsrVersion.SelectionChanged += delegate
         {
             if (suppressSync || cmbQuickFsrVersion.SelectedItem == null) return;
@@ -4667,7 +4983,7 @@ public class SanLauncherWindow : Window
         row4.Children.Add(colSharpen);
 
         StackPanel colCasStrength = new StackPanel();
-        TextBlock lblQuickCasStrength = MakeFieldLabel("CAS Sharpness");
+        lblQuickCasStrength = MakeFieldLabel("CAS Sharpness");
         lblQuickCasStrength.ToolTip = "FidelityFX CAS sharpening strength (0.0 to 1.0, default 0.5). Synced two-way with settings.ini (cas_sharpness).";
         colCasStrength.Children.Add(lblQuickCasStrength);
 
@@ -4688,6 +5004,7 @@ public class SanLauncherWindow : Window
         cmbQuickCasStrength.Height = 38;
         cmbQuickCasStrength.Margin = new Thickness(0);
         cmbQuickCasStrength.ToolTip = "CAS sharpening strength (0.0 to 1.0, default 0.5). Synced live with settings.ini (cas_sharpness).";
+        ToolTipService.SetShowOnDisabled(cmbQuickCasStrength, true);
         cmbQuickCasStrength.SelectionChanged += delegate
         {
             if (suppressSync || cmbQuickCasStrength.SelectedItem == null) return;
@@ -4810,10 +5127,42 @@ public class SanLauncherWindow : Window
         depStack.Children.Add(pnlChecks);
 
         Border dllDiv = MakeDivider();
-        dllDiv.Margin = new Thickness(0, 12, 0, 12);
+        dllDiv.Margin = new Thickness(0, 12, 0, 10);
         depStack.Children.Add(dllDiv);
 
-        depStack.Children.Add(MakeSectionLabel("MANAGED RUNTIME DLLS"));
+        // Compact green summary bar shown when all managed DLLs are installed (toggles expanded list cleanly)
+        barManagedDllSummary = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 8, 12, 8),
+            Margin = new Thickness(0, 0, 0, 0),
+            Cursor = Cursors.Hand,
+            Visibility = Visibility.Collapsed
+        };
+        barManagedDllSummary.SetResourceReference(Border.BackgroundProperty, "OkSoft");
+        barManagedDllSummary.SetResourceReference(Border.BorderBrushProperty, "OkGreen");
+        lblManagedDllSummary = new TextBlock
+        {
+            Text = "All Runtime DLLs Installed  \u2022  Manage DLLs \u25BE",
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        lblManagedDllSummary.SetResourceReference(TextBlock.ForegroundProperty, "OkGreen");
+        barManagedDllSummary.Child = lblManagedDllSummary;
+        barManagedDllSummary.MouseLeftButtonUp += delegate
+        {
+            managedDllsUserExpanded = !managedDllsUserExpanded;
+            UpdateManagedDllCollapseState(true);
+        };
+        depStack.Children.Add(barManagedDllSummary);
+
+        pnlManagedDllExpandBody = new StackPanel { Margin = new Thickness(0) };
+
+        lblManagedDllsHeader = MakeSectionLabel("MANAGED RUNTIME DLLS");
+        lblManagedDllsHeader.Margin = new Thickness(0, 2, 0, 0);
+        pnlManagedDllExpandBody.Children.Add(lblManagedDllsHeader);
 
         Grid dlRow = new Grid { Margin = new Thickness(0, 8, 0, 0) };
         dlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -4835,16 +5184,16 @@ public class SanLauncherWindow : Window
         lblDllDownloadStatus.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
         Grid.SetColumn(lblDllDownloadStatus, 1);
         dlRow.Children.Add(lblDllDownloadStatus);
-        depStack.Children.Add(dlRow);
+        pnlManagedDllExpandBody.Children.Add(dlRow);
 
         pbDllDownload = MakeProgressBar(7);
         pbDllDownload.Margin = new Thickness(0, 8, 0, 0);
         pbDllDownload.Visibility = Visibility.Collapsed;
-        depStack.Children.Add(pbDllDownload);
+        pnlManagedDllExpandBody.Children.Add(pbDllDownload);
 
         pnlManagedDlls = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
         BuildManagedDllRows();
-        depStack.Children.Add(pnlManagedDlls);
+        pnlManagedDllExpandBody.Children.Add(pnlManagedDlls);
 
         TextBlock lblCasBuiltInNote = new TextBlock
         {
@@ -4854,7 +5203,9 @@ public class SanLauncherWindow : Window
             TextWrapping = TextWrapping.Wrap
         };
         lblCasBuiltInNote.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
-        depStack.Children.Add(lblCasBuiltInNote);
+        pnlManagedDllExpandBody.Children.Add(lblCasBuiltInNote);
+
+        depStack.Children.Add(pnlManagedDllExpandBody);
 
         sp.Children.Add(MakeCard(depStack));
 
@@ -4908,15 +5259,15 @@ public class SanLauncherWindow : Window
         btnSetupWarmup.Click += delegate { ToggleShaderWarmup(); };
         maint.Children.Add(btnSetupWarmup);
 
-        Button btnRe = MakeButton("Re-check", "BgInput", "FgPrimary", 95, 34, 12.5, false);
-        btnRe.Margin = new Thickness(0, 0, 10, 6);
-        btnRe.Click += delegate { DetectGpuHardware(); AutoValidateOrLocateGameExe(); TriggerCacheSizeScan(); RefreshAll(); SetStatusText(lblSetupFeedback, "Runtime health check updated.", "FgMuted"); };
-        maint.Children.Add(btnRe);
+        btnSetupRecheck = MakeButton("Re-check", "BgInput", "FgPrimary", 95, 34, 12.5, false);
+        btnSetupRecheck.Margin = new Thickness(0, 0, 10, 6);
+        btnSetupRecheck.Click += delegate { StartSetupRecheckAsync(); };
+        maint.Children.Add(btnSetupRecheck);
 
-        Button btnClear = MakeButton("Clear Shader Cache", "BgInput", "FgPrimary", 140, 34, 12.5, false);
-        btnClear.Margin = new Thickness(0, 0, 10, 6);
-        btnClear.Click += delegate { ClearCache(); };
-        maint.Children.Add(btnClear);
+        btnSetupClearCache = MakeButton("Clear Shader Cache", "BgInput", "FgPrimary", 140, 34, 12.5, false);
+        btnSetupClearCache.Margin = new Thickness(0, 0, 10, 6);
+        btnSetupClearCache.Click += delegate { ClearCache(); };
+        maint.Children.Add(btnSetupClearCache);
 
         Button btnOpen = MakeButton("Open Install Folder", "BgInput", "FgPrimary", 140, 34, 12.5, false);
         btnOpen.Margin = new Thickness(0, 0, 10, 6);
@@ -4958,7 +5309,7 @@ public class SanLauncherWindow : Window
             TextWrapping = TextWrapping.NoWrap,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-            Text = "Ready. Click 'Warm Up Shaders & Pipelines' to precompile pipelines into cache\\."
+            Text = "Ready. Click 'Warm Up Shaders & Pipelines' to precompile pipelines into cache."
         };
         txtWarmupLog.SetResourceReference(TextBox.BackgroundProperty, "BgInput");
         txtWarmupLog.SetResourceReference(TextBox.ForegroundProperty, "FgMuted");
@@ -5066,7 +5417,7 @@ public class SanLauncherWindow : Window
 
         StackPanel r1 = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 14, 0, 0) };
         Button btnBk = MakeButton("Backup Saves", "Accent", "AccentFg", 130, 36, 12.5, true);
-        btnBk.Click += delegate { BackupSaves(true); };
+        btnBk.Click += delegate { StartBackupSavesAsync(true); };
         r1.Children.Add(btnBk);
 
         Button btnRes = MakeButton("Restore Latest", "BgInput", "FgPrimary", 130, 36, 12.5, false);
@@ -5151,10 +5502,24 @@ public class SanLauncherWindow : Window
         };
         searchPlaceholder.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
 
+        if (settingsSearchTimer != null)
+            settingsSearchTimer.Stop();
+        settingsSearchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+        settingsSearchTimer.Tick += delegate
+        {
+            settingsSearchTimer.Stop();
+            if (!suppressSync && !windowClosing)
+                ShowSettingsCategory(activeSettingsGroup);
+        };
+
         txtSettingsSearch.TextChanged += delegate
         {
             searchPlaceholder.Visibility = string.IsNullOrEmpty(txtSettingsSearch.Text) ? Visibility.Visible : Visibility.Collapsed;
-            if (!suppressSync) ShowSettingsCategory(activeSettingsGroup);
+            if (!suppressSync)
+            {
+                settingsSearchTimer.Stop();
+                settingsSearchTimer.Start();
+            }
         };
         searchGrid.Children.Add(txtSettingsSearch);
         searchGrid.Children.Add(searchPlaceholder);
@@ -5165,7 +5530,11 @@ public class SanLauncherWindow : Window
         {
             if (!string.IsNullOrEmpty(txtSettingsSearch.Text))
             {
+                settingsSearchTimer.Stop();
+                suppressSync = true;
                 txtSettingsSearch.Text = "";
+                searchPlaceholder.Visibility = Visibility.Visible;
+                suppressSync = false;
                 ShowSettingsCategory(activeSettingsGroup);
             }
         };
@@ -5208,9 +5577,13 @@ public class SanLauncherWindow : Window
             if (MessageBox.Show("Reset in-game F10 settings back to launcher defaults?", "Reset F10 Settings",
                 MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
             f10Values.Clear();
+            upscalerUltraQuality = false;
+            if (string.Equals(consoleMode, "ps5-pro", StringComparison.OrdinalIgnoreCase))
+                consoleMode = "series-x";
             f10Values["taa"] = "default";
             f10Values["volumetrics_raymarch_resolution_unclamped"] = "off";
             f10Values["vrs_enabled"] = "on";
+            SaveLauncherConfig();
             SaveSettingsIni();
             ShowSettingsCategory(activeSettingsGroup);
             RefreshAll();
@@ -5282,10 +5655,27 @@ public class SanLauncherWindow : Window
         {
             pnlSettingsContent.Children.Clear();
             f10Combos.Clear();
+            f10Rows.Clear();
+            cmbSettingsGraphicsProfile = null;
+            chkSettingsHwRt = null;
+            rowSettingsHdrPaperWhite = null;
+            cmbSettingsHdrPaperWhite = null;
+            rowSettingsHdrPeakNits = null;
+            cmbSettingsHdrPeakNits = null;
+            rowSettingsCasSharpness = null;
+            sldSettingsCasSharpness = null;
+            rowSettingsFsrVersion = null;
+            cmbSettingsFsrVersion = null;
+            rowSettingsPsoWait = null;
+            cmbSettingsPsoWait = null;
+            rowSettingsAntiLag2Fg = null;
+            chkSettingsAntiLag2Fg = null;
             chkWeatherFix = null;
             chkSettingsSkipIntro = null;
             cmbSettingsTheme = null;
             txtSettingsCustomRes = null;
+
+            HashSet<string> renderedGeneralF10Keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             if (searching || category == "General")
             {
@@ -5294,15 +5684,23 @@ public class SanLauncherWindow : Window
                 dispCard.Children.Add(MakeSectionLabel("DISPLAY & PERFORMANCE"));
                 int dispCount = 0;
 
-                if (MatchesFilter(filter, "Graphics Profile Console Profile", "--console", consoleMode))
+                if (MatchesFilter(filter, "Graphics Profile Console Profile Series X PS5 Pro Series S", "--console", consoleMode))
                 {
+                    ComboBox cbProfile;
                     dispCard.Children.Add(MakeTitledComboRow(
                         "Graphics Profile",
-                        "Choose Xbox Series X for higher fidelity or Series S for lower VRAM usage.",
-                        "Flag: --console",
-                        new object[] { new ComboChoice("series-x", "Xbox Series X"), new ComboChoice("series-s", "Xbox Series S") },
+                        "Series X for full fidelity, PS5 Pro for enhanced RT/GI overrides, or Series S for lower VRAM usage.",
+                        "Flag: --console (PS5 Pro launches Series X + LARP_HW_RT=1 and applies 8 [untested] RT/GI overrides in settings.ini)",
+                        new object[]
+                        {
+                            new ComboChoice("series-x", "Series X"),
+                            new ComboChoice("ps5-pro", "PS5 Pro"),
+                            new ComboChoice("series-s", "Series S")
+                        },
                         consoleMode,
-                        delegate(string v) { consoleMode = v; SaveLauncherConfig(); RefreshAll(); }));
+                        delegate(string v) { SetGraphicsProfile(v, true); },
+                        out cbProfile));
+                    cmbSettingsGraphicsProfile = cbProfile;
                     dispCount++;
                 }
                 if (MatchesFilter(filter, "Frame Rate Cap FPS Cap", "LARP_FRAME_RATE", fpsCap))
@@ -5329,16 +5727,20 @@ public class SanLauncherWindow : Window
                 }
                 if (MatchesFilter(filter, "Hardware Ray Tracing RT", "LARP_HW_RT", ""))
                 {
+                    CheckBox rtCb;
                     dispCard.Children.Add(MakeTitledToggleRow(
                         "Hardware Ray Tracing",
                         "Enables hardware-accelerated ray-traced lighting and shadows on supported GPUs.",
                         "Uses your GPU's hardware ray-tracing cores when supported.",
                         hwRt,
-                        delegate(bool b) { hwRt = b; SaveLauncherConfig(); RefreshAll(); }));
+                        delegate(bool b) { hwRt = b; SaveLauncherConfig(); RefreshAll(); },
+                        out rtCb));
+                    chkSettingsHwRt = rtCb;
                     dispCount++;
                 }
-                if (MatchesFilter(filter, "Upscaler FSR 3.1 FSR 4 Intel XeSS libxess", "upscaler LARP_FSR_VERSION", fsrVersion))
+                if (MatchesFilter(filter, "Upscaler Backend FSR 3.1 FSR 4 Intel XeSS libxess", "upscaler LARP_FSR_VERSION", fsrVersion))
                 {
+                    ComboBox cbUpBackend;
                     dispCard.Children.Add(MakeTitledComboRow(
                         "Upscaler Backend",
                         "Select AMD FSR or Intel XeSS upscaling, or disable upscaling (synced with settings.ini).",
@@ -5351,8 +5753,13 @@ public class SanLauncherWindow : Window
                             new ComboChoice("off", "Off (Title TAA2)")
                         },
                         GetF10Value("upscaler"),
-                        delegate(string v) { SetF10Value("upscaler", v); }));
-                    dispCard.Children.Add(MakeTitledComboRow(
+                        delegate(string v) { SetF10Value("upscaler", v); },
+                        out cbUpBackend));
+                    f10Combos["upscaler"] = cbUpBackend;
+                    renderedGeneralF10Keys.Add("upscaler");
+
+                    ComboBox cbFsrVer;
+                    rowSettingsFsrVersion = MakeTitledComboRow(
                         "FSR Version",
                         "Choose FSR 3.1 (RDNA 2/3 safe) or FSR 4 (RDNA 4 / ML upscaling) or Auto.",
                         "Selects AMD FSR 3.1 or FSR 4 for upscaling and FSR frame generation.",
@@ -5363,7 +5770,10 @@ public class SanLauncherWindow : Window
                             new ComboChoice("4", "FSR 4")
                         },
                         fsrVersion,
-                        delegate(string v) { fsrVersion = v; SaveLauncherConfig(); RefreshAll(); }));
+                        delegate(string v) { fsrVersion = v; SaveLauncherConfig(); RefreshAll(); },
+                        out cbFsrVer);
+                    cmbSettingsFsrVersion = cbFsrVer;
+                    dispCard.Children.Add(rowSettingsFsrVersion);
                     dispCount++;
                 }
                 if (MatchesFilter(filter, "Native HDR10 Output Paper White Peak Nits", "LARP_HDR hdr hdr_paper_white hdr_peak_nits", ""))
@@ -5382,20 +5792,36 @@ public class SanLauncherWindow : Window
                             SaveSettingsIni();
                             RefreshAll();
                         }));
-                    dispCard.Children.Add(MakeTitledComboRow(
+                    ComboBox cbHdrPaper;
+                    rowSettingsHdrPaperWhite = MakeTitledComboRow(
                         "HDR Paper White (nits)",
                         "UI/HUD brightness on HDR10 displays (settings.ini: hdr_paper_white).",
                         "Controls UI and HUD brightness in HDR10 mode.",
                         new object[] { "default", "80", "100", "120", "150", "203", "250", "300", "400", "500" },
                         GetF10Value("hdr_paper_white"),
-                        delegate(string v) { SetF10Value("hdr_paper_white", v); }));
-                    dispCard.Children.Add(MakeTitledComboRow(
+                        delegate(string v) { SetF10Value("hdr_paper_white", v); },
+                        out cbHdrPaper);
+                    cmbSettingsHdrPaperWhite = cbHdrPaper;
+                    f10Combos["hdr_paper_white"] = cbHdrPaper;
+                    dispCard.Children.Add(rowSettingsHdrPaperWhite);
+
+                    ComboBox cbHdrPeak;
+                    rowSettingsHdrPeakNits = MakeTitledComboRow(
                         "HDR Peak Brightness (nits)",
                         "Display peak nits reported for HDR tone mapping (settings.ini: hdr_peak_nits).",
                         "Sets the display peak brightness reported for HDR tone mapping.",
                         new object[] { "default", "400", "600", "800", "1000", "1500", "2000", "4000" },
                         GetF10Value("hdr_peak_nits"),
-                        delegate(string v) { SetF10Value("hdr_peak_nits", v); }));
+                        delegate(string v) { SetF10Value("hdr_peak_nits", v); },
+                        out cbHdrPeak);
+                    cmbSettingsHdrPeakNits = cbHdrPeak;
+                    f10Combos["hdr_peak_nits"] = cbHdrPeak;
+                    dispCard.Children.Add(rowSettingsHdrPeakNits);
+
+                    renderedGeneralF10Keys.Add("hdr");
+                    renderedGeneralF10Keys.Add("hdr_paper_white");
+                    renderedGeneralF10Keys.Add("hdr_peak_nits");
+
                     Border hdrCallout = new Border
                     {
                         CornerRadius = new CornerRadius(8),
@@ -5438,6 +5864,10 @@ public class SanLauncherWindow : Window
                         "settings.ini: lens_flares",
                         !string.Equals(GetF10Value("lens_flares"), "off", StringComparison.OrdinalIgnoreCase),
                         delegate(bool b) { SetF10Value("lens_flares", b ? "on" : "off"); }));
+                    renderedGeneralF10Keys.Add("depth_of_field");
+                    renderedGeneralF10Keys.Add("vignette");
+                    renderedGeneralF10Keys.Add("film_grain");
+                    renderedGeneralF10Keys.Add("lens_flares");
                     dispCount++;
                 }
                 if (MatchesFilter(filter, "Smooth Frame Pacing Even Frame Pacing", "LARP_EVEN_PACING", ""))
@@ -5525,12 +5955,12 @@ public class SanLauncherWindow : Window
                 StackPanel visCard = new StackPanel();
                 visCard.Children.Add(MakeSectionLabel("VISUALS & SHARPENING"));
                 int visCount = 0;
-                if (MatchesFilter(filter, "Anisotropic Filtering Texture Filtering", "LARP_ANISOTROPY", anisotropyLevel))
+                if (MatchesFilter(filter, "Anisotropic Filtering Texture Filtering", "LARP_ANISOTROPY anisotropy", anisotropyLevel))
                 {
                     visCard.Children.Add(MakeTitledComboRow(
                         "Anisotropic Filtering",
                         "Overrides texture sampler anisotropy across the title (also live-toggleable in F10).",
-                        "LARP_ANISOTROPY (Auto / 2x / 4x / 8x / 16x)",
+                        "LARP_ANISOTROPY / settings.ini: anisotropy (Auto / 2x / 4x / 8x / 16x)",
                         new object[]
                         {
                             new ComboChoice("Auto", "Auto (Title Default)"),
@@ -5546,14 +5976,15 @@ public class SanLauncherWindow : Window
                             SaveLauncherConfig();
                             SetWave6F10Value("anisotropy", AnisotropyToIni(v));
                         }));
+                    renderedGeneralF10Keys.Add("anisotropy");
                     visCount++;
                 }
-                if (MatchesFilter(filter, "Sharpening Mode CAS NIS FidelityFX", "LARP_SHARPEN_MODE", sharpenMode))
+                if (MatchesFilter(filter, "Sharpening Mode CAS NIS FidelityFX", "LARP_SHARPEN_MODE sharpen_mode", sharpenMode))
                 {
                     visCard.Children.Add(MakeTitledComboRow(
                         "Sharpening Mode",
                         "Selects post-upscale sharpener: Auto (FSR RCAS / DLSS NIS), AMD CAS, NVIDIA NIS, or Off.",
-                        "LARP_SHARPEN_MODE (Auto / CAS / NIS / Off)",
+                        "LARP_SHARPEN_MODE / settings.ini: sharpen_mode (Auto / CAS / NIS / Off)",
                         new object[]
                         {
                             new ComboChoice("auto", "Auto"),
@@ -5568,32 +5999,38 @@ public class SanLauncherWindow : Window
                             SaveLauncherConfig();
                             SetWave6F10Value("sharpen_mode", SharpenModeToIni(v));
                         }));
+                    renderedGeneralF10Keys.Add("sharpen_mode");
                     visCount++;
                 }
-                if (MatchesFilter(filter, "CAS Sharpness Strength", "LARP_CAS_SHARPNESS", casSharpness.ToString("0.00", CultureInfo.InvariantCulture)))
+                if (MatchesFilter(filter, "CAS Sharpness Strength", "LARP_CAS_SHARPNESS cas_sharpness", casSharpness.ToString("0.0", CultureInfo.InvariantCulture)))
                 {
-                    visCard.Children.Add(MakeTitledSliderRow(
+                    Slider casSlider;
+                    rowSettingsCasSharpness = MakeTitledSliderRow(
                         "CAS Sharpness",
-                        "Sharpening strength when CAS mode is active (0.0 to 1.0, default 0.5).",
-                        "LARP_CAS_SHARPNESS (0.0-1.0, default 0.5)",
+                        "Sharpening strength when CAS mode is active (0.0 to 1.0 in 0.1 steps, default 0.5).",
+                        "LARP_CAS_SHARPNESS / settings.ini: cas_sharpness (0.0\u20131.0, step 0.1, default 0.5)",
                         0.0,
                         1.0,
-                        0.05,
-                        casSharpness,
+                        0.1,
+                        Math.Round(casSharpness, 1, MidpointRounding.AwayFromZero),
                         delegate(double val)
                         {
-                            casSharpness = Math.Round(val, 2);
+                            casSharpness = Math.Round(val, 1, MidpointRounding.AwayFromZero);
                             SaveLauncherConfig();
                             SetWave6F10Value("cas_sharpness", CasSharpnessToIni(casSharpness));
-                        }));
+                        },
+                        out casSlider);
+                    sldSettingsCasSharpness = casSlider;
+                    visCard.Children.Add(rowSettingsCasSharpness);
+                    renderedGeneralF10Keys.Add("cas_sharpness");
                     visCount++;
                 }
-                if (MatchesFilter(filter, "Pre-Upscale Firefly Filter Lighting", "LARP_LIGHTING_FILTER", ""))
+                if (MatchesFilter(filter, "Pre-Upscale Firefly Filter Lighting", "LARP_LIGHTING_FILTER lighting_filter", ""))
                 {
                     visCard.Children.Add(MakeTitledToggleRow(
                         "Pre-Upscale Firefly Filter",
                         "Reduces single-frame specular fireflies ahead of upscaling (also live-toggleable in F10).",
-                        "LARP_LIGHTING_FILTER (On / Off, default On)",
+                        "LARP_LIGHTING_FILTER / settings.ini: lighting_filter (On / Off, default On)",
                         lightingFilter,
                         delegate(bool b)
                         {
@@ -5601,14 +6038,15 @@ public class SanLauncherWindow : Window
                             SaveLauncherConfig();
                             SetWave6F10Value("lighting_filter", b ? "default" : "off");
                         }));
+                    renderedGeneralF10Keys.Add("lighting_filter");
                     visCount++;
                 }
-                if (MatchesFilter(filter, "Interior Peak Limiter Diffuse", "LARP_NORT_INTERIOR_FIX", ""))
+                if (MatchesFilter(filter, "Interior Peak Limiter Diffuse", "LARP_NORT_INTERIOR_FIX interior_fix", ""))
                 {
                     visCard.Children.Add(MakeTitledToggleRow(
                         "Interior Peak Limiter",
                         "Suppresses bright single-frame orange-dot diffuse peaks in dark interiors (live in F10).",
-                        "LARP_NORT_INTERIOR_FIX (On / Off, default On)",
+                        "LARP_NORT_INTERIOR_FIX / settings.ini: interior_fix (On / Off, default On)",
                         interiorPeakLimiter,
                         delegate(bool b)
                         {
@@ -5616,6 +6054,7 @@ public class SanLauncherWindow : Window
                             SaveLauncherConfig();
                             SetWave6F10Value("interior_fix", b ? "default" : "off");
                         }));
+                    renderedGeneralF10Keys.Add("interior_fix");
                     visCount++;
                 }
                 if (MatchesFilter(filter, "Ultrawide 8-Part Split Indirect", "LARP_SPLIT8", ultrawideSplit8))
@@ -5640,18 +6079,21 @@ public class SanLauncherWindow : Window
                 StackPanel perfCard = new StackPanel();
                 perfCard.Children.Add(MakeSectionLabel("PERFORMANCE & AUDIO"));
                 int perfCount = 0;
-                if (MatchesFilter(filter, "CPU Profile Physical Cores Subrender Workers Audio Priority", "LARP_SUBRENDER_WORKERS LARP_AUDIO_PRIO", cpuProfile))
+                if (MatchesFilter(filter, "CPU Profile Physical Cores Subrender Workers Audio Priority XMA Record Priority", "LARP_SUBRENDER_WORKERS LARP_OPT_RECORD_PRIORITY LARP_AUDIO_PRIO LARP_XMA_PRIORITY LARP_PRELOAD_THREADS", cpuProfile))
                 {
                     perfCard.Children.Add(MakeTitledComboRow(
                         "CPU Profile",
-                        "Tunes subrender worker threads and audio priority for your physical CPU core count.",
-                        "Detected " + detectedPhysicalCores + " physical / " + Environment.ProcessorCount + " logical cores (Auto \u2192 " + GetEffectiveCpuTier() + ").",
+                        "Tunes subrender workers, record priority, audio/XMA priorities, and auto compile threads for your physical core count.",
+                        "Detected " + detectedPhysicalCores + " physical / " + Environment.ProcessorCount + " logical cores (Auto \u2192 " + GetEffectiveCpuTier() + ").\n" +
+                        "\u2022 6-Core (<=6C): 5 workers, record priority Off (0), TIME_CRITICAL audio (15), HIGHEST XMA (2), Auto preload \u2192 low.\n" +
+                        "\u2022 8-Core (7\u201310C): 6 workers (5 on constrained RAM/VRAM), record priority On (1), audio prio 2, XMA prio 1, Auto preload.\n" +
+                        "\u2022 12+ Core (>=12C): 8 workers (6 on constrained RAM/VRAM), record priority On (1), audio prio 2, XMA prio 1, Auto preload.",
                         new object[]
                         {
                             new ComboChoice("Auto", "Auto (" + detectedPhysicalCores + "C \u2192 " + GetEffectiveCpuTier() + ")"),
-                            new ComboChoice("6-Core", "6-Core (<=6C: 4 Workers + Audio Prio)"),
-                            new ComboChoice("8-Core", "8-Core (7-10C: Balanced v1.5.2)"),
-                            new ComboChoice("12+ Core", "12+ Core (12+C: High-Core)")
+                            new ComboChoice("6-Core", "6-Core (<=6C: 5W, Audio TC, Low Preload)"),
+                            new ComboChoice("8-Core", "8-Core (7\u201310C: 6W, Max FPS, Audio +2)"),
+                            new ComboChoice("12+ Core", "12+ Core (>=12C: 8W, Max FPS, Audio +2)")
                         },
                         cpuProfile,
                         delegate(string v) { cpuProfile = v; SaveLauncherConfig(); RefreshAll(); }));
@@ -5792,6 +6234,7 @@ public class SanLauncherWindow : Window
                         delegate(bool b) { OnWeatherFixToggled(b); },
                         out wCb));
                     chkWeatherFix = wCb;
+                    renderedGeneralF10Keys.Add("weather_fix");
                     inputCount++;
                 }
                 if (MatchesFilter(filter, "Skip Intro Videos", "-skipToIIS", ""))
@@ -5943,13 +6386,17 @@ public class SanLauncherWindow : Window
                 }
                 if (MatchesFilter(filter, "PSO Wait Limit", "LARP_PIPELINE_WAIT_MS", psoWait))
                 {
-                    advInner.Children.Add(MakeTitledComboRow(
+                    ComboBox cbPsoWait;
+                    rowSettingsPsoWait = MakeTitledComboRow(
                         "PSO Wait Limit",
                         "Maximum milliseconds to wait for a missing pipeline state before deferring.",
                         "Caps how long a frame waits for a new shader pipeline before deferring.",
                         new object[] { new ComboChoice("0", "0 ms (Recommended)"), new ComboChoice("1", "1 ms"), new ComboChoice("8", "8 ms") },
                         psoWait,
-                        delegate(string v) { psoWait = v; SaveLauncherConfig(); RefreshAll(); }));
+                        delegate(string v) { psoWait = v; SaveLauncherConfig(); RefreshAll(); },
+                        out cbPsoWait);
+                    cmbSettingsPsoWait = cbPsoWait;
+                    advInner.Children.Add(rowSettingsPsoWait);
                     advCount++;
                 }
                 if (MatchesFilter(filter, "Precompile Pipelines Before Menu", "LARP_PIPELINE_HOLD", ""))
@@ -5969,7 +6416,7 @@ public class SanLauncherWindow : Window
                         "Compiles newly encountered shaders on background threads during gameplay.",
                         "Keeps frame times smooth by compiling new shaders asynchronously.",
                         asyncCompile,
-                        delegate(bool b) { asyncCompile = b; SaveLauncherConfig(); }));
+                        delegate(bool b) { asyncCompile = b; SaveLauncherConfig(); RefreshAll(); }));
                     advCount++;
                 }
                 if (MatchesFilter(filter, "Skip Empty Command Lists", "LARP_SKIP_EMPTY_LISTS", ""))
@@ -6068,7 +6515,11 @@ public class SanLauncherWindow : Window
                     pnlSettingsContent.Children.Add(advExp);
                 }
 
-                if (!searching) return;
+                if (!searching)
+                {
+                    UpdateDependencyGuards();
+                    return;
+                }
             }
 
             StackPanel f10Card = new StackPanel();
@@ -6080,6 +6531,7 @@ public class SanLauncherWindow : Window
             for (int i = 0; i < AllF10Options.Length; i++)
             {
                 F10Option opt = AllF10Options[i];
+                if (searching && renderedGeneralF10Keys.Contains(opt.Key)) continue;
                 if (!searching && category != "All F10" && opt.Group != category) continue;
                 bool matchedF10 = MatchesFilter(filter, opt.Label, opt.Key, opt.Group) ||
                     (opt.Key == "resolution" && MatchesFilter(filter, "Custom WxH Display", "resolution", "HUD"));
@@ -6135,6 +6587,7 @@ public class SanLauncherWindow : Window
                     AttachRowTooltipBadge(row, cb, "Frame Gen adds GPU/scheduling overhead and can reduce base smoothness when CPU-bound. XeSS FG works across vendors via its own swap chain (takes effect next start).");
                 }
                 f10Combos[opt.Key] = cb;
+                f10Rows[opt.Key] = row;
                 f10Card.Children.Add(row);
                 f10Count++;
 
@@ -6166,7 +6619,8 @@ public class SanLauncherWindow : Window
 
                 if (opt.Key == "upscaler" && !searching && category == "Picture")
                 {
-                    f10Card.Children.Add(MakeTitledComboRow(
+                    ComboBox cbPicFsrVer;
+                    rowSettingsFsrVersion = MakeTitledComboRow(
                         "FSR Version",
                         "Pin AMD FSR 3.1 or FSR 4 (RDNA 4) for upscaling and FSR frame generation.",
                         "Selects AMD FSR 3.1 or FSR 4 for upscaling and FSR frame generation.",
@@ -6177,18 +6631,25 @@ public class SanLauncherWindow : Window
                             new ComboChoice("4", "FSR 4")
                         },
                         fsrVersion,
-                        delegate(string v) { fsrVersion = v; SaveLauncherConfig(); RefreshAll(); }));
+                        delegate(string v) { fsrVersion = v; SaveLauncherConfig(); RefreshAll(); },
+                        out cbPicFsrVer);
+                    cmbSettingsFsrVersion = cbPicFsrVer;
+                    f10Card.Children.Add(rowSettingsFsrVersion);
                     f10Count++;
                 }
 
                 if (opt.Key == "antilag2")
                 {
-                    f10Card.Children.Add(MakeTitledToggleRow(
+                    CheckBox cbAl2Fg;
+                    rowSettingsAntiLag2Fg = MakeTitledToggleRow(
                         "Anti-Lag 2 Frame Gen Signals (Opt-In)",
-                        "Keeps Anti-Lag 2 active while Frame Generation runs. Default OFF — may trigger driver pacer clamping on some setups.",
+                        "Keeps Anti-Lag 2 active while Frame Generation runs. Default OFF \u2014 may trigger driver pacer clamping on some setups.",
                         "Opt-in only (default OFF): pairs Anti-Lag 2 signals with Frame Generation.",
                         antiLag2Fg,
-                        delegate(bool b) { antiLag2Fg = b; SaveLauncherConfig(); }));
+                        delegate(bool b) { antiLag2Fg = b; SaveLauncherConfig(); },
+                        out cbAl2Fg);
+                    chkSettingsAntiLag2Fg = cbAl2Fg;
+                    f10Card.Children.Add(rowSettingsAntiLag2Fg);
                     f10Count++;
                 }
 
@@ -6241,10 +6702,126 @@ public class SanLauncherWindow : Window
                 emptyTb.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
                 pnlSettingsContent.Children.Add(emptyTb);
             }
+            UpdateDependencyGuards();
         }
         finally
         {
             suppressSync = false;
+        }
+    }
+
+    private static void ApplyFieldEnabledState(TextBlock label, Control control, bool enabled, string activeTip, string disabledTip)
+    {
+        if (label != null)
+        {
+            label.Opacity = enabled ? 1.0 : 0.55;
+            label.SetResourceReference(TextBlock.ForegroundProperty, enabled ? "FgSecondary" : "FgDisabled");
+            label.ToolTip = enabled ? activeTip : disabledTip;
+        }
+        if (control != null)
+        {
+            control.IsEnabled = enabled;
+            ToolTipService.SetShowOnDisabled(control, true);
+            control.ToolTip = enabled ? activeTip : disabledTip;
+        }
+    }
+
+    private static void ApplyRowEnabledState(UIElement row, Control primaryControl, bool enabled, string disabledTip)
+    {
+        if (row == null && primaryControl == null) return;
+        FrameworkElement fe = row as FrameworkElement;
+        if (fe != null)
+        {
+            if (fe.Tag == null && fe.ToolTip is string)
+                fe.Tag = fe.ToolTip;
+            fe.IsEnabled = enabled;
+            fe.Opacity = enabled ? 1.0 : 0.56;
+            ToolTipService.SetShowOnDisabled(fe, true);
+            if (!enabled && !string.IsNullOrEmpty(disabledTip))
+                fe.ToolTip = disabledTip;
+            else if (enabled && fe.Tag is string)
+                fe.ToolTip = (string)fe.Tag;
+        }
+        if (primaryControl != null)
+        {
+            primaryControl.IsEnabled = enabled;
+            ToolTipService.SetShowOnDisabled(primaryControl, true);
+            if (!enabled && !string.IsNullOrEmpty(disabledTip))
+                primaryControl.ToolTip = disabledTip;
+        }
+    }
+
+    private void UpdateDependencyGuards()
+    {
+        string upscalerVal = GetF10Value("upscaler");
+        bool upscalerOff = string.Equals(upscalerVal, "off", StringComparison.OrdinalIgnoreCase);
+        bool upscalerXess = string.Equals(upscalerVal, "xess", StringComparison.OrdinalIgnoreCase);
+        string fgMode = GetF10Value("frame_generation");
+        string fgBackend = GetF10Value("frame_generator");
+        bool fgActive = !string.Equals(GetQuickFrameGenChoice(), "off", StringComparison.OrdinalIgnoreCase);
+        bool fgIsFsr = !string.Equals(fgMode, "off", StringComparison.OrdinalIgnoreCase) &&
+                       string.Equals(fgBackend, "fsr", StringComparison.OrdinalIgnoreCase);
+        bool fgIsXess = string.Equals(fgBackend, "xess", StringComparison.OrdinalIgnoreCase);
+        bool antiLag2On = string.Equals(GetF10Value("antilag2"), "on", StringComparison.OrdinalIgnoreCase);
+
+        bool hdrChildEnabled = hdrEnabled;
+        bool casChildEnabled = string.Equals(sharpenMode, "cas", StringComparison.OrdinalIgnoreCase);
+        bool fsrVersionEnabled = (!upscalerOff && !upscalerXess) || fgIsFsr;
+        bool upscalerQualityEnabled = !upscalerOff;
+        bool psoWaitEnabled = !asyncCompile;
+        bool antiLag2FgEnabled = fgActive && !fgIsXess && antiLag2On;
+
+        // Play -> Quick Tuning guards
+        ApplyFieldEnabledState(
+            lblQuickFsrQuality,
+            cmbQuickFsr,
+            upscalerQualityEnabled,
+            "Internal render resolution scale for the active upscaler (AMD FSR or Intel XeSS).",
+            "Disabled because Upscaler Backend is set to Off.");
+
+        ApplyFieldEnabledState(
+            lblQuickFsrVersion,
+            cmbQuickFsrVersion,
+            fsrVersionEnabled,
+            "Select AMD FSR 3.1 or FSR 4 (4.1.2) upscaling (enabled on RDNA 3 & RDNA 4).",
+            "Disabled because Upscaler Backend is XeSS or Off (and Frame Generator is not FSR).");
+
+        ApplyFieldEnabledState(
+            lblQuickCasStrength,
+            cmbQuickCasStrength,
+            casChildEnabled,
+            "CAS sharpening strength (0.0 to 1.0, default 0.5). Synced live with settings.ini (cas_sharpness).",
+            "Disabled unless Sharpening Mode is set to CAS.");
+
+        // Settings -> General / Picture / Frame Gen / All F10 guards
+        ApplyRowEnabledState(rowSettingsHdrPaperWhite, cmbSettingsHdrPaperWhite, hdrChildEnabled, "Enable Native HDR10 to adjust HDR Paper White.");
+        ApplyRowEnabledState(rowSettingsHdrPeakNits, cmbSettingsHdrPeakNits, hdrChildEnabled, "Enable Native HDR10 to adjust HDR Peak Brightness.");
+        ApplyRowEnabledState(rowSettingsCasSharpness, sldSettingsCasSharpness, casChildEnabled, "Select CAS in Sharpening Mode to adjust CAS Sharpness.");
+        ApplyRowEnabledState(rowSettingsFsrVersion, cmbSettingsFsrVersion, fsrVersionEnabled, "Disabled when Upscaler Backend is XeSS or Off (and Frame Generator is not FSR).");
+        ApplyRowEnabledState(rowSettingsPsoWait, cmbSettingsPsoWait, psoWaitEnabled, "Disabled while Async Shader Compile is On (wait limit is bypassed).");
+        ApplyRowEnabledState(rowSettingsAntiLag2Fg, chkSettingsAntiLag2Fg, antiLag2FgEnabled, "Requires Frame Generation On (non-XeSS) and AMD Anti-Lag 2 On.");
+
+        UIElement f10Row;
+        ComboBox f10Cb;
+        if (f10Rows.TryGetValue("hdr_paper_white", out f10Row))
+        {
+            f10Combos.TryGetValue("hdr_paper_white", out f10Cb);
+            ApplyRowEnabledState(f10Row, f10Cb, hdrChildEnabled, "Enable Native HDR10 to adjust HDR Paper White.");
+        }
+        if (f10Rows.TryGetValue("hdr_peak_nits", out f10Row))
+        {
+            f10Combos.TryGetValue("hdr_peak_nits", out f10Cb);
+            ApplyRowEnabledState(f10Row, f10Cb, hdrChildEnabled, "Enable Native HDR10 to adjust HDR Peak Brightness.");
+        }
+        if (f10Rows.TryGetValue("cas_sharpness", out f10Row))
+        {
+            f10Combos.TryGetValue("cas_sharpness", out f10Cb);
+            ApplyRowEnabledState(f10Row, f10Cb, casChildEnabled, "Select CAS in Sharpening Mode to adjust CAS Sharpness.");
+        }
+        if (f10Rows.TryGetValue("upscaler_mode", out f10Row))
+        {
+            f10Combos.TryGetValue("upscaler_mode", out f10Cb);
+            ApplyRowEnabledState(f10Row, f10Cb, upscalerQualityEnabled, "Disabled because Upscaler Backend is set to Off.");
         }
     }
 
@@ -6256,7 +6833,7 @@ public class SanLauncherWindow : Window
         {
             bool exeOk = !string.IsNullOrEmpty(gameExe) && File.Exists(gameExe);
             bool larpOk = File.Exists(System.IO.Path.Combine(baseDir, "bin", "larp.exe"));
-            AgilitySdkCacheEntry agilityState = GetOrComputeAgilitySdkState();
+            AgilitySdkCacheEntry agilityState = GetAgilitySdkStateNonBlocking();
             bool d3dOk = agilityState.Ok;
             bool d3dMismatch = agilityState.Mismatch;
             string d3dCheckLabel = agilityState.CheckLabel;
@@ -6514,15 +7091,32 @@ public class SanLauncherWindow : Window
             string fpsShow = (fpsCap == "Default (F10)") ? ("F10 (" + GetF10Value("frame_rate") + ")") : (fpsCap + " FPS");
             if (lblPlaySummary != null)
             {
-                string summaryLine = (consoleMode == "series-x" ? "Series X" : "Series S")
+                string summaryLine = GetConsoleProfileDisplayName(consoleMode)
                     + "  \u2022  " + fpsShow
                     + "  \u2022  " + (resShow == "default" ? ("Auto (" + outW + "x" + outH + ")") : resShow)
                     + "  \u2022  " + fsrDisplay
-                    + "  \u2022  " + (hwRt ? "RT On" : "RT Off")
+                    + "  \u2022  " + ((hwRt || string.Equals(consoleMode, "ps5-pro", StringComparison.OrdinalIgnoreCase)) ? "RT On" : "RT Off")
                     + "  \u2022  Even Frame Pacing: " + (evenPacing ? "On" : "Off");
                 lblPlaySummary.Text = summaryLine;
                 lblPlaySummary.ToolTip = summaryLine;
             }
+
+            if (cmbSettingsGraphicsProfile != null)
+                SelectComboValue(cmbSettingsGraphicsProfile, consoleMode);
+            if (chkSettingsHwRt != null)
+                chkSettingsHwRt.IsChecked = hwRt;
+            if (cmbSettingsFsrVersion != null)
+                SelectComboValue(cmbSettingsFsrVersion, string.IsNullOrEmpty(fsrVersion) ? "auto" : fsrVersion);
+            if (cmbSettingsPsoWait != null)
+                SelectComboValue(cmbSettingsPsoWait, psoWait);
+            if (sldSettingsCasSharpness != null)
+            {
+                double snappedCas = Math.Round(casSharpness, 1, MidpointRounding.AwayFromZero);
+                if (Math.Abs(sldSettingsCasSharpness.Value - snappedCas) > 0.001)
+                    sldSettingsCasSharpness.Value = snappedCas;
+            }
+
+            UpdateDependencyGuards();
 
             if (cmbSetupAdapter != null)
                 PopulateComboChoices(cmbSetupAdapter, BuildAdapterChoices(), selectedAdapter);
@@ -6593,47 +7187,149 @@ public class SanLauncherWindow : Window
             if (lblSidebarUpdateText != null && !string.IsNullOrEmpty(pendingUpdateVersion))
                 lblSidebarUpdateText.Text = "Update available: v" + pendingUpdateVersion;
 
-            string saveRoot = System.IO.Path.Combine(baseDir, "data", "7952987A");
-            string savesDir = System.IO.Path.Combine(saveRoot, "saves");
-            string storageDir = System.IO.Path.Combine(saveRoot, "storage");
-            bool hasSaves = Directory.Exists(savesDir);
-            bool hasStorage = Directory.Exists(storageDir);
-            if (lblSaveStatus != null)
-            {
-                if (hasSaves || hasStorage)
-                {
-                    DateTime mod = GetLatestWriteTime(hasSaves ? savesDir : storageDir);
-                    if (hasSaves && hasStorage)
-                    {
-                        DateTime stMod = GetLatestWriteTime(storageDir);
-                        if (stMod > mod) mod = stMod;
-                    }
-                    string partDesc = (hasSaves && hasStorage) ? "saves + storage ready" : (hasSaves ? "saves ready (no storage yet)" : "storage ready (no saves yet)");
-                    lblSaveStatus.Text = "Active slot: " + partDesc + " (updated " + mod.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + ")";
-                    lblSaveStatus.SetResourceReference(TextBlock.ForegroundProperty, "OkGreen");
-                }
-                else
-                {
-                    lblSaveStatus.Text = "No local save yet \u2014 import existing saves or launch to start fresh.";
-                    lblSaveStatus.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
-                }
-            }
+            if (btnSetupRecheck != null)
+                btnSetupRecheck.IsEnabled = !setupRecheckRunning;
+            if (btnSetupClearCache != null)
+                btnSetupClearCache.IsEnabled = !cacheClearRunning;
 
-            string bkDir = System.IO.Path.Combine(baseDir, "data", "backups");
-            string[] bkDirs = Directory.Exists(bkDir) ? Directory.GetDirectories(bkDir) : new string[0];
-            Array.Sort(bkDirs, StringComparer.OrdinalIgnoreCase);
-            if (lblBackupCount != null)
-            {
-                if (bkDirs.Length > 0)
-                    lblBackupCount.Text = "Safety backups stored: " + bkDirs.Length + " (latest: " + System.IO.Path.GetFileName(bkDirs[bkDirs.Length - 1]) + ")";
-                else
-                    lblBackupCount.Text = "Safety backups stored: 0";
-            }
+            UpdateSaveStatusLabels();
         }
         finally
         {
             suppressSync = false;
         }
+    }
+
+    private void UpdateSaveStatusLabels()
+    {
+        if (lblSaveStatus != null)
+        {
+            if (!saveScanCompleted && saveScanRunning)
+            {
+                lblSaveStatus.Text = "Scanning active save slot...";
+                lblSaveStatus.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+            }
+            else if (cachedHasSaves || cachedHasStorage)
+            {
+                string partDesc = (cachedHasSaves && cachedHasStorage)
+                    ? "saves + storage ready"
+                    : (cachedHasSaves ? "saves ready (no storage yet)" : "storage ready (no saves yet)");
+                string timePart = cachedSaveLatestTime > DateTime.MinValue
+                    ? (" (updated " + cachedSaveLatestTime.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + ")")
+                    : "";
+                lblSaveStatus.Text = "Active slot: " + partDesc + timePart;
+                lblSaveStatus.SetResourceReference(TextBlock.ForegroundProperty, "OkGreen");
+            }
+            else
+            {
+                lblSaveStatus.Text = "No local save yet \u2014 import existing saves or launch to start fresh.";
+                lblSaveStatus.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+            }
+        }
+
+        if (lblBackupCount != null)
+        {
+            if (cachedBackupCount > 0 && !string.IsNullOrEmpty(cachedLatestBackupName))
+                lblBackupCount.Text = "Safety backups stored: " + cachedBackupCount + " (latest: " + cachedLatestBackupName + ")";
+            else
+                lblBackupCount.Text = "Safety backups stored: " + cachedBackupCount;
+        }
+    }
+
+    private void TriggerSaveStatusScan()
+    {
+        if (saveScanRunning) return;
+        saveScanRunning = true;
+        string saveRoot = System.IO.Path.Combine(baseDir, "data", "7952987A");
+        string savesDir = System.IO.Path.Combine(saveRoot, "saves");
+        string storageDir = System.IO.Path.Combine(saveRoot, "storage");
+        string bkDir = System.IO.Path.Combine(baseDir, "data", "backups");
+
+        Task.Run(delegate
+        {
+            bool hasSaves = Directory.Exists(savesDir);
+            bool hasStorage = Directory.Exists(storageDir);
+            DateTime mod = DateTime.MinValue;
+            if (hasSaves) mod = GetLatestWriteTime(savesDir);
+            if (hasStorage)
+            {
+                DateTime stMod = GetLatestWriteTime(storageDir);
+                if (stMod > mod) mod = stMod;
+            }
+            string[] bkDirs = SafeGetDirectories(bkDir);
+            Array.Sort(bkDirs, StringComparer.OrdinalIgnoreCase);
+            int bkCount = bkDirs.Length;
+            string latestBk = bkCount > 0 ? System.IO.Path.GetFileName(bkDirs[bkCount - 1]) : "";
+
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    cachedHasSaves = hasSaves;
+                    cachedHasStorage = hasStorage;
+                    cachedSaveLatestTime = mod;
+                    cachedBackupCount = bkCount;
+                    cachedLatestBackupName = latestBk;
+                    saveScanCompleted = true;
+                    saveScanRunning = false;
+                    if (!windowClosing)
+                        UpdateSaveStatusLabels();
+                }));
+            }
+            catch
+            {
+                saveScanRunning = false;
+            }
+        });
+    }
+
+    private void StartSetupRecheckAsync()
+    {
+        if (setupRecheckRunning) return;
+        setupRecheckRunning = true;
+        if (btnSetupRecheck != null) btnSetupRecheck.IsEnabled = false;
+        SetStatusText(lblSetupFeedback, "Re-checking GPU, runtime DLLs, and game installation...", "FgMuted");
+
+        string curAdapter = selectedAdapter;
+        string curExe = gameExe;
+        string curDir = gameDir;
+        string appBase = baseDir;
+        InvalidateAgilitySdkCache();
+
+        Task.Run(delegate
+        {
+            GpuProbeSnapshot gpu = ProbeGpuHardware(curAdapter);
+            string foundExe, foundDir;
+            bool saveNeeded;
+            ProbeGameExe(curExe, curDir, appBase, out foundExe, out foundDir, out saveNeeded);
+            GetOrComputeAgilitySdkState();
+            ComputeLarpCacheStamp();
+
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    setupRecheckRunning = false;
+                    if (windowClosing) return;
+                    ApplyGpuProbeSnapshot(gpu);
+                    if (string.IsNullOrEmpty(gameExe) || !File.Exists(gameExe))
+                    {
+                        gameExe = foundExe;
+                        gameDir = foundDir;
+                        if (saveNeeded)
+                            SaveLauncherConfig();
+                    }
+                    TriggerCacheSizeScan();
+                    TriggerSaveStatusScan();
+                    RefreshAll();
+                    SetStatusText(lblSetupFeedback, "Runtime health check updated.", "FgMuted");
+                }));
+            }
+            catch
+            {
+                setupRecheckRunning = false;
+            }
+        });
     }
 
     private void ApplyRecommendedPreset()
@@ -6734,6 +7430,8 @@ public class SanLauncherWindow : Window
         directReads = "Auto";
 
         // Preserve user preferences: skipIntro, hdrEnabled, weather_fix, depthOfField, ultimatePack, viceCityPack, themeMode are NEVER touched.
+        ClearPs5ProUntestedOverrides();
+        upscalerUltraQuality = false;
         f10Values["resolution"] = targetRes;
         f10Values["upscaler"] = "fsr";
         f10Values["upscaler_mode"] = targetFsrMode;
@@ -6758,7 +7456,7 @@ public class SanLauncherWindow : Window
 
         string budgetNote = streamBudget == "Auto" ? "Auto VRAM/Stream" : (streamBudget + " MB Stream");
         string summary = "Applied " + tierLabel + " preset: "
-            + (consoleMode == "series-x" ? "Series X" : "Series S")
+            + GetConsoleProfileDisplayName(consoleMode)
             + ", 60 FPS, " + targetRes + " FSR " + (targetFsrMode == "balanced" ? "Balanced" : "Quality")
             + ", " + (hwRt ? "RT On" : "RT Off")
             + ", " + budgetNote
@@ -6971,11 +7669,41 @@ public class SanLauncherWindow : Window
         }
     }
 
+    private void UpdateManagedDllCollapseState(bool allInstalled)
+    {
+        if (barManagedDllSummary == null || pnlManagedDllExpandBody == null) return;
+
+        bool forceExpand = !allInstalled || IsDllBusy();
+        if (forceExpand)
+        {
+            barManagedDllSummary.Visibility = Visibility.Collapsed;
+            pnlManagedDllExpandBody.Visibility = Visibility.Visible;
+            pnlManagedDllExpandBody.Margin = new Thickness(0);
+            if (lblManagedDllsHeader != null)
+                lblManagedDllsHeader.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            barManagedDllSummary.Visibility = Visibility.Visible;
+            if (lblManagedDllSummary != null)
+            {
+                lblManagedDllSummary.Text = managedDllsUserExpanded
+                    ? "All Runtime DLLs Installed  \u2022  Hide DLLs \u25B4"
+                    : "All Runtime DLLs Installed  \u2022  Manage DLLs \u25BE";
+            }
+            pnlManagedDllExpandBody.Visibility = managedDllsUserExpanded ? Visibility.Visible : Visibility.Collapsed;
+            pnlManagedDllExpandBody.Margin = managedDllsUserExpanded ? new Thickness(0, 10, 0, 0) : new Thickness(0);
+            if (lblManagedDllsHeader != null)
+                lblManagedDllsHeader.Visibility = Visibility.Collapsed;
+        }
+    }
+
     private void RefreshManagedDllRowsUi(AgilitySdkCacheEntry agilityState)
     {
         if (managedDllRows.Count == 0) return;
 
         bool busy = IsDllBusy();
+        bool allInstalled = true;
         for (int i = 0; i < managedDllRows.Count; i++)
         {
             ManagedDllRowUi row = managedDllRows[i];
@@ -6990,6 +7718,8 @@ public class SanLauncherWindow : Window
                 else if (string.Equals(spec.FileName, "d3d12SDKLayers.dll", StringComparison.OrdinalIgnoreCase))
                     agilityMismatch = !agilityState.LayersOk;
             }
+            if (!exists || agilityMismatch)
+                allInstalled = false;
 
             string sizeText = "";
             if (exists)
@@ -7033,6 +7763,7 @@ public class SanLauncherWindow : Window
             row.DownloadButton.IsEnabled = !busy;
             row.DeleteButton.IsEnabled = !busy && exists;
         }
+        UpdateManagedDllCollapseState(allInstalled);
     }
 
     private List<ManagedDllSpec> GetMissingOrMismatchedDllSpecs()
@@ -8443,14 +9174,7 @@ public class SanLauncherWindow : Window
             return;
         }
 
-        // Count baseline cached blobs & listed target from created-pipelines.bin (fallback ~60,000 initial menu batch)
-        string blobsDir = System.IO.Path.Combine(cacheDir, "pipelines", "blobs");
-        long initialBlobs = CountFilesQuick(blobsDir);
-        long listedTarget = EstimateListedPipelinesCount(System.IO.Path.Combine(cacheDir, "pipelines", "created-pipelines.bin"));
-        if (listedTarget < 1000) listedTarget = 60000;
-        if (initialBlobs > listedTarget) listedTarget = initialBlobs;
-
-        string args = "run --execute \"" + gameExe + "\" --console " + consoleMode;
+        string args = "run --execute \"" + gameExe + "\" --console " + GetLaunchConsoleArg();
         if (streamBudget != "Auto") args += " --stream-budget " + streamBudget;
 
         ProcessStartInfo psi = new ProcessStartInfo();
@@ -8458,23 +9182,23 @@ public class SanLauncherWindow : Window
         psi.Arguments = args;
         psi.WorkingDirectory = binDir;
         psi.UseShellExecute = false;
-        psi.CreateNoWindow = true;
+        psi.CreateNoWindow = false;
         psi.RedirectStandardOutput = true;
         psi.RedirectStandardError = true;
         psi.StandardOutputEncoding = Encoding.UTF8;
         psi.StandardErrorEncoding = Encoding.UTF8;
-        psi.CreateNoWindow = false;
-        psi.RedirectStandardOutput = true;
-        psi.RedirectStandardError = true;
 
         psi.EnvironmentVariables["LARP_PIPELINE_HOLD"] = "all";
         if (preloadThreads != "Auto")
             psi.EnvironmentVariables["LARP_PRELOAD_THREADS"] = preloadThreads;
+        else if (GetEffectiveCpuTier() == "6-Core")
+            psi.EnvironmentVariables["LARP_PRELOAD_THREADS"] = "low";
         psi.EnvironmentVariables["LARP_COMPILE_ASYNC"] = asyncCompile ? "1" : "0";
         psi.EnvironmentVariables["LARP_SKIP_EMPTY_LISTS"] = skipEmpty ? "1" : "0";
         psi.EnvironmentVariables["LARP_EVEN_PACING"] = evenPacing ? "1" : "0";
         psi.EnvironmentVariables["LARP_DISPLAY_MODE"] = "windowed";
-        psi.EnvironmentVariables["LARP_HW_RT"] = hwRt ? "1" : "0";
+        bool effectiveHwRtWarmup = hwRt || string.Equals(consoleMode, "ps5-pro", StringComparison.OrdinalIgnoreCase);
+        psi.EnvironmentVariables["LARP_HW_RT"] = effectiveHwRtWarmup ? "1" : "0";
         if (bvhFences == "Auto") psi.EnvironmentVariables.Remove("LARP_BVH_FENCES");
         else psi.EnvironmentVariables["LARP_BVH_FENCES"] = bvhFences;
         if (disableWatchdog) psi.EnvironmentVariables["LARP_TITLE_WATCHDOG"] = "0";
@@ -8493,63 +9217,98 @@ public class SanLauncherWindow : Window
         psi.EnvironmentVariables["LARP_CACHE_DIR"] = cacheDir;
         psi.EnvironmentVariables["LARP_DATA_DIR"] = dataDir;
 
-        try
+        // Count baseline cached blobs & listed target off the UI thread before spawning larp.exe
+        string blobsDir = System.IO.Path.Combine(cacheDir, "pipelines", "blobs");
+        string createdBinPath = System.IO.Path.Combine(cacheDir, "pipelines", "created-pipelines.bin");
+        string threadsDesc = preloadThreads;
+        lock (warmupLock)
         {
-            Process p = new Process();
-            p.StartInfo = psi;
-            p.EnableRaisingEvents = true;
-            p.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
-            {
-                if (!string.IsNullOrEmpty(e.Data)) OnWarmupLogLine(e.Data);
-            };
-            p.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
-            {
-                if (!string.IsNullOrEmpty(e.Data)) OnWarmupLogLine(e.Data);
-            };
-            p.Exited += delegate
-            {
-                int code = -1;
-                try { code = p.ExitCode; } catch { }
-                OnWarmupExited(code);
-            };
-
-            lock (warmupLock)
-            {
-                warmupProcess = p;
-                warmupRunning = true;
-                warmupStartBlobs = initialBlobs;
-                warmupLastBlobs = initialBlobs;
-                warmupCurrentDone = 0;
-                warmupTotalTarget = listedTarget;
-                warmupSmoothedRate = 0.0;
-                warmupStartUtc = DateTime.UtcNow;
-                warmupLastSampleUtc = warmupStartUtc;
-            }
-
-            if (txtWarmupLog != null) txtWarmupLog.Clear();
-            AppendWarmupLog("Starting shader & pipeline warmup (full pipeline cache, threads=" + preloadThreads + ")...");
-            SetWarmupUiState(true, "Pipelines completed: 0 / " + listedTarget.ToString("N0", CultureInfo.InvariantCulture) + " (0%)  \u2022  Elapsed: 00:00", "ETA: Calculating...", 0, "FgPrimary");
-            SetStatusText(lblPlayFeedback, "Warming up shaders & pipelines...", "WarnAmber");
-            SetStatusText(lblSetupFeedback, "Warming up shaders & pipelines...", "WarnAmber");
-            StartWarmupTimer();
-            RefreshAll();
-
-            p.Start();
-            p.BeginOutputReadLine();
-            p.BeginErrorReadLine();
+            warmupRunning = true;
         }
-        catch (Exception ex)
+        SetWarmupUiState(true, "Preparing shader & pipeline warmup...", "Scanning cache...", 0, "FgPrimary");
+        SetStatusText(lblPlayFeedback, "Preparing shader & pipeline warmup...", "WarnAmber");
+        SetStatusText(lblSetupFeedback, "Preparing shader & pipeline warmup...", "WarnAmber");
+        RefreshAll();
+
+        Task.Run(delegate
         {
-            lock (warmupLock)
+            long initialBlobs = CountFilesQuick(blobsDir);
+            long listedTarget = EstimateListedPipelinesCount(createdBinPath);
+            if (listedTarget < 1000) listedTarget = 60000;
+            if (initialBlobs > listedTarget) listedTarget = initialBlobs;
+
+            try
             {
-                warmupProcess = null;
-                warmupRunning = false;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (windowClosing || !warmupRunning) return;
+                    try
+                    {
+                        Process p = new Process();
+                        p.StartInfo = psi;
+                        p.EnableRaisingEvents = true;
+                        p.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                        {
+                            if (!string.IsNullOrEmpty(e.Data)) OnWarmupLogLine(e.Data);
+                        };
+                        p.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                        {
+                            if (!string.IsNullOrEmpty(e.Data)) OnWarmupLogLine(e.Data);
+                        };
+                        p.Exited += delegate
+                        {
+                            int code = -1;
+                            try { code = p.ExitCode; } catch { }
+                            OnWarmupExited(code);
+                        };
+
+                        lock (warmupLock)
+                        {
+                            warmupProcess = p;
+                            warmupRunning = true;
+                            warmupStartBlobs = initialBlobs;
+                            warmupLastBlobs = initialBlobs;
+                            warmupCurrentDone = 0;
+                            warmupTotalTarget = listedTarget;
+                            warmupSmoothedRate = 0.0;
+                            warmupStartUtc = DateTime.UtcNow;
+                            warmupLastSampleUtc = warmupStartUtc;
+                        }
+
+                        if (txtWarmupLog != null) txtWarmupLog.Clear();
+                        AppendWarmupLog("Starting shader & pipeline warmup (full pipeline cache, threads=" + threadsDesc + ")...");
+                        SetWarmupUiState(true, "Pipelines completed: 0 / " + listedTarget.ToString("N0", CultureInfo.InvariantCulture) + " (0%)  \u2022  Elapsed: 00:00", "ETA: Calculating...", 0, "FgPrimary");
+                        SetStatusText(lblPlayFeedback, "Warming up shaders & pipelines...", "WarnAmber");
+                        SetStatusText(lblSetupFeedback, "Warming up shaders & pipelines...", "WarnAmber");
+                        StartWarmupTimer();
+                        RefreshAll();
+
+                        p.Start();
+                        p.BeginOutputReadLine();
+                        p.BeginErrorReadLine();
+                    }
+                    catch (Exception ex)
+                    {
+                        lock (warmupLock)
+                        {
+                            warmupProcess = null;
+                            warmupRunning = false;
+                        }
+                        StopWarmupTimer();
+                        SetWarmupUiState(false, "Warmup failed to start: " + ex.Message, "", 0, "ErrRed");
+                        MessageBox.Show("Could not start shader warmup:\n" + ex.Message, "Warmup Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                        RefreshAll();
+                    }
+                }));
             }
-            StopWarmupTimer();
-            SetWarmupUiState(false, "Warmup failed to start: " + ex.Message, "", 0, "ErrRed");
-            MessageBox.Show("Could not start shader warmup:\n" + ex.Message, "Warmup Error", MessageBoxButton.OK, MessageBoxImage.Error);
-            RefreshAll();
-        }
+            catch
+            {
+                lock (warmupLock)
+                {
+                    warmupRunning = false;
+                }
+            }
+        });
     }
 
     private void OnWarmupLogLine(string line)
@@ -8759,15 +9518,33 @@ public class SanLauncherWindow : Window
 
     private static long CountFilesQuick(string dir)
     {
-        if (!Directory.Exists(dir)) return 0;
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return 0;
         long count = 0;
-        try
+        Stack<DirectoryInfo> stack = new Stack<DirectoryInfo>();
+        try { stack.Push(new DirectoryInfo(dir)); }
+        catch { return 0; }
+
+        while (stack.Count > 0)
         {
-            DirectoryInfo di = new DirectoryInfo(dir);
-            foreach (FileInfo f in di.EnumerateFiles("*", SearchOption.AllDirectories))
-                count++;
+            DirectoryInfo cur = stack.Pop();
+            try
+            {
+                foreach (FileInfo f in cur.EnumerateFiles())
+                    count++;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch { }
+
+            try
+            {
+                foreach (DirectoryInfo sub in cur.EnumerateDirectories())
+                    stack.Push(sub);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch { }
         }
-        catch { }
         return count;
     }
 
@@ -9327,7 +10104,7 @@ public class SanLauncherWindow : Window
             return;
         }
 
-        string args = "run --execute \"" + gameExe + "\" --console " + consoleMode;
+        string args = "run --execute \"" + gameExe + "\" --console " + GetLaunchConsoleArg();
         if (streamBudget != "Auto") args += " --stream-budget " + streamBudget;
         if (skipIntro) args += " -- -skipToIIS";
 
@@ -9345,12 +10122,15 @@ public class SanLauncherWindow : Window
         if (fpsCap == "Default (F10)") psi.EnvironmentVariables.Remove("LARP_FRAME_RATE");
         else psi.EnvironmentVariables["LARP_FRAME_RATE"] = fpsCap;
 
-        if (string.Equals(GetF10Value("upscaler_mode"), "ultra quality", StringComparison.OrdinalIgnoreCase))
+        bool isUltraQualityActive = !string.Equals(GetF10Value("upscaler"), "off", StringComparison.OrdinalIgnoreCase) &&
+            (upscalerUltraQuality || string.Equals(GetF10Value("upscaler_mode"), "ultra quality", StringComparison.OrdinalIgnoreCase));
+        if (isUltraQualityActive)
             psi.EnvironmentVariables["LARP_UPSCALER_SCALE"] = "0.7692";
         else
             psi.EnvironmentVariables.Remove("LARP_UPSCALER_SCALE");
 
-        psi.EnvironmentVariables["LARP_HW_RT"] = hwRt ? "1" : "0";
+        bool effectiveHwRt = hwRt || string.Equals(consoleMode, "ps5-pro", StringComparison.OrdinalIgnoreCase);
+        psi.EnvironmentVariables["LARP_HW_RT"] = effectiveHwRt ? "1" : "0";
         if (string.IsNullOrEmpty(selectedAdapter) || string.Equals(selectedAdapter, "Auto", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables.Remove("LARP_ADAPTER");
         else
@@ -9392,11 +10172,7 @@ public class SanLauncherWindow : Window
             psi.EnvironmentVariables["LARP_CONTROLS"] = "pad";
             psi.EnvironmentVariables["LARP_MNK"] = "0";
             psi.EnvironmentVariables["LARP_PROMPTS"] = "playstation";
-            if (dsTriggers == "1" || dsTriggers == "2" || dsTriggers == "3")
-                psi.EnvironmentVariables["LARP_DS_TRIGGERS"] = dsTriggers;
-            string lbHex;
-            if (!string.Equals(dsLightbar, "dynamic", StringComparison.OrdinalIgnoreCase) && TryNormalizeHexRgb(dsLightbar, out lbHex))
-                psi.EnvironmentVariables["LARP_DS_LIGHTBAR"] = lbHex;
+            ApplyDualSenseEnvVars(psi);
         }
         else
         {
@@ -9407,6 +10183,7 @@ public class SanLauncherWindow : Window
             string effectiveControlsIni = GetEffectiveControlsIniPath();
             if (!string.IsNullOrEmpty(effectiveControlsIni))
                 psi.EnvironmentVariables["LARP_CONTROLS_INI"] = effectiveControlsIni;
+            ApplyDualSenseEnvVars(psi);
         }
 
         // HDR10 & Paper White / Peak Nits (synced with settings.ini)
@@ -9468,7 +10245,6 @@ public class SanLauncherWindow : Window
         bool constrainedMem = (detectedVramMb > 0 && detectedVramMb <= 8192) || (detectedRamMb > 0 && detectedRamMb <= 16896);
         if (!psi.EnvironmentVariables.ContainsKey("LARP_SWAP_BUFFERS"))
             psi.EnvironmentVariables["LARP_SWAP_BUFFERS"] = constrainedMem ? "2" : "3";
-        ApplyCpuProfileEnvVars(psi, constrainedMem);
         if (string.Equals(dynamicVram, "On", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_DYNAMIC_VRAM"] = "1";
         else if (string.Equals(dynamicVram, "Off", StringComparison.OrdinalIgnoreCase))
@@ -9481,6 +10257,8 @@ public class SanLauncherWindow : Window
 
         if (preloadThreads == "Auto") psi.EnvironmentVariables.Remove("LARP_PRELOAD_THREADS");
         else psi.EnvironmentVariables["LARP_PRELOAD_THREADS"] = preloadThreads;
+
+        ApplyCpuProfileEnvVars(psi, constrainedMem);
 
         psi.EnvironmentVariables["LARP_PIPELINE_WAIT_MS"] = (asyncCompile || psoWait == "0") ? "0" : psoWait;
 
@@ -9587,6 +10365,7 @@ public class SanLauncherWindow : Window
                             {
                                 isLaunchingGame = false;
                                 RestorePlayButtonUi();
+                                TriggerSaveStatusScan();
                                 if (exitCode != 0)
                                     ShowCrashDiagnosticsDialog(exitCode);
                             }
@@ -9615,7 +10394,7 @@ public class SanLauncherWindow : Window
             started = true;
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
-            SetStatusText(lblPlayFeedback, "Game launched (" + consoleMode + "). First boot compiles pipelines once.", "OkGreen");
+            SetStatusText(lblPlayFeedback, "Game launched (" + GetConsoleProfileDisplayName(consoleMode) + "). First boot compiles pipelines once.", "OkGreen");
 
             DispatcherTimer debounceTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.0) };
             debounceTimer.Tick += delegate
@@ -9647,6 +10426,16 @@ public class SanLauncherWindow : Window
         }
     }
 
+    private void ApplyDualSenseEnvVars(ProcessStartInfo psi)
+    {
+        if (psi == null) return;
+        if (dsTriggers == "1" || dsTriggers == "2" || dsTriggers == "3")
+            psi.EnvironmentVariables["LARP_DS_TRIGGERS"] = dsTriggers;
+        string lbHex;
+        if (!string.Equals(dsLightbar, "dynamic", StringComparison.OrdinalIgnoreCase) && TryNormalizeHexRgb(dsLightbar, out lbHex))
+            psi.EnvironmentVariables["LARP_DS_LIGHTBAR"] = lbHex;
+    }
+
     private string ComputeLarpCacheStamp()
     {
         string larpExe = System.IO.Path.Combine(baseDir, "bin", "larp.exe");
@@ -9654,13 +10443,22 @@ public class SanLauncherWindow : Window
         bool d3dOk, d3dMismatch;
         string d3dLabel, d3dTag;
         InspectAgilitySdk(out d3dOk, out d3dMismatch, out d3dLabel, out d3dTag);
+        string stampKey = ver + "|" + BuildFileStamp(larpExe) + "|" + d3dTag;
+
+        lock (cacheStampLock)
+        {
+            if (cachedLarpStampValue != null && string.Equals(cachedLarpStampKey, stampKey, StringComparison.Ordinal))
+                return cachedLarpStampValue;
+        }
+
+        string computed = "ver=" + ver + ";d3d=" + d3dTag;
         try
         {
             if (File.Exists(larpExe))
             {
                 FileInfo fi = new FileInfo(larpExe);
                 string hashHex = "";
-                using (FileStream fs = File.OpenRead(larpExe))
+                using (FileStream fs = new FileStream(larpExe, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 using (SHA256 sha = SHA256.Create())
                 {
                     byte[] h = sha.ComputeHash(fs);
@@ -9669,11 +10467,28 @@ public class SanLauncherWindow : Window
                         sb.Append(h[i].ToString("x2", CultureInfo.InvariantCulture));
                     hashHex = sb.ToString();
                 }
-                return "ver=" + ver + ";len=" + fi.Length.ToString(CultureInfo.InvariantCulture) + ";sha=" + hashHex + ";d3d=" + d3dTag;
+                computed = "ver=" + ver + ";len=" + fi.Length.ToString(CultureInfo.InvariantCulture) + ";sha=" + hashHex + ";d3d=" + d3dTag;
             }
         }
         catch { }
-        return "ver=" + ver + ";d3d=" + d3dTag;
+
+        lock (cacheStampLock)
+        {
+            cachedLarpStampKey = stampKey;
+            cachedLarpStampValue = computed;
+        }
+        return computed;
+    }
+
+    private void WriteCacheBuildStampSafe()
+    {
+        try
+        {
+            string cacheDir = System.IO.Path.Combine(baseDir, "cache");
+            Directory.CreateDirectory(cacheDir);
+            File.WriteAllText(System.IO.Path.Combine(cacheDir, "build_version.txt"), ComputeLarpCacheStamp(), new UTF8Encoding(false));
+        }
+        catch { }
     }
 
     private void ClearShaderAndPipelineCachesOnly()
@@ -9683,9 +10498,42 @@ public class SanLauncherWindow : Window
         string pipelinesDir = System.IO.Path.Combine(cacheDir, "pipelines");
         ForceDeleteDirectory(shadersDir);
         ForceDeleteDirectory(pipelinesDir);
-        Directory.CreateDirectory(cacheDir);
+        try { Directory.CreateDirectory(cacheDir); } catch { }
         cachedCacheMb = null;
         TriggerCacheSizeScan();
+    }
+
+    private void ClearShaderAndPipelineCachesOnlyAsync(string doneMessage, string doneTitle, bool openSetupTab)
+    {
+        SetStatusText(lblPlayFeedback, "Clearing compiled shader & pipeline caches...", "WarnAmber");
+        SetStatusText(lblSetupFeedback, "Clearing compiled shader & pipeline caches...", "WarnAmber");
+        Task.Run(delegate
+        {
+            string cacheDir = System.IO.Path.Combine(baseDir, "cache");
+            string shadersDir = System.IO.Path.Combine(cacheDir, "shaders");
+            string pipelinesDir = System.IO.Path.Combine(cacheDir, "pipelines");
+            ForceDeleteDirectory(shadersDir);
+            ForceDeleteDirectory(pipelinesDir);
+            try { Directory.CreateDirectory(cacheDir); } catch { }
+            WriteCacheBuildStampSafe();
+
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (windowClosing) return;
+                    cachedCacheMb = null;
+                    TriggerCacheSizeScan();
+                    SetStatusText(lblPlayFeedback, "Cleared compiled shader & pipeline caches safely.", "OkGreen");
+                    SetStatusText(lblSetupFeedback, "Cleared compiled shader & pipeline caches safely.", "OkGreen");
+                    if (openSetupTab)
+                        SwitchTab("Setup");
+                    if (!string.IsNullOrEmpty(doneMessage))
+                        MessageBox.Show(doneMessage, doneTitle ?? "Cache Cleared", MessageBoxButton.OK, MessageBoxImage.Information);
+                }));
+            }
+            catch { }
+        });
     }
 
     private void EnsureCacheBuildStamp(bool allowPrompt)
@@ -9743,10 +10591,16 @@ public class SanLauncherWindow : Window
     private void ApplySafeLowVramProfile()
     {
         bool vram8Gb = (detectedVramMb > 0 && detectedVramMb <= 9216);
+        bool wasPs5Pro = string.Equals(consoleMode, "ps5-pro", StringComparison.OrdinalIgnoreCase);
         consoleMode = "series-s";
         hwRt = false;
         streamBudget = vram8Gb ? "2000" : "2500";
         dynamicVram = vram8Gb ? "On" : "Auto";
+        if (wasPs5Pro)
+        {
+            ClearPs5ProUntestedOverrides();
+            SaveSettingsIni();
+        }
         SaveLauncherConfig();
         RefreshAll();
         if (activeTab == "Settings")
@@ -9760,7 +10614,9 @@ public class SanLauncherWindow : Window
         bool lowVram = (detectedVramMb > 0 && detectedVramMb <= 12288);
         bool lowRam = (detectedRamMb > 0 && detectedRamMb <= 16896);
         if (!lowVram && !lowRam) return true;
-        if (!(consoleMode == "series-x" && hwRt)) return true;
+        bool isHighProfileWithRt = (string.Equals(consoleMode, "series-x", StringComparison.OrdinalIgnoreCase) && hwRt) ||
+                                   string.Equals(consoleMode, "ps5-pro", StringComparison.OrdinalIgnoreCase);
+        if (!isHighProfileWithRt) return true;
 
         string specText = "";
         if (detectedVramMb > 0)
@@ -9889,10 +10745,13 @@ public class SanLauncherWindow : Window
                     }
                     if (needSeriesS)
                     {
+                        bool wasPs5Pro = string.Equals(consoleMode, "ps5-pro", StringComparison.OrdinalIgnoreCase);
                         consoleMode = "series-s";
                         hwRt = false;
                         streamBudget = "2000";
                         dynamicVram = "On";
+                        if (wasPs5Pro)
+                            ClearPs5ProUntestedOverrides();
                         isSeriesS = true;
                     }
                     SaveLauncherConfig();
@@ -9923,10 +10782,12 @@ public class SanLauncherWindow : Window
             if (res == MessageBoxResult.Yes)
             {
                 unknownIniEntries.Remove("upscaler_scale");
+                upscalerUltraQuality = false;
                 if (string.Equals(GetF10Value("upscaler"), "off", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(GetF10Value("upscaler"), "default", StringComparison.OrdinalIgnoreCase))
                     f10Values["upscaler"] = "fsr";
                 f10Values["upscaler_mode"] = isLowVram8Gb ? "balanced" : "quality";
+                SaveLauncherConfig();
                 SaveSettingsIni();
                 RefreshAll();
                 if (activeTab == "Settings")
@@ -10137,14 +10998,30 @@ public class SanLauncherWindow : Window
     }
 
     // ==================== SAVE MANAGEMENT ====================
-    private bool BackupSaves(bool showFeedback)
+    private static string[] SafeGetDirectories(string dir)
     {
+        try
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+                return new string[0];
+            return Directory.GetDirectories(dir);
+        }
+        catch
+        {
+            return new string[0];
+        }
+    }
+
+    private bool BackupSavesCore(out string createdFolderName, out string errorMsg)
+    {
+        createdFolderName = "";
+        errorMsg = "";
         string src = System.IO.Path.Combine(baseDir, "data", "7952987A");
         string srcSaves = System.IO.Path.Combine(src, "saves");
         string srcStorage = System.IO.Path.Combine(src, "storage");
         if (!Directory.Exists(srcSaves) && !Directory.Exists(srcStorage))
         {
-            if (showFeedback) SetStatusText(lblSaveFeedback, "No local saves or storage found to back up yet.", "WarnAmber");
+            errorMsg = "NO_SAVES";
             return false;
         }
         try
@@ -10160,27 +11037,85 @@ public class SanLauncherWindow : Window
             }
             if (Directory.Exists(srcSaves)) CopyDir(srcSaves, System.IO.Path.Combine(dst, "saves"));
             if (Directory.Exists(srcStorage)) CopyDir(srcStorage, System.IO.Path.Combine(dst, "storage"));
-            if (showFeedback)
-                SetStatusText(lblSaveFeedback, "Backup created: data\\backups\\" + System.IO.Path.GetFileName(dst), "OkGreen");
-            RefreshAll();
+            createdFolderName = System.IO.Path.GetFileName(dst);
             return true;
         }
         catch (Exception ex)
         {
-            MessageBox.Show("Backup failed:\n" + ex.Message, "Backup Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            errorMsg = ex.Message;
             return false;
         }
+    }
+
+    private bool BackupSaves(bool showFeedback)
+    {
+        string folderName, err;
+        bool ok = BackupSavesCore(out folderName, out err);
+        if (ok)
+        {
+            if (showFeedback)
+                SetStatusText(lblSaveFeedback, "Backup created: data\\backups\\" + folderName, "OkGreen");
+            TriggerSaveStatusScan();
+            return true;
+        }
+        if (err == "NO_SAVES")
+        {
+            if (showFeedback) SetStatusText(lblSaveFeedback, "No local saves or storage found to back up yet.", "WarnAmber");
+            return false;
+        }
+        MessageBox.Show("Backup failed:\n" + err, "Backup Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        return false;
+    }
+
+    private void StartBackupSavesAsync(bool showFeedback)
+    {
+        if (saveOpRunning)
+        {
+            if (showFeedback) SetStatusText(lblSaveFeedback, "A save backup or import is already in progress...", "WarnAmber");
+            return;
+        }
+        saveOpRunning = true;
+        if (showFeedback) SetStatusText(lblSaveFeedback, "Creating safety backup of saves & storage...", "WarnAmber");
+
+        Task.Run(delegate
+        {
+            string folderName, err;
+            bool ok = BackupSavesCore(out folderName, out err);
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    saveOpRunning = false;
+                    if (windowClosing) return;
+                    if (ok)
+                    {
+                        if (showFeedback)
+                            SetStatusText(lblSaveFeedback, "Backup created: data\\backups\\" + folderName, "OkGreen");
+                        TriggerSaveStatusScan();
+                    }
+                    else if (err == "NO_SAVES")
+                    {
+                        if (showFeedback)
+                            SetStatusText(lblSaveFeedback, "No local saves or storage found to back up yet.", "WarnAmber");
+                    }
+                    else
+                    {
+                        SetStatusText(lblSaveFeedback, "Backup failed: " + err, "ErrRed");
+                        MessageBox.Show("Backup failed:\n" + err, "Backup Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    }
+                }));
+            }
+            catch
+            {
+                saveOpRunning = false;
+            }
+        });
     }
 
     private void RestoreLatestBackup()
     {
         string bkRoot = System.IO.Path.Combine(baseDir, "data", "backups");
-        if (!Directory.Exists(bkRoot))
-        {
-            SetStatusText(lblSaveFeedback, "No backups found in data\\backups.", "WarnAmber");
-            return;
-        }
-        string[] dirs = Directory.GetDirectories(bkRoot);
+        string[] dirs = SafeGetDirectories(bkRoot);
         if (dirs.Length == 0)
         {
             SetStatusText(lblSaveFeedback, "No backups found in data\\backups.", "WarnAmber");
@@ -10196,59 +11131,79 @@ public class SanLauncherWindow : Window
 
     private void AutoImportSaves()
     {
+        if (saveOpRunning)
+        {
+            SetStatusText(lblSaveFeedback, "A save backup or import is already in progress...", "WarnAmber");
+            return;
+        }
+        saveOpRunning = true;
+        SetStatusText(lblSaveFeedback, "Scanning standard folders for existing 7952987A saves...", "WarnAmber");
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string ownRoot = NormalizeDirPath(System.IO.Path.Combine(baseDir, "data", "7952987A"));
-        List<string> candidates = new List<string>();
+        string parentDir = System.IO.Path.GetDirectoryName(NormalizeDirPath(baseDir));
 
-        try
+        Task.Run(delegate
         {
-            if (Directory.Exists(local))
+            List<string> candidates = new List<string>();
+            try
             {
-                foreach (string appDir in Directory.GetDirectories(local))
+                foreach (string appDir in SafeGetDirectories(local))
                 {
                     candidates.Add(System.IO.Path.Combine(appDir, "data", "7952987A"));
                     candidates.Add(System.IO.Path.Combine(appDir, "7952987A"));
                 }
-            }
-            string[] extraRoots = new string[] { @"C:\Games", @"D:\Games", @"E:\Games", System.IO.Path.GetDirectoryName(NormalizeDirPath(baseDir)) };
-            for (int r = 0; r < extraRoots.Length; r++)
-            {
-                string root = extraRoots[r];
-                if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
-                foreach (string gDir in Directory.GetDirectories(root))
+                string[] extraRoots = new string[] { @"C:\Games", @"D:\Games", @"E:\Games", parentDir };
+                for (int r = 0; r < extraRoots.Length; r++)
                 {
-                    candidates.Add(System.IO.Path.Combine(gDir, "data", "7952987A"));
-                    candidates.Add(System.IO.Path.Combine(gDir, "7952987A"));
+                    string root = extraRoots[r];
+                    foreach (string gDir in SafeGetDirectories(root))
+                    {
+                        candidates.Add(System.IO.Path.Combine(gDir, "data", "7952987A"));
+                        candidates.Add(System.IO.Path.Combine(gDir, "7952987A"));
+                    }
                 }
             }
-        }
-        catch { }
+            catch { }
 
-        string best = null;
-        DateTime bestTime = DateTime.MinValue;
-        for (int i = 0; i < candidates.Count; i++)
-        {
-            string cand = candidates[i];
-            if (string.Equals(NormalizeDirPath(cand), ownRoot, StringComparison.OrdinalIgnoreCase))
-                continue;
-            string s = System.IO.Path.Combine(cand, "saves");
-            string st = System.IO.Path.Combine(cand, "storage");
-            if (!Directory.Exists(s) && !Directory.Exists(st)) continue;
+            string best = null;
+            DateTime bestTime = DateTime.MinValue;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                string cand = candidates[i];
+                if (string.Equals(NormalizeDirPath(cand), ownRoot, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string s = System.IO.Path.Combine(cand, "saves");
+                string st = System.IO.Path.Combine(cand, "storage");
+                if (!Directory.Exists(s) && !Directory.Exists(st)) continue;
 
-            DateTime t = Directory.Exists(s) ? GetLatestWriteTime(s) : GetLatestWriteTime(st);
-            if (t > bestTime) { bestTime = t; best = cand; }
-        }
+                DateTime t = Directory.Exists(s) ? GetLatestWriteTime(s) : GetLatestWriteTime(st);
+                if (t > bestTime) { bestTime = t; best = cand; }
+            }
 
-        if (best == null)
-        {
-            MessageBox.Show("No external 7952987A save folders were detected in standard local paths.\nUse 'Import Save Folder Manually' to browse to any folder.",
-                "Auto-Detect Global Saves", MessageBoxButton.OK, MessageBoxImage.Information);
-            return;
-        }
-
-        if (MessageBox.Show("Import saves and storage from:\n" + best + "\n\nExisting San AMD-Enhanced saves will be backed up first (incompatible settings.ini is skipped).",
-            "Confirm Import", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
-            ImportFromResolvedRoot(best, true);
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    saveOpRunning = false;
+                    if (windowClosing) return;
+                    if (best == null)
+                    {
+                        SetStatusText(lblSaveFeedback, "No external 7952987A save folders found automatically.", "FgMuted");
+                        MessageBox.Show("No external 7952987A save folders were detected in standard local paths.\nUse 'Import Save Folder Manually' to browse to any folder.",
+                            "Auto-Detect Global Saves", MessageBoxButton.OK, MessageBoxImage.Information);
+                        return;
+                    }
+                    SetStatusText(lblSaveFeedback, "Found save folder: " + best, "FgMuted");
+                    if (MessageBox.Show("Import saves and storage from:\n" + best + "\n\nExisting San AMD-Enhanced saves will be backed up first (incompatible settings.ini is skipped).",
+                        "Confirm Import", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
+                        ImportFromResolvedRoot(best, true);
+                }));
+            }
+            catch
+            {
+                saveOpRunning = false;
+            }
+        });
     }
 
     private void ImportSavesFromPicker()
@@ -10333,7 +11288,9 @@ public class SanLauncherWindow : Window
         for (int depth = 0; depth < 3; depth++)
         {
             string nested = System.IO.Path.Combine(cur, expectedName);
-            string[] topFiles = Directory.Exists(cur) ? Directory.GetFiles(cur) : new string[0];
+            string[] topFiles;
+            try { topFiles = Directory.Exists(cur) ? Directory.GetFiles(cur) : new string[0]; }
+            catch { topFiles = new string[0]; }
             if (Directory.Exists(nested) && topFiles.Length == 0 && HasAnyFile(nested))
                 cur = nested;
             else
@@ -10344,47 +11301,92 @@ public class SanLauncherWindow : Window
 
     private void ImportFromResolvedRoot(string sourceRoot, bool safetyBackup)
     {
-        try
+        if (saveOpRunning)
         {
-            string dst = System.IO.Path.Combine(baseDir, "data", "7952987A");
-            string dstSaves = System.IO.Path.Combine(dst, "saves");
-            string dstStorage = System.IO.Path.Combine(dst, "storage");
-            if (safetyBackup && (Directory.Exists(dstSaves) || Directory.Exists(dstStorage)))
+            SetStatusText(lblSaveFeedback, "A save backup or import is already in progress...", "WarnAmber");
+            return;
+        }
+        saveOpRunning = true;
+        SetStatusText(lblSaveFeedback, "Importing saves & storage (creating safety backup first)...", "WarnAmber");
+
+        Task.Run(delegate
+        {
+            string errTitle = null;
+            string errMsg = null;
+            MessageBoxImage errImg = MessageBoxImage.Error;
+            try
             {
-                if (!BackupSaves(false))
+                string dst = System.IO.Path.Combine(baseDir, "data", "7952987A");
+                string dstSaves = System.IO.Path.Combine(dst, "saves");
+                string dstStorage = System.IO.Path.Combine(dst, "storage");
+                if (safetyBackup && (Directory.Exists(dstSaves) || Directory.Exists(dstStorage)))
                 {
-                    MessageBox.Show("Import cancelled because the pre-import safety backup could not be created.", "Backup Required", MessageBoxButton.OK, MessageBoxImage.Error);
-                    return;
+                    string bkName, bkErr;
+                    if (!BackupSavesCore(out bkName, out bkErr))
+                    {
+                        errTitle = "Backup Required";
+                        errMsg = "Import cancelled because the pre-import safety backup could not be created." +
+                                 (string.IsNullOrEmpty(bkErr) || bkErr == "NO_SAVES" ? "" : ("\n\n" + bkErr));
+                        errImg = MessageBoxImage.Error;
+                    }
+                }
+
+                if (errMsg == null)
+                {
+                    Directory.CreateDirectory(dst);
+                    string srcSaves = System.IO.Path.Combine(sourceRoot, "saves");
+                    string srcStorage = System.IO.Path.Combine(sourceRoot, "storage");
+                    if (!Directory.Exists(srcSaves) && !Directory.Exists(srcStorage))
+                    {
+                        errTitle = "Nothing to Import";
+                        errMsg = "Source has neither saves\\ nor storage\\:\n" + sourceRoot;
+                        errImg = MessageBoxImage.Warning;
+                    }
+                    else
+                    {
+                        if (Directory.Exists(srcSaves))
+                        {
+                            string cleanSaves = UnwrapNestedSubfolder(srcSaves, "saves");
+                            ReplaceDirSafely(cleanSaves, dstSaves);
+                        }
+                        if (Directory.Exists(srcStorage))
+                        {
+                            string cleanStorage = UnwrapNestedSubfolder(srcStorage, "storage");
+                            ReplaceDirSafely(cleanStorage, dstStorage);
+                        }
+                    }
                 }
             }
-            Directory.CreateDirectory(dst);
-
-            string srcSaves = System.IO.Path.Combine(sourceRoot, "saves");
-            string srcStorage = System.IO.Path.Combine(sourceRoot, "storage");
-            if (!Directory.Exists(srcSaves) && !Directory.Exists(srcStorage))
+            catch (Exception ex)
             {
-                MessageBox.Show("Source has neither saves\\ nor storage\\:\n" + sourceRoot, "Nothing to Import", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
+                errTitle = "Import Error";
+                errMsg = "Import failed:\n" + ex.Message;
+                errImg = MessageBoxImage.Error;
             }
 
-            if (Directory.Exists(srcSaves))
+            try
             {
-                string cleanSaves = UnwrapNestedSubfolder(srcSaves, "saves");
-                ReplaceDirSafely(cleanSaves, dstSaves);
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    saveOpRunning = false;
+                    if (windowClosing) return;
+                    if (errMsg != null)
+                    {
+                        SetStatusText(lblSaveFeedback, errTitle + ": " + errMsg.Replace("\n", " "), "ErrRed");
+                        MessageBox.Show(errMsg, errTitle, MessageBoxButton.OK, errImg);
+                    }
+                    else
+                    {
+                        SetStatusText(lblSaveFeedback, "Safely imported saves + storage from " + sourceRoot + " (settings.ini untouched).", "OkGreen");
+                    }
+                    TriggerSaveStatusScan();
+                }));
             }
-            if (Directory.Exists(srcStorage))
+            catch
             {
-                string cleanStorage = UnwrapNestedSubfolder(srcStorage, "storage");
-                ReplaceDirSafely(cleanStorage, dstStorage);
+                saveOpRunning = false;
             }
-
-            SetStatusText(lblSaveFeedback, "Safely imported saves + storage from " + sourceRoot + " (settings.ini untouched).", "OkGreen");
-            RefreshAll();
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show("Import failed:\n" + ex.Message, "Import Error", MessageBoxButton.OK, MessageBoxImage.Error);
-        }
+        });
     }
 
     private static void ReplaceDirSafely(string src, string dst)
@@ -10597,9 +11599,10 @@ public class SanLauncherWindow : Window
             fixLabel = "Clear Shader & Pipeline Cache";
             fixAction = delegate
             {
-                ClearShaderAndPipelineCachesOnly();
-                File.WriteAllText(System.IO.Path.Combine(baseDir, "cache", "build_version.txt"), ComputeLarpCacheStamp(), new UTF8Encoding(false));
-                MessageBox.Show("Cleared compiled shader and pipeline caches safely. Also disable third-party overlays before relaunching.", "Cache Cleared", MessageBoxButton.OK, MessageBoxImage.Information);
+                ClearShaderAndPipelineCachesOnlyAsync(
+                    "Cleared compiled shader and pipeline caches safely. Also disable third-party overlays before relaunching.",
+                    "Cache Cleared",
+                    false);
             };
         }
         else if ((combined.Contains("c0000005") || combined.Contains("-1073741819") || combined.Contains("access_violation")) &&
@@ -10615,10 +11618,10 @@ public class SanLauncherWindow : Window
             fixLabel = "Clear Shader Cache & Open Setup";
             fixAction = delegate
             {
-                ClearShaderAndPipelineCachesOnly();
-                File.WriteAllText(System.IO.Path.Combine(baseDir, "cache", "build_version.txt"), ComputeLarpCacheStamp(), new UTF8Encoding(false));
-                SwitchTab("Setup");
-                MessageBox.Show("Cleared compiled shader and pipeline caches safely (saves & DirectStorage cache kept). Re-run Warm Up Shaders & Pipelines in Setup, and check Windows Virtual Memory if the issue persists.", "Ready for Warmup", MessageBoxButton.OK, MessageBoxImage.Information);
+                ClearShaderAndPipelineCachesOnlyAsync(
+                    "Cleared compiled shader and pipeline caches safely (saves & DirectStorage cache kept). Re-run Warm Up Shaders & Pipelines in Setup, and check Windows Virtual Memory if the issue persists.",
+                    "Ready for Warmup",
+                    true);
             };
         }
         else if (combined.Contains("amdxc64") || combined.Contains("c0000005") || combined.Contains("-1073741819") || combined.Contains("access_violation") || combined.Contains("blob refused") || combined.Contains("damaged blob"))
@@ -10627,9 +11630,10 @@ public class SanLauncherWindow : Window
             fixLabel = "Clear Shader & Pipeline Cache";
             fixAction = delegate
             {
-                ClearShaderAndPipelineCachesOnly();
-                File.WriteAllText(System.IO.Path.Combine(baseDir, "cache", "build_version.txt"), ComputeLarpCacheStamp(), new UTF8Encoding(false));
-                MessageBox.Show("Cleared compiled shader and pipeline caches safely. Your saves and DirectStorage cache were kept.", "Cache Cleared", MessageBoxButton.OK, MessageBoxImage.Information);
+                ClearShaderAndPipelineCachesOnlyAsync(
+                    "Cleared compiled shader and pipeline caches safely. Your saves and DirectStorage cache were kept.",
+                    "Cache Cleared",
+                    false);
             };
         }
         else if (combined.Contains("247af2d") || combined.Contains("80000003") || combined.Contains("-2147483645") || combined.Contains("ui_pool"))
@@ -10874,8 +11878,9 @@ public class SanLauncherWindow : Window
 
     private void ClearCache()
     {
+        if (cacheClearRunning) return;
         string cacheDir = System.IO.Path.Combine(baseDir, "cache");
-        if (!Directory.Exists(cacheDir) || !HasAnyFile(cacheDir))
+        if (!Directory.Exists(cacheDir))
         {
             cachedCacheMb = 0;
             UpdateCacheLabels();
@@ -10883,21 +11888,57 @@ public class SanLauncherWindow : Window
             return;
         }
         if (MessageBox.Show("Delete shader & pipeline cache? Next launch will rebuild it once.", "Clear Cache",
-            MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
+            MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            return;
+
+        cacheClearRunning = true;
+        if (btnSetupClearCache != null) btnSetupClearCache.IsEnabled = false;
+        SetStatusText(lblSetupFeedback, "Clearing shader & pipeline cache...", "WarnAmber");
+
+        Task.Run(delegate
         {
+            string errMsg = null;
             try
             {
-                Directory.Delete(cacheDir, true);
+                if (Directory.Exists(cacheDir))
+                {
+                    ClearDirectoryReadOnly(cacheDir);
+                    Directory.Delete(cacheDir, true);
+                }
                 Directory.CreateDirectory(cacheDir);
-                cachedCacheMb = 0;
-                UpdateCacheLabels();
-                SetStatusText(lblSetupFeedback, "Shader & pipeline cache cleared.", "OkGreen");
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Close the game before clearing cache:\n" + ex.Message, "Clear Cache Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                errMsg = ex.Message;
+                try { Directory.CreateDirectory(cacheDir); } catch { }
             }
-        }
+
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    cacheClearRunning = false;
+                    if (btnSetupClearCache != null) btnSetupClearCache.IsEnabled = true;
+                    if (windowClosing) return;
+                    cachedCacheMb = null;
+                    if (errMsg == null)
+                    {
+                        SetStatusText(lblSetupFeedback, "Shader & pipeline cache cleared.", "OkGreen");
+                    }
+                    else
+                    {
+                        SetStatusText(lblSetupFeedback, "Cache partially cleared (some files locked): " + errMsg, "WarnAmber");
+                        MessageBox.Show("Close the game before clearing cache:\n" + errMsg, "Clear Cache Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    }
+                    // Always rescan cache size even on partial delete
+                    TriggerCacheSizeScan();
+                }));
+            }
+            catch
+            {
+                cacheClearRunning = false;
+            }
+        });
     }
 
     private static void SafeOpenPath(string exe, string pathArg)
@@ -10995,16 +12036,100 @@ public class SanLauncherWindow : Window
         catch { }
     }
 
+    private static string ReadAllTextSharedWithRetry(string path)
+    {
+        Exception lastEx = null;
+        int[] delays = new int[] { 35, 75, 140 };
+        for (int attempt = 0; attempt <= delays.Length; attempt++)
+        {
+            try
+            {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (StreamReader sr = new StreamReader(fs, Encoding.UTF8, true))
+                {
+                    return sr.ReadToEnd();
+                }
+            }
+            catch (IOException ex)
+            {
+                lastEx = ex;
+                if (attempt < delays.Length) Thread.Sleep(delays[attempt]);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                lastEx = ex;
+                if (attempt < delays.Length) Thread.Sleep(delays[attempt]);
+            }
+        }
+        if (lastEx != null) throw lastEx;
+        return "";
+    }
+
+    private static bool WriteFileAtomicallyWithRetry(string targetPath, string content, string label)
+    {
+        string tmp = targetPath + ".new";
+        Exception lastEx = null;
+        int[] delays = new int[] { 40, 80, 160 };
+        try
+        {
+            string dir = System.IO.Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            for (int attempt = 0; attempt <= delays.Length; attempt++)
+            {
+                try
+                {
+                    File.WriteAllText(tmp, content, new UTF8Encoding(false));
+                    if (File.Exists(targetPath))
+                        File.Replace(tmp, targetPath, null);
+                    else
+                        File.Move(tmp, targetPath);
+                    return true;
+                }
+                catch (IOException ex)
+                {
+                    lastEx = ex;
+                    if (attempt < delays.Length) Thread.Sleep(delays[attempt]);
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    lastEx = ex;
+                    if (attempt < delays.Length) Thread.Sleep(delays[attempt]);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            lastEx = ex;
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tmp))
+                    File.Delete(tmp);
+            }
+            catch { }
+        }
+
+        if (lastEx != null)
+            Trace.WriteLine("[SanLauncher] Failed to save " + label + " (" + targetPath + "): " + lastEx.Message);
+        return false;
+    }
+
     private void SaveControlsIni()
     {
         try
         {
             string path = GetControlsIniPath(true);
-            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
+            string dir = System.IO.Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
             List<string> lines;
             if (File.Exists(path))
             {
-                string existing = File.ReadAllText(path, Encoding.UTF8);
+                string existing = ReadAllTextSharedWithRetry(path);
                 if (existing.Length > 0 && existing[0] == '\uFEFF') existing = existing.Substring(1);
                 lines = new List<string>(existing.Replace("\r\n", "\n").Split('\n'));
                 if (lines.Count > 0 && lines[lines.Count - 1] == "") lines.RemoveAt(lines.Count - 1);
@@ -11037,12 +12162,12 @@ public class SanLauncherWindow : Window
                     RemoveFlatIniLine(lines, def.IniKey);
             }
 
-            string tmp = path + ".new";
-            File.WriteAllText(tmp, string.Join("\n", lines.ToArray()) + "\n", new UTF8Encoding(false));
-            if (File.Exists(path)) File.Replace(tmp, path, null);
-            else File.Move(tmp, path);
+            WriteFileAtomicallyWithRetry(path, string.Join("\n", lines.ToArray()) + "\n", "controls.ini");
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Trace.WriteLine("[SanLauncher] SaveControlsIni error: " + ex.Message);
+        }
     }
 
     private static void RemoveFlatIniLine(List<string> lines, string key)
@@ -11166,8 +12291,23 @@ public class SanLauncherWindow : Window
         return "default";
     }
 
+    private string GetF10ValueForIniWrite(string key)
+    {
+        string val = GetF10Value(key);
+        // Never write invalid "ultra quality" to settings.ini (settings.rs accepts "quality"; launcher exports LARP_UPSCALER_SCALE=0.7692)
+        if (string.Equals(key, "upscaler_mode", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(val, "ultra quality", StringComparison.OrdinalIgnoreCase))
+            return "quality";
+        return val;
+    }
+
     private void SetF10Value(string key, string val)
     {
+        if (string.Equals(key, "upscaler_mode", StringComparison.OrdinalIgnoreCase))
+        {
+            upscalerUltraQuality = string.Equals(val, "ultra quality", StringComparison.OrdinalIgnoreCase);
+            SaveLauncherConfig();
+        }
         if (string.IsNullOrEmpty(val) || string.Equals(val, "default", StringComparison.OrdinalIgnoreCase))
             f10Values.Remove(key);
         else
@@ -11339,9 +12479,16 @@ public class SanLauncherWindow : Window
             finally { suppressSync = prevSuppress; }
         }
         SaveSettingsIni();
+        if (!suppressSync)
+            RefreshAll();
     }
 
     private void ReloadSettingsIniIfChanged()
+    {
+        ReloadSettingsIniIfChanged(false);
+    }
+
+    private void ReloadSettingsIniIfChanged(bool suppressUiRefresh)
     {
         try
         {
@@ -11349,33 +12496,39 @@ public class SanLauncherWindow : Window
             DateTime writeUtc = File.GetLastWriteTimeUtc(settingsIniPath);
             if (writeUtc > lastIniWriteUtc)
             {
-                LoadSettingsIni();
-                if (activeTab == "Settings")
-                    ShowSettingsCategory(activeSettingsGroup);
-                RefreshAll();
+                if (LoadSettingsIni() && !suppressUiRefresh)
+                {
+                    if (activeTab == "Settings")
+                        ShowSettingsCategory(activeSettingsGroup);
+                    RefreshAll();
+                }
             }
         }
         catch { }
     }
 
-    private void LoadSettingsIni()
+    private bool LoadSettingsIni()
     {
-        f10Values.Clear();
-        unknownIniEntries.Clear();
         if (!File.Exists(settingsIniPath))
         {
+            f10Values.Clear();
+            unknownIniEntries.Clear();
             lastIniWriteUtc = DateTime.MinValue;
-            return;
+            return true;
         }
 
         Dictionary<string, F10Option> known = new Dictionary<string, F10Option>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < AllF10Options.Length; i++)
             known[AllF10Options[i].Key] = AllF10Options[i];
 
+        Dictionary<string, string> tempF10 = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> tempUnknown = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        DateTime readWriteUtc;
+
         try
         {
-            lastIniWriteUtc = File.GetLastWriteTimeUtc(settingsIniPath);
-            string text = File.ReadAllText(settingsIniPath, Encoding.UTF8);
+            readWriteUtc = File.GetLastWriteTimeUtc(settingsIniPath);
+            string text = ReadAllTextSharedWithRetry(settingsIniPath);
             if (text.Length > 0 && text[0] == '\uFEFF')
                 text = text.Substring(1);
 
@@ -11399,18 +12552,54 @@ public class SanLauncherWindow : Window
                     {
                         string normalized = NormalizeIniChoice(opt, v);
                         if (string.Equals(normalized, "default", StringComparison.OrdinalIgnoreCase))
-                            f10Values.Remove(opt.Key);
+                            tempF10.Remove(opt.Key);
                         else
-                            f10Values[opt.Key] = normalized;
+                            tempF10[opt.Key] = normalized;
                     }
                     else
                     {
-                        unknownIniEntries[k] = v;
+                        tempUnknown[k] = v;
                     }
                 }
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            // Keep existing f10Values intact if larp.exe holds a transient lock on settings.ini
+            Trace.WriteLine("[SanLauncher] LoadSettingsIni skipped due to I/O error: " + ex.Message);
+            return false;
+        }
+
+        // Only replace live state after complete, successful read & parse
+        f10Values.Clear();
+        foreach (KeyValuePair<string, string> kv in tempF10)
+            f10Values[kv.Key] = kv.Value;
+        unknownIniEntries.Clear();
+        foreach (KeyValuePair<string, string> kv in tempUnknown)
+            unknownIniEntries[kv.Key] = kv.Value;
+        lastIniWriteUtc = readWriteUtc;
+
+        // Reconcile Ultra Quality flag with valid settings.ini upscaler_mode ("quality")
+        string iniUpMode;
+        if (f10Values.TryGetValue("upscaler_mode", out iniUpMode))
+        {
+            if (string.Equals(iniUpMode, "ultra quality", StringComparison.OrdinalIgnoreCase))
+            {
+                upscalerUltraQuality = true;
+            }
+            else if (string.Equals(iniUpMode, "quality", StringComparison.OrdinalIgnoreCase) && upscalerUltraQuality)
+            {
+                f10Values["upscaler_mode"] = "ultra quality";
+            }
+            else
+            {
+                upscalerUltraQuality = false;
+            }
+        }
+        else
+        {
+            upscalerUltraQuality = false;
+        }
 
         string iniHdr;
         if (f10Values.TryGetValue("hdr", out iniHdr))
@@ -11453,6 +12642,8 @@ public class SanLauncherWindow : Window
             interiorPeakLimiter = !string.Equals(iniInterior, "off", StringComparison.OrdinalIgnoreCase);
         else if (!interiorPeakLimiter)
             f10Values["interior_fix"] = "off";
+
+        return true;
     }
 
     private static string NormalizeIniChoice(F10Option opt, string rawVal)
@@ -11548,11 +12739,13 @@ public class SanLauncherWindow : Window
     {
         try
         {
-            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(settingsIniPath));
+            string dir = System.IO.Path.GetDirectoryName(settingsIniPath);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
             List<string> lines;
             if (File.Exists(settingsIniPath))
             {
-                string existing = File.ReadAllText(settingsIniPath, Encoding.UTF8);
+                string existing = ReadAllTextSharedWithRetry(settingsIniPath);
                 if (existing.Length > 0 && existing[0] == '\uFEFF')
                     existing = existing.Substring(1);
                 lines = new List<string>(existing.Replace("\r\n", "\n").Split('\n'));
@@ -11562,7 +12755,7 @@ public class SanLauncherWindow : Window
                 for (int i = 0; i < AllF10Options.Length; i++)
                 {
                     F10Option opt = AllF10Options[i];
-                    string val = GetF10Value(opt.Key);
+                    string val = GetF10ValueForIniWrite(opt.Key);
                     SetIniLineInPlace(lines, opt.Key, val, opt.Section);
                 }
             }
@@ -11575,28 +12768,28 @@ public class SanLauncherWindow : Window
                 for (int i = 0; i < AllF10Options.Length; i++)
                 {
                     if (AllF10Options[i].Section == "picture")
-                        lines.Add(AllF10Options[i].Key + " = " + GetF10Value(AllF10Options[i].Key));
+                        lines.Add(AllF10Options[i].Key + " = " + GetF10ValueForIniWrite(AllF10Options[i].Key));
                 }
                 lines.Add("");
                 lines.Add("[untested]");
                 for (int i = 0; i < AllF10Options.Length; i++)
                 {
                     if (AllF10Options[i].Section == "untested")
-                        lines.Add(AllF10Options[i].Key + " = " + GetF10Value(AllF10Options[i].Key));
+                        lines.Add(AllF10Options[i].Key + " = " + GetF10ValueForIniWrite(AllF10Options[i].Key));
                 }
                 foreach (KeyValuePair<string, string> kv in unknownIniEntries)
                     lines.Add(kv.Key + " = " + kv.Value);
             }
 
-            string tmp = settingsIniPath + ".new";
-            File.WriteAllText(tmp, string.Join("\n", lines.ToArray()) + "\n", new UTF8Encoding(false));
-            if (File.Exists(settingsIniPath))
-                File.Replace(tmp, settingsIniPath, null);
-            else
-                File.Move(tmp, settingsIniPath);
-            lastIniWriteUtc = File.GetLastWriteTimeUtc(settingsIniPath);
+            if (WriteFileAtomicallyWithRetry(settingsIniPath, string.Join("\n", lines.ToArray()) + "\n", "settings.ini"))
+            {
+                try { lastIniWriteUtc = File.GetLastWriteTimeUtc(settingsIniPath); } catch { }
+            }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Trace.WriteLine("[SanLauncher] SaveSettingsIni error: " + ex.Message);
+        }
     }
 
     private static void SetIniLineInPlace(List<string> lines, string key, string value, string section)
@@ -11693,6 +12886,7 @@ public class SanLauncherWindow : Window
                 "mouse_invert_y=" + (mouseInvertY ? "1" : "0"),
                 "ds_triggers=" + dsTriggers,
                 "ds_lightbar=" + dsLightbar,
+                "upscaler_ultra_quality=" + (upscalerUltraQuality ? "1" : "0"),
                 "fsr_version=" + fsrVersion,
                 "fsr_fg_version=" + fsrFgVersion,
                 "antilag2_fg=" + (antiLag2Fg ? "1" : "0"),
@@ -11771,7 +12965,7 @@ public class SanLauncherWindow : Window
                 else if (k == "game_dir") gameDir = v;
                 else if (k == "game_exe") gameExe = v;
                 else if (k == "adapter" && !string.IsNullOrEmpty(v)) selectedAdapter = v;
-                else if (k == "console" && (v == "series-x" || v == "series-s")) consoleMode = v;
+                else if (k == "console" && (v == "series-x" || v == "ps5-pro" || v == "series-s")) consoleMode = v;
                 else if (k == "fps")
                 {
                     if (v == "Unlimited" || v == "Default (F10)") fpsCap = "Default (F10)";
@@ -11802,6 +12996,7 @@ public class SanLauncherWindow : Window
                     else if (TryNormalizeHexRgb(v, out hex6))
                         dsLightbar = hex6;
                 }
+                else if (k == "upscaler_ultra_quality") upscalerUltraQuality = (v == "1");
                 else if (k == "fsr_version")
                 {
                     if (string.Equals(v, "3.1", StringComparison.OrdinalIgnoreCase)) fsrVersion = "3.1";
@@ -12065,6 +13260,12 @@ public class SanLauncherWindow : Window
 
     private UIElement MakeTitledSliderRow(string title, string subtitle, string tooltip, double min, double max, double step, double initial, Action<double> onChange)
     {
+        Slider unused;
+        return MakeTitledSliderRow(title, subtitle, tooltip, min, max, step, initial, onChange, out unused);
+    }
+
+    private UIElement MakeTitledSliderRow(string title, string subtitle, string tooltip, double min, double max, double step, double initial, Action<double> onChange, out Slider sliderOut)
+    {
         Grid g = new Grid { Margin = new Thickness(0, 10, 0, 2) };
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(225) });
@@ -12086,10 +13287,13 @@ public class SanLauncherWindow : Window
         }
         g.Children.Add(textCol);
 
+        int roundDigits = (step >= 0.1) ? 1 : 2;
+        string valFmt = (roundDigits == 1) ? "0.0" : "0.00";
+
         DockPanel rightCol = new DockPanel { VerticalAlignment = VerticalAlignment.Center };
         TextBlock tbVal = new TextBlock
         {
-            Text = initial.ToString("0.00", CultureInfo.InvariantCulture),
+            Text = Math.Round(initial, roundDigits, MidpointRounding.AwayFromZero).ToString(valFmt, CultureInfo.InvariantCulture),
             FontSize = 12,
             FontWeight = FontWeights.SemiBold,
             Width = 38,
@@ -12106,22 +13310,25 @@ public class SanLauncherWindow : Window
             Minimum = min,
             Maximum = max,
             TickFrequency = step,
+            SmallChange = step,
+            LargeChange = step,
             IsSnapToTickEnabled = true,
-            Value = Math.Max(min, Math.Min(max, initial)),
+            Value = Math.Max(min, Math.Min(max, Math.Round(initial, roundDigits, MidpointRounding.AwayFromZero))),
             VerticalAlignment = VerticalAlignment.Center,
             Cursor = Cursors.Hand
         };
         slider.SetResourceReference(Control.ForegroundProperty, "Accent");
         slider.ValueChanged += delegate(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
-            double v = Math.Round(e.NewValue, 2);
-            tbVal.Text = v.ToString("0.00", CultureInfo.InvariantCulture);
+            double v = Math.Round(e.NewValue, roundDigits, MidpointRounding.AwayFromZero);
+            tbVal.Text = v.ToString(valFmt, CultureInfo.InvariantCulture);
             if (!suppressSync) onChange(v);
         };
         rightCol.Children.Add(slider);
 
         Grid.SetColumn(rightCol, 1);
         g.Children.Add(rightCol);
+        sliderOut = slider;
         return g;
     }
 
@@ -12384,7 +13591,9 @@ public class SanLauncherWindow : Window
         toggleTpl.Triggers.Add(tOpen);
 
         Trigger tDis = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
-        tDis.Setters.Add(new Setter(UIElement.OpacityProperty, 0.45, "ComboBd"));
+        tDis.Setters.Add(new Setter(Border.BackgroundProperty, DynRes("BgDisabled"), "ComboBd"));
+        tDis.Setters.Add(new Setter(Border.BorderBrushProperty, DynRes("BorderDisabled"), "ComboBd"));
+        tDis.Setters.Add(new Setter(Shape.StrokeProperty, DynRes("FgDisabled"), "ComboArrow"));
         toggleTpl.Triggers.Add(tDis);
 
         toggleTpl.VisualTree = tBd;
@@ -12443,6 +13652,10 @@ public class SanLauncherWindow : Window
         popup.AppendChild(dropBd);
         root.AppendChild(popup);
         cbTpl.VisualTree = root;
+
+        Trigger cbDis = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+        cbDis.Setters.Add(new Setter(Control.ForegroundProperty, DynRes("FgDisabled")));
+        cbTpl.Triggers.Add(cbDis);
 
         ControlTemplate itemTpl = new ControlTemplate(typeof(ComboBoxItem));
         FrameworkElementFactory itemBd = new FrameworkElementFactory(typeof(Border));
@@ -12809,30 +14022,85 @@ public class SanLauncherWindow : Window
 
     private static long GetDirSizeMb(string dir)
     {
-        if (!Directory.Exists(dir)) return 0;
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return 0;
         long bytes = 0;
-        try
+        Stack<DirectoryInfo> stack = new Stack<DirectoryInfo>();
+        try { stack.Push(new DirectoryInfo(dir)); }
+        catch { return 0; }
+
+        while (stack.Count > 0)
         {
-            DirectoryInfo di = new DirectoryInfo(dir);
-            foreach (FileInfo f in di.EnumerateFiles("*", SearchOption.AllDirectories))
-                bytes += f.Length;
+            DirectoryInfo cur = stack.Pop();
+            try
+            {
+                foreach (FileInfo f in cur.EnumerateFiles())
+                {
+                    try { bytes += f.Length; }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch { }
+
+            try
+            {
+                foreach (DirectoryInfo sub in cur.EnumerateDirectories())
+                    stack.Push(sub);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch { }
         }
-        catch { }
         return bytes / (1024 * 1024);
     }
 
     private static DateTime GetLatestWriteTime(string dir)
     {
-        DateTime latest = Directory.GetLastWriteTime(dir);
+        DateTime latest = DateTime.MinValue;
         try
         {
-            foreach (string f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
-            {
-                DateTime ft = File.GetLastWriteTime(f);
-                if (ft > latest) latest = ft;
-            }
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+                return DateTime.MinValue;
+            latest = Directory.GetLastWriteTime(dir);
         }
-        catch { }
+        catch
+        {
+            return DateTime.MinValue;
+        }
+
+        Stack<string> stack = new Stack<string>();
+        stack.Push(dir);
+        while (stack.Count > 0)
+        {
+            string cur = stack.Pop();
+            try
+            {
+                foreach (string f in Directory.EnumerateFiles(cur))
+                {
+                    try
+                    {
+                        DateTime ft = File.GetLastWriteTime(f);
+                        if (ft > latest) latest = ft;
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch { }
+
+            try
+            {
+                foreach (string sub in Directory.EnumerateDirectories(cur))
+                    stack.Push(sub);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch { }
+        }
         return latest;
     }
 
