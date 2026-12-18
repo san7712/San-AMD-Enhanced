@@ -508,6 +508,7 @@ impl Recording {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run())).is_err() {
             crate::host::fail(format_args!("a thread that translates lists panicked"));
         }
+        crate::shadow::clear_tls_cache();
     }
 
     /// Translates what there is. Combines recording the previous chunk's

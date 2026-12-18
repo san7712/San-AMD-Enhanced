@@ -978,6 +978,7 @@ extern "system" fn close(this: This) -> HRESULT {
             .flush_counts();
         host.close();
     }
+    crate::shadow::clear_tls_cache();
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {

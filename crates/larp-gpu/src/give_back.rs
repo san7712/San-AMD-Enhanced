@@ -220,16 +220,22 @@ fn clear_mip_relief() {
     }
 }
 
+const fn should_run_direct_relief(over_budget: bool, traditional_insufficient: bool, direct_short_ran: bool) -> bool {
+    over_budget && traditional_insufficient && !direct_short_ran
+}
+
 fn step_over_budget_relief(
     f: &crate::cardmem::Figures,
     over_budget: bool,
     traditional_insufficient: bool,
+    direct_short_ran: bool,
 ) {
-    if over_budget && traditional_insufficient {
+    if should_run_direct_relief(over_budget, traditional_insufficient, direct_short_ran) {
         // (a) Demote cold `uploaded` buffers (>= 64 frames idle, >= 64 KiB) via the
         //     existing `OpenExistingHeapFromAddress1` zero-copy path.
         let _ = crate::shadow::direct_pass_relief();
-
+    }
+    if over_budget && traditional_insufficient {
         // (b) Shed empty spare D3D12MA heaps down to `SPARES_TIGHT` and refresh spare accounting.
         let spare_before = crate::texheap::refresh_spare_heap_bytes();
         crate::texheap::keep_spares(crate::cardmem::SPARES_TIGHT);
@@ -319,7 +325,7 @@ fn maybe_log_over_budget_diag(f: &crate::cardmem::Figures) {
     );
 }
 
-pub(crate) fn second() {
+pub(crate) fn second(direct_short_ran: bool) {
     let relief_on = crate::perf_flags::opt_give_back_relief();
     if auto_short_circuit() {
         if ACTIVE.load(Relaxed) {
@@ -356,7 +362,7 @@ pub(crate) fn second() {
     if relief_on {
         let traditional_insufficient =
             cold_textures + cold_buffers == 0 || textures_bytes.saturating_add(moved_bytes) < goal;
-        step_over_budget_relief(&f, over_budget, traditional_insufficient);
+        step_over_budget_relief(&f, over_budget, traditional_insufficient, direct_short_ran);
     }
     if over_budget {
         maybe_log_over_budget_diag(&f);
@@ -402,7 +408,7 @@ mod tests {
 
     use super::{
         Audit, DIAG_INTERVAL, MIP_RESTORE_CLEAR_SECS, MIP_STAGE1_LIMIT_BYTES, MIP_STAGE1_OVER_SECS,
-        MIP_STAGE2_LIMIT_BYTES, MIP_STAGE2_OVER_SECS, MipRelief, UNDER, should_log_diag,
+        MIP_STAGE2_LIMIT_BYTES, MIP_STAGE2_OVER_SECS, MipRelief, UNDER, should_log_diag, should_run_direct_relief,
     };
 
     #[test]
@@ -503,5 +509,13 @@ mod tests {
         assert_eq!((a.direct.count, a.direct.bytes), (1, 300));
         assert_eq!((a.pool.count, a.pool.bytes), (2, 540));
         assert_eq!((a.handle.count, a.handle.bytes), (1, 50));
+    }
+
+    #[test]
+    fn direct_relief_skips_duplicate_scan_when_direct_pass_already_ran_short() {
+        assert!(!should_run_direct_relief(true, true, true));
+        assert!(should_run_direct_relief(true, true, false));
+        assert!(!should_run_direct_relief(false, true, false));
+        assert!(!should_run_direct_relief(true, false, false));
     }
 }
