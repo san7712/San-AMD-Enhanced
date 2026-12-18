@@ -4005,6 +4005,7 @@ static DEMOTED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collect
 static PROMOTIONS: Mutex<BTreeMap<u64, PromotionRecord>> = Mutex::new(BTreeMap::new());
 static HAS_DEMOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MOVES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static DEMOTED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn has_demoted() -> bool {
     HAS_DEMOTED.load(Ordering::Relaxed)
@@ -4014,16 +4015,36 @@ pub(crate) fn direct_moves() -> [u64; 2] {
     std::array::from_fn(|i| MOVES[i].load(Ordering::Relaxed))
 }
 
+/// Cumulative `[count, bytes]` of cold `uploaded` buffer objects demoted to
+/// zero-copy `OpenExistingHeapFromAddress1` direct reads.
+pub(crate) fn direct_demoted_totals() -> [u64; 2] {
+    [MOVES[0].load(Ordering::Relaxed), DEMOTED_BYTES.load(Ordering::Relaxed)]
+}
+
 /// Demotes cold (`>= 64` frames idle, `>= 64 KiB`) buffer objects to zero-copy
 /// `OpenExistingHeapFromAddress1` direct reads under `room_short`, and promotes
 /// active (`>= HOT_FRAMES = 4`) or recovered objects back to VRAM.
 pub(crate) fn direct_pass() {
+    let _ = direct_pass_inner(false);
+}
+
+/// Over-budget relief entry point for `give_back`: forces `short = true` when
+/// `LARP_DIRECT_READS` is not `Off` so cold `uploaded` buffers demote via the
+/// existing `OpenExistingHeapFromAddress1` zero-copy path. Returns `[count, bytes]`
+/// demoted in this pass.
+pub(crate) fn direct_pass_relief() -> [u64; 2] {
+    direct_pass_inner(true)
+}
+
+fn direct_pass_inner(force_short: bool) -> [u64; 2] {
     let short = match crate::direct_reads::mode() {
-        crate::direct_reads::Mode::Off => return,
+        crate::direct_reads::Mode::Off => return [0, 0],
         crate::direct_reads::Mode::Auto => {
-            if crate::direct_reads::auto_short_circuit() {
+            if force_short {
+                true
+            } else if crate::direct_reads::auto_short_circuit() {
                 if !has_demoted() {
-                    return;
+                    return [0, 0];
                 }
                 false
             } else {
@@ -4056,11 +4077,13 @@ pub(crate) fn direct_pass() {
         cold.retain(|&(key, _)| can_demote_after_promotion(promotions.get(&key.0).copied(), frame));
     }
     if cold.is_empty() && hot.is_empty() {
-        return;
+        return [0, 0];
     }
     cold.sort_unstable_by_key(|&(_, len)| std::cmp::Reverse(len));
     cold.truncate(PASS_MOST);
     hot.truncate(PASS_MOST);
+    let mut demoted_now = 0u64;
+    let mut demoted_bytes_now = 0u64;
     let gone: Vec<Arc<Shadow>> = {
         let mut map = buffers_mut();
         let mut demoted = DEMOTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -4071,6 +4094,10 @@ pub(crate) fn direct_pass() {
             let Some(shadow) = entry.shadow.take() else { continue };
             if moved_in {
                 demoted.insert(key.0);
+                let bytes = shadow.len.next_multiple_of(1 << 16);
+                demoted_now += 1;
+                demoted_bytes_now += bytes;
+                DEMOTED_BYTES.fetch_add(bytes, Ordering::Relaxed);
             } else {
                 demoted.remove(&key.0);
                 let rec = promotions.entry(key.0).or_default();
@@ -4087,6 +4114,7 @@ pub(crate) fn direct_pass() {
     for shadow in gone {
         crate::host::retire(shadow);
     }
+    [demoted_now, demoted_bytes_now]
 }
 
 fn no_writes(card: &Card) -> bool {
@@ -4172,6 +4200,35 @@ pub(crate) fn give_back_pass(goal: u64) -> [u64; 4] {
         crate::host::retire(shadow);
     }
     [moved, bytes, lowered, candidates]
+}
+
+/// Classifies live buffer shadows into `give_back` eligible vs. rejected
+/// VRAM consumer categories for throttled over-budget diagnostics.
+pub(crate) fn give_back_audit() -> crate::give_back::Audit {
+    let mut audit = crate::give_back::Audit::default();
+    let map = buffers();
+    for entry in map.values() {
+        let Some(shadow) = &entry.shadow else { continue };
+        if shadow.direct.is_some() {
+            audit.direct.add(shadow.len);
+        } else if shadow.uploaded.is_some() {
+            audit.uploaded.add(shadow.len.next_multiple_of(1 << 16));
+        } else if made_again_whole(shadow) {
+            audit.eligible.add(shadow.card.as_ref().map_or(0, |c| c.size));
+        } else if let Some(card) = &shadow.card {
+            audit.uav_rt.add(card.size);
+        } else if shadow.owned {
+            let size = shadow.len.next_multiple_of(1 << 16);
+            if shadow.fed || shadow.taken || shadow.readback.is_some() {
+                audit.uav_rt.add(size);
+            } else {
+                audit.pool.add(size);
+            }
+        } else if shadow.mapped {
+            audit.pool.add(shadow.len.next_multiple_of(1 << 16));
+        }
+    }
+    audit
 }
 
 /// A write lock on the buffer object `object` (`crate::bufobj`) closed:

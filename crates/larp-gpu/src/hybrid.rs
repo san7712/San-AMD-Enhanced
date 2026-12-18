@@ -11,6 +11,7 @@ pub(crate) fn start() {
     }
     let direct = crate::direct_reads::on();
     let give = crate::give_back::allowed();
+    let _relief = crate::perf_flags::opt_give_back_relief();
     STARTED.get_or_init(|| {
         let made = std::thread::Builder::new()
             .name("larp-hybrid-memory".to_owned())
@@ -31,7 +32,9 @@ pub(crate) fn start() {
                     }
                     crate::texture_budget::live::second();
                     if give
-                        && (!crate::give_back::auto_short_circuit() || crate::give_back::active())
+                        && (!crate::give_back::auto_short_circuit()
+                            || crate::give_back::active()
+                            || crate::give_back::relief_active())
                     {
                         crate::give_back::second();
                     }

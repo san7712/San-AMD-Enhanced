@@ -566,6 +566,17 @@ pub(crate) fn pacing_smooth() -> bool {
     )
 }
 
+/// Safe VRAM over-budget relief in `give_back` (`LARP_OPT_GIVE_BACK_RELIEF`, default ON).
+#[inline]
+pub(crate) fn opt_give_back_relief() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_GIVE_BACK_RELIEF",
+        "safe VRAM over-budget give-back relief",
+    )
+}
+
 /// `LARP_OPT_RECORD_PRIORITY` (default ON): 1 (unset, `1`, `on`, `true`,
 /// `yes`) raises the title's recording threads to `THREAD_PRIORITY_HIGHEST`
 /// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
