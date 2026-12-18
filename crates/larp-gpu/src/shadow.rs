@@ -3725,13 +3725,16 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// `from` to `until` the buffers that start at or below the address are the
 /// same ones in the same order, and those passed over before the holder end
 /// at or below `from`, so they hold no ask that begins there.
-struct Kept {
+struct KeptSlot<T> {
     opened: u64,
+    frame: u64,
     from: u64,
     until: u64,
     end: u64,
-    copy: std::rc::Rc<Arc<Shadow>>,
+    copy: std::rc::Rc<T>,
 }
+
+type Kept = KeptSlot<Arc<Shadow>>;
 
 /// A copy [`found`] gives. One a thread's kept answer gives ([`Kept`]) is
 /// counted on that thread alone: taking it and letting it go write nothing
@@ -3765,8 +3768,9 @@ impl Found {
     }
 }
 
-/// Answers a thread keeps at a time.
+/// Answers a thread keeps at a time (4 legacy, 8 under `LARP_OPT_SHADOW_TLS`).
 const KEPT: usize = 4;
+const KEPT_OPT: usize = 8;
 
 thread_local! {
     /// The thread's kept answers and the place of the next one.
@@ -3798,40 +3802,69 @@ pub(crate) fn kept_report(frames: f64) {
     );
 }
 
+#[inline]
+fn is_tls_cacheable_flags(has_object: bool, fed: bool, window: bool, opt_tls: bool) -> bool {
+    if opt_tls {
+        !has_object && !window
+    } else {
+        !has_object && fed
+    }
+}
+
+/// Single-pass lookup + stale eviction in a TLS `KeptSlot` cache.
+fn kept_answer_in<T>(
+    kept: &mut Vec<KeptSlot<T>>,
+    address: u64,
+    end: u64,
+    opened: u64,
+    frame: u64,
+    opt_tls: bool,
+) -> Option<std::rc::Rc<T>> {
+    let mut i = 0;
+    let mut found: Option<std::rc::Rc<T>> = None;
+    while i < kept.len() {
+        let k = &kept[i];
+        if k.opened != opened || (opt_tls && k.frame != frame) {
+            kept.swap_remove(i);
+            continue;
+        }
+        if found.is_none() && k.from <= address && address < k.until && end <= k.end {
+            found = Some(std::rc::Rc::clone(&k.copy));
+        }
+        i += 1;
+    }
+    found
+}
+
 /// Single-pass lookup + stale eviction in `KEPT_ANSWERS`.
 fn kept_answer(address: u64, end: u64) -> Option<std::rc::Rc<Arc<Shadow>>> {
     let opened = OPENED.load(Ordering::Acquire);
+    let frame = crate::frame::current();
+    let opt_tls = crate::perf_flags::opt_shadow_tls();
     KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        let mut i = 0;
-        let mut found: Option<std::rc::Rc<Arc<Shadow>>> = None;
-        while i < kept.len() {
-            let k = &kept[i];
-            if k.opened != opened {
-                kept.swap_remove(i);
-                continue;
-            }
-            if found.is_none() && k.from <= address && address < k.until && end <= k.end {
-                found = Some(std::rc::Rc::clone(&k.copy));
-            }
-            i += 1;
-        }
-        found
+        kept_answer_in(kept, address, end, opened, frame, opt_tls)
     })
 }
 
+fn keep_in<T>(kept: &mut Vec<KeptSlot<T>>, next: &mut usize, answer: KeptSlot<T>, opt_tls: bool) {
+    let limit = if opt_tls { KEPT_OPT } else { KEPT };
+    kept.retain(|k| k.opened == answer.opened && (!opt_tls || k.frame == answer.frame));
+    if kept.len() < limit {
+        kept.push(answer);
+    } else {
+        *next %= limit;
+        kept[*next] = answer;
+        *next = (*next + 1) % limit;
+    }
+}
+
 /// The calling thread keeps `answer`, and lets go the answers the table's
-/// change has ended, with their copies; with none ended and no place free,
-/// in the place of the oldest.
+/// change (or frame advance under `LARP_OPT_SHADOW_TLS`) has ended, with
+/// their copies; with none ended and no place free, in the place of the oldest.
 fn keep(answer: Kept) {
+    let opt_tls = crate::perf_flags::opt_shadow_tls();
     KEPT_ANSWERS.with_borrow_mut(|(kept, next)| {
-        kept.retain(|k| k.opened == answer.opened);
-        if kept.len() < KEPT {
-            kept.push(answer);
-        } else {
-            *next %= KEPT;
-            kept[*next] = answer;
-            *next = (*next + 1) % KEPT;
-        }
+        keep_in(kept, next, answer, opt_tls);
     });
 }
 
@@ -4680,6 +4713,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     if let Some(copy) = kept_answer(address, end) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        note_small(&copy);
         return Some(Found::Kept(copy));
     }
     lookup(address, len, end).map(Found::Shared)
@@ -5103,14 +5137,20 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             };
             let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
-                // The fed heap, which is no buffer object's: its copy stands
-                // until the table is opened, and the thread keeps the answer
-                // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
+                // Under `LARP_OPT_SHADOW_TLS` (default on), cache non-fed `BUFFERS`
+                // entries without a `bufobj::Object` and never `LOOSE` windows;
+                // frame-bounded so idle threads do not pin VRAM across frames.
+                if is_tls_cacheable_flags(
+                    entry.object.is_some(),
+                    shadow.fed,
+                    shadow.window,
+                    crate::perf_flags::opt_shadow_tls(),
+                ) {
                     #[cfg(feature = "diagnostics")]
                     KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
                     keep(Kept {
                         opened: OPENED.load(Ordering::Acquire),
+                        frame: crate::frame::current(),
                         from,
                         until,
                         end: entry.end,
@@ -5929,6 +5969,14 @@ mod retire_tests {
 #[cfg(test)]
 mod kept_tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn kept_answer_finds_hit_and_prunes_stale_entries_in_one_pass() {
@@ -5937,6 +5985,129 @@ mod kept_tests {
             *next = 0;
         });
         assert!(kept_answer(0x1000, 0x1010).is_none());
+    }
+
+    #[test]
+    fn kept_answer_invalidates_on_opened_bump_and_frame_advance() {
+        let mut cache: Vec<KeptSlot<Arc<DropFlag>>> = Vec::new();
+        let mut next = 0;
+        let dropped_a = Arc::new(AtomicBool::new(false));
+        let dropped_b = Arc::new(AtomicBool::new(false));
+
+        keep_in(
+            &mut cache,
+            &mut next,
+            KeptSlot {
+                opened: 10,
+                frame: 50,
+                from: 0x1000,
+                until: 0x2000,
+                end: 0x4000,
+                copy: std::rc::Rc::new(Arc::new(DropFlag(Arc::clone(&dropped_a)))),
+            },
+            true,
+        );
+        keep_in(
+            &mut cache,
+            &mut next,
+            KeptSlot {
+                opened: 10,
+                frame: 50,
+                from: 0x5000,
+                until: 0x6000,
+                end: 0x8000,
+                copy: std::rc::Rc::new(Arc::new(DropFlag(Arc::clone(&dropped_b)))),
+            },
+            true,
+        );
+
+        // Same opened & frame hits in-range.
+        assert!(kept_answer_in(&mut cache, 0x1000, 0x4000, 10, 50, true).is_some());
+        assert!(kept_answer_in(&mut cache, 0x1000, 0x4001, 10, 50, true).is_none());
+
+        // Frame advance invalidates and evicts entries when opt_tls is enabled.
+        assert!(kept_answer_in(&mut cache, 0x1000, 0x1100, 10, 51, true).is_none());
+        assert!(cache.is_empty());
+        assert!(dropped_a.load(Ordering::SeqCst));
+        assert!(dropped_b.load(Ordering::SeqCst));
+
+        // Re-populate and verify opened bump also invalidates and evicts.
+        let dropped_c = Arc::new(AtomicBool::new(false));
+        keep_in(
+            &mut cache,
+            &mut next,
+            KeptSlot {
+                opened: 10,
+                frame: 51,
+                from: 0x1000,
+                until: 0x2000,
+                end: 0x4000,
+                copy: std::rc::Rc::new(Arc::new(DropFlag(Arc::clone(&dropped_c)))),
+            },
+            true,
+        );
+        assert!(kept_answer_in(&mut cache, 0x1000, 0x1100, 11, 51, true).is_none());
+        assert!(cache.is_empty());
+        assert!(dropped_c.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn kept_answer_opt_uses_8_slots_and_legacy_uses_4_and_ignores_frame() {
+        let mut opt_cache: Vec<KeptSlot<u64>> = Vec::new();
+        let mut opt_next = 0;
+        for i in 0..8u64 {
+            let base = (i + 1) * 0x10000;
+            keep_in(
+                &mut opt_cache,
+                &mut opt_next,
+                KeptSlot {
+                    opened: 1,
+                    frame: 10,
+                    from: base,
+                    until: base + 0x1000,
+                    end: base + 0x2000,
+                    copy: std::rc::Rc::new(i),
+                },
+                true,
+            );
+        }
+        assert_eq!(opt_cache.len(), 8);
+        for i in 0..8u64 {
+            let base = (i + 1) * 0x10000;
+            assert_eq!(*kept_answer_in(&mut opt_cache, base, base + 0x100, 1, 10, true).unwrap(), i);
+        }
+
+        // Legacy mode (opt_tls = false): 4 slots, survives frame advance, invalidates on opened bump.
+        let mut legacy_cache: Vec<KeptSlot<u64>> = Vec::new();
+        let mut legacy_next = 0;
+        for i in 0..5u64 {
+            let base = (i + 1) * 0x10000;
+            keep_in(
+                &mut legacy_cache,
+                &mut legacy_next,
+                KeptSlot {
+                    opened: 1,
+                    frame: 10,
+                    from: base,
+                    until: base + 0x1000,
+                    end: base + 0x2000,
+                    copy: std::rc::Rc::new(i),
+                },
+                false,
+            );
+        }
+        assert_eq!(legacy_cache.len(), 4);
+        assert!(kept_answer_in(&mut legacy_cache, 0x10000, 0x10100, 1, 99, false).is_none()); // slot 0 evicted
+        assert_eq!(*kept_answer_in(&mut legacy_cache, 0x50000, 0x50100, 1, 99, false).unwrap(), 4);
+        assert!(kept_answer_in(&mut legacy_cache, 0x50000, 0x50100, 2, 99, false).is_none());
+
+        // Cacheability rules: never object.is_some(), never window, non-fed only when opt_tls = true.
+        assert!(is_tls_cacheable_flags(false, true, false, true));
+        assert!(is_tls_cacheable_flags(false, false, false, true));
+        assert!(!is_tls_cacheable_flags(true, false, false, true));
+        assert!(!is_tls_cacheable_flags(false, false, true, true));
+        assert!(is_tls_cacheable_flags(false, true, false, false));
+        assert!(!is_tls_cacheable_flags(false, false, false, false));
     }
 }
 

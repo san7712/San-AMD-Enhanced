@@ -295,6 +295,16 @@ pub(crate) fn opt_stage_fast() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_shadow_tls() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_SHADOW_TLS",
+        "frame-bounded TLS lookup cache for non-fed BUFFERS entries",
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpillTrimMode {
     Auto,

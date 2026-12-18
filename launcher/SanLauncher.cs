@@ -26,8 +26,8 @@ using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("San AMD-Enhanced Launcher")]
 [assembly: System.Reflection.AssemblyProduct("San AMD-Enhanced")]
-[assembly: System.Reflection.AssemblyVersion("1.5.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.3.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.3.0")]
 
 public sealed class F10Option
 {
@@ -104,6 +104,13 @@ public class SanLauncherWindow : Window
     [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetLogicalProcessorInformationEx(
+        int RelationshipType,
+        IntPtr Buffer,
+        ref uint ReturnedLength);
 
     [DllImport("dxgi.dll", PreserveSig = true)]
     private static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr ppFactory);
@@ -190,7 +197,7 @@ public class SanLauncherWindow : Window
                (physGb <= LowRamPagefileTriggerGb && pagefileGb < MinRecommendedPagefileGb);
     }
 
-    private const string DefaultAppVersion = "1.5.2";
+    private const string DefaultAppVersion = "1.5.3";
 
     private readonly string baseDir;
     private readonly string cfgPath;
@@ -271,6 +278,15 @@ public class SanLauncherWindow : Window
     private string cardGiveBack = "Auto"; // "Auto", "On", "Off"
     private string streamThirdLive = "Auto"; // "Auto", "On", "Off"
     private string directReads = "Auto"; // "Auto", "On", "Off"
+
+    // CPU Core-Count Detection & Developer Settings (v1.5.3)
+    private int detectedPhysicalCores = 8;
+    private string cpuProfile = "Auto"; // "Auto", "6-Core", "8-Core", "12+ Core"
+    private bool optGiveBackRelief = true;  // LARP_OPT_GIVE_BACK_RELIEF (default On)
+    private bool optPiecesSizeIndex = true; // LARP_OPT_PIECES_SIZE_INDEX (default On)
+    private bool optStageFast = true;       // LARP_OPT_STAGE_FAST (default On)
+    private bool optShadowTls = true;       // LARP_OPT_SHADOW_TLS (default On)
+    private bool heapMergeGap = false;      // LARP_HEAP_MERGE_GAP (default Off)
 
     // Two-way synced controls.ini values
     private string mouseSensitivity = "1.0";
@@ -938,6 +954,7 @@ public class SanLauncherWindow : Window
         settingsIniPath = System.IO.Path.Combine(baseDir, "data", "7952987A", "settings.ini");
 
         DetectSystemMemory();
+        detectedPhysicalCores = DetectPhysicalCoreCount();
         LoadLauncherConfig();
         ApplyViseRuntimeState(System.IO.Path.Combine(baseDir, "bin"), false);
         ApplySpotifyRadioRuntimeState(baseDir, false);
@@ -1924,6 +1941,97 @@ public class SanLauncherWindow : Window
 
         if (!string.Equals(directReads, "Auto", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_DIRECT_READS"] = directReads.ToLowerInvariant();
+    }
+
+    private static int DetectPhysicalCoreCount()
+    {
+        const int RelationProcessorCore = 0;
+        const int ErrorInsufficientBuffer = 122;
+        try
+        {
+            uint len = 0;
+            GetLogicalProcessorInformationEx(RelationProcessorCore, IntPtr.Zero, ref len);
+            if (len == 0 || Marshal.GetLastWin32Error() != ErrorInsufficientBuffer)
+                return Math.Max(1, Environment.ProcessorCount / 2);
+
+            IntPtr buf = Marshal.AllocHGlobal((int)len);
+            try
+            {
+                if (!GetLogicalProcessorInformationEx(RelationProcessorCore, buf, ref len))
+                    return Math.Max(1, Environment.ProcessorCount / 2);
+
+                int cores = 0;
+                int offset = 0;
+                while (offset + 8 <= (int)len)
+                {
+                    int relationship = Marshal.ReadInt32(buf, offset);
+                    int size = Marshal.ReadInt32(buf, offset + 4);
+                    if (size < 8 || offset + size > (int)len)
+                        break;
+                    if (relationship == RelationProcessorCore)
+                        cores++;
+                    offset += size;
+                }
+                if (cores > 0)
+                    return cores;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+        catch { }
+        return Math.Max(1, Environment.ProcessorCount / 2);
+    }
+
+    private string GetEffectiveCpuTier()
+    {
+        if (string.Equals(cpuProfile, "6-Core", StringComparison.OrdinalIgnoreCase)) return "6-Core";
+        if (string.Equals(cpuProfile, "8-Core", StringComparison.OrdinalIgnoreCase)) return "8-Core";
+        if (string.Equals(cpuProfile, "12+ Core", StringComparison.OrdinalIgnoreCase)) return "12+ Core";
+        if (detectedPhysicalCores <= 6) return "6-Core";
+        if (detectedPhysicalCores >= 12) return "12+ Core";
+        return "8-Core";
+    }
+
+    private void ApplyCpuProfileEnvVars(ProcessStartInfo psi, bool constrainedMem)
+    {
+        if (psi == null) return;
+        string tier = GetEffectiveCpuTier();
+        if (tier == "6-Core")
+        {
+            if (!psi.EnvironmentVariables.ContainsKey("LARP_SUBRENDER_WORKERS"))
+                psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = "4";
+            if (!psi.EnvironmentVariables.ContainsKey("LARP_AUDIO_PRIO"))
+                psi.EnvironmentVariables["LARP_AUDIO_PRIO"] = "1";
+        }
+        else if (tier == "12+ Core")
+        {
+            if (!psi.EnvironmentVariables.ContainsKey("LARP_SUBRENDER_WORKERS"))
+                psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = constrainedMem ? "6" : "8";
+        }
+        else
+        {
+            if (!psi.EnvironmentVariables.ContainsKey("LARP_SUBRENDER_WORKERS"))
+                psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = constrainedMem ? "5" : "6";
+        }
+    }
+
+    private void ApplyDeveloperEnvVars(ProcessStartInfo psi)
+    {
+        if (psi == null) return;
+        psi.EnvironmentVariables["LARP_OPT_GIVE_BACK_RELIEF"] = optGiveBackRelief ? "1" : "0";
+        psi.EnvironmentVariables["LARP_OPT_PIECES_SIZE_INDEX"] = optPiecesSizeIndex ? "1" : "0";
+        psi.EnvironmentVariables["LARP_OPT_STAGE_FAST"] = optStageFast ? "1" : "0";
+        psi.EnvironmentVariables["LARP_OPT_SHADOW_TLS"] = optShadowTls ? "1" : "0";
+        if (heapMergeGap)
+            psi.EnvironmentVariables["LARP_HEAP_MERGE_GAP"] = "4096";
+        else
+            psi.EnvironmentVariables.Remove("LARP_HEAP_MERGE_GAP");
+        if (dredEnabled)
+            psi.EnvironmentVariables["LARP_D3D12_DRED"] = "1";
+        else
+            psi.EnvironmentVariables.Remove("LARP_D3D12_DRED");
     }
 
     private string GetDetectedFsrLabel(out bool dllsReady, out string detail)
@@ -5120,6 +5228,12 @@ public class SanLauncherWindow : Window
         };
         footer.Children.Add(btnReload);
 
+        Button btnDevSettings = MakeButton("Developer Settings...", "BgCard", "FgPrimary", 156, 34, 12, false);
+        btnDevSettings.Margin = new Thickness(10, 0, 0, 0);
+        btnDevSettings.ToolTip = "Configure CPU optimization feature flags, heap merge coalescing, and DRED crash diagnostics.";
+        btnDevSettings.Click += delegate { ShowDeveloperSettingsDialog(); };
+        footer.Children.Add(btnDevSettings);
+
         DockPanel.SetDock(footer, Dock.Bottom);
         dock.Children.Add(footer);
 
@@ -5526,6 +5640,23 @@ public class SanLauncherWindow : Window
                 StackPanel perfCard = new StackPanel();
                 perfCard.Children.Add(MakeSectionLabel("PERFORMANCE & AUDIO"));
                 int perfCount = 0;
+                if (MatchesFilter(filter, "CPU Profile Physical Cores Subrender Workers Audio Priority", "LARP_SUBRENDER_WORKERS LARP_AUDIO_PRIO", cpuProfile))
+                {
+                    perfCard.Children.Add(MakeTitledComboRow(
+                        "CPU Profile",
+                        "Tunes subrender worker threads and audio priority for your physical CPU core count.",
+                        "Detected " + detectedPhysicalCores + " physical / " + Environment.ProcessorCount + " logical cores (Auto \u2192 " + GetEffectiveCpuTier() + ").",
+                        new object[]
+                        {
+                            new ComboChoice("Auto", "Auto (" + detectedPhysicalCores + "C \u2192 " + GetEffectiveCpuTier() + ")"),
+                            new ComboChoice("6-Core", "6-Core (<=6C: 4 Workers + Audio Prio)"),
+                            new ComboChoice("8-Core", "8-Core (7-10C: Balanced v1.5.2)"),
+                            new ComboChoice("12+ Core", "12+ Core (12+C: High-Core)")
+                        },
+                        cpuProfile,
+                        delegate(string v) { cpuProfile = v; SaveLauncherConfig(); RefreshAll(); }));
+                    perfCount++;
+                }
                 if (MatchesFilter(filter, "Lean CPU Recording Command Lists", "LARP_RECORD_LEAN", ""))
                 {
                     perfCard.Children.Add(MakeTitledToggleRow(
@@ -5915,6 +6046,12 @@ public class SanLauncherWindow : Window
                     btnResetAdv.IsEnabled = !startupDiscoveryPending;
                     btnResetAdv.Click += delegate { ResetAdvancedToRecommended(); };
                     advFooter.Children.Add(btnResetAdv);
+
+                    Button btnAdvDev = MakeButton("Developer Settings...", "BgInput", "FgPrimary", 156, 32, 12, false);
+                    btnAdvDev.Margin = new Thickness(10, 0, 0, 0);
+                    btnAdvDev.ToolTip = "Open Developer Settings to toggle engine optimization flags and DRED diagnostics.";
+                    btnAdvDev.Click += delegate { ShowDeveloperSettingsDialog(); };
+                    advFooter.Children.Add(btnAdvDev);
                     advInner.Children.Add(advFooter);
 
                     bool shouldExpand = searching ? true : advancedExpanderOpen;
@@ -6508,7 +6645,7 @@ public class SanLauncherWindow : Window
         bool vram16Gb = (vramKnown && detectedVramMb > 13312 && detectedVramMb <= 20480);
         bool vram24Plus = (vramKnown && detectedVramMb > 20480);
         bool modernGpu = IsRdna4Gpu() || IsRdna3Gpu() || IsRdna2Gpu() || IsNvidiaGpu() || IsIntelGpu();
-        bool lowCores = (Environment.ProcessorCount <= 6);
+        bool lowCores = (detectedPhysicalCores <= 6);
 
         string archTag = GetGpuArchitectureTag();
         string tierLabel;
@@ -6588,6 +6725,7 @@ public class SanLauncherWindow : Window
         interiorPeakLimiter = true;
         ultrawideSplit8 = "Auto";
         recordLean = true;
+        cpuProfile = "Auto";
         audioLeadMs = "100";
         frameSpinMarginUs = "1500";
         gpuUploadHeaps = "Auto";
@@ -6633,7 +6771,7 @@ public class SanLauncherWindow : Window
         if (startupDiscoveryPending) return;
         bool vram8Gb = (detectedVramMb > 0 && detectedVramMb <= 9216);
         bool vram10To12Gb = (detectedVramMb > 9216 && detectedVramMb <= 13312);
-        bool lowCores = (Environment.ProcessorCount <= 6);
+        bool lowCores = (detectedPhysicalCores <= 6);
 
         bool isRdna2 = IsRdna2Gpu();
         dynamicVram = vram8Gb ? "On" : "Auto";
@@ -6656,6 +6794,7 @@ public class SanLauncherWindow : Window
         interiorPeakLimiter = true;
         ultrawideSplit8 = "Auto";
         recordLean = true;
+        cpuProfile = "Auto";
         audioLeadMs = "100";
         frameSpinMarginUs = "1500";
         gpuUploadHeaps = "Auto";
@@ -8338,12 +8477,11 @@ public class SanLauncherWindow : Window
         psi.EnvironmentVariables["LARP_HW_RT"] = hwRt ? "1" : "0";
         if (bvhFences == "Auto") psi.EnvironmentVariables.Remove("LARP_BVH_FENCES");
         else psi.EnvironmentVariables["LARP_BVH_FENCES"] = bvhFences;
-        if (dredEnabled) psi.EnvironmentVariables["LARP_D3D12_DRED"] = "1";
-        else psi.EnvironmentVariables.Remove("LARP_D3D12_DRED");
         if (disableWatchdog) psi.EnvironmentVariables["LARP_TITLE_WATCHDOG"] = "0";
         else psi.EnvironmentVariables.Remove("LARP_TITLE_WATCHDOG");
         ApplyAmdGpuGuardrails(psi);
         ApplyWave1To6EnvVars(psi);
+        ApplyDeveloperEnvVars(psi);
         if (string.IsNullOrEmpty(selectedAdapter) || string.Equals(selectedAdapter, "Auto", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables.Remove("LARP_ADAPTER");
         else
@@ -9330,8 +9468,7 @@ public class SanLauncherWindow : Window
         bool constrainedMem = (detectedVramMb > 0 && detectedVramMb <= 8192) || (detectedRamMb > 0 && detectedRamMb <= 16896);
         if (!psi.EnvironmentVariables.ContainsKey("LARP_SWAP_BUFFERS"))
             psi.EnvironmentVariables["LARP_SWAP_BUFFERS"] = constrainedMem ? "2" : "3";
-        if (!psi.EnvironmentVariables.ContainsKey("LARP_SUBRENDER_WORKERS"))
-            psi.EnvironmentVariables["LARP_SUBRENDER_WORKERS"] = constrainedMem ? "5" : "6";
+        ApplyCpuProfileEnvVars(psi, constrainedMem);
         if (string.Equals(dynamicVram, "On", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables["LARP_DYNAMIC_VRAM"] = "1";
         else if (string.Equals(dynamicVram, "Off", StringComparison.OrdinalIgnoreCase))
@@ -9340,7 +9477,7 @@ public class SanLauncherWindow : Window
             psi.EnvironmentVariables.Remove("LARP_DYNAMIC_VRAM");
         psi.EnvironmentVariables["LARP_PERF_OVERLAY"] = perfOverlay ? "1" : "0";
 
-        psi.EnvironmentVariables["LARP_PIPELINE_HOLD"] = "all";
+        psi.EnvironmentVariables["LARP_PIPELINE_HOLD"] = holdAll ? "all" : "drawn";
 
         if (preloadThreads == "Auto") psi.EnvironmentVariables.Remove("LARP_PRELOAD_THREADS");
         else psi.EnvironmentVariables["LARP_PRELOAD_THREADS"] = preloadThreads;
@@ -9350,8 +9487,7 @@ public class SanLauncherWindow : Window
         if (bvhFences == "Auto") psi.EnvironmentVariables.Remove("LARP_BVH_FENCES");
         else psi.EnvironmentVariables["LARP_BVH_FENCES"] = bvhFences;
 
-        if (dredEnabled) psi.EnvironmentVariables["LARP_D3D12_DRED"] = "1";
-        else psi.EnvironmentVariables.Remove("LARP_D3D12_DRED");
+        ApplyDeveloperEnvVars(psi);
 
         if (disableWatchdog) psi.EnvironmentVariables["LARP_TITLE_WATCHDOG"] = "0";
         else psi.EnvironmentVariables.Remove("LARP_TITLE_WATCHDOG");
@@ -10607,6 +10743,135 @@ public class SanLauncherWindow : Window
         dlg.ShowDialog();
     }
 
+    private void ShowDeveloperSettingsDialog()
+    {
+        Window dlg = new Window
+        {
+            Title = "Developer Settings (v" + GetCurrentAppVersion() + ")",
+            Width = 640,
+            Height = 520,
+            MinWidth = 540,
+            MinHeight = 420,
+            WindowStartupLocation = IsVisible ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
+            FontFamily = new FontFamily("Segoe UI")
+        };
+        if (IsVisible) dlg.Owner = this;
+        dlg.Resources = Resources;
+        dlg.SetResourceReference(BackgroundProperty, "BgApp");
+        dlg.SetResourceReference(ForegroundProperty, "FgPrimary");
+        dlg.SourceInitialized += delegate { ApplyTitleBarThemeToWindow(dlg); };
+
+        Grid root = new Grid { Margin = new Thickness(18) };
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        StackPanel hdrPanel = new StackPanel();
+        hdrPanel.Children.Add(MakeSectionLabel("RUNTIME OPTIMIZATION & DIAGNOSTIC FLAGS"));
+        TextBlock hdrTxt = new TextBlock
+        {
+            Text = "Persisted in launcher.cfg and exported to larp.exe at launch. Changes take effect on the next game start.",
+            FontSize = 12,
+            Margin = new Thickness(0, 6, 0, 0),
+            TextWrapping = TextWrapping.Wrap
+        };
+        hdrTxt.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+        hdrPanel.Children.Add(hdrTxt);
+        Border hdrCard = MakeCard(hdrPanel);
+        hdrCard.Margin = new Thickness(0, 0, 0, 12);
+        root.Children.Add(hdrCard);
+
+        ScrollViewer sv = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        StackPanel listPanel = new StackPanel();
+        Action populateRows = null;
+        populateRows = delegate
+        {
+            listPanel.Children.Clear();
+
+            StackPanel optPanel = new StackPanel();
+            optPanel.Children.Add(MakeSectionLabel("CPU & GPU OPTIMIZATIONS"));
+            optPanel.Children.Add(MakeTitledToggleRow(
+                "Give-Back VRAM Relief",
+                "Enables safe VRAM over-budget give-back relief in larp-gpu.",
+                "LARP_OPT_GIVE_BACK_RELIEF (Default: On)",
+                optGiveBackRelief,
+                delegate(bool b) { optGiveBackRelief = b; SaveLauncherConfig(); }));
+            optPanel.Children.Add(MakeTitledToggleRow(
+                "Pieces Size Index",
+                "Uses O(log N) best-fit size index for pieces free-list allocations.",
+                "LARP_OPT_PIECES_SIZE_INDEX (Default: On)",
+                optPiecesSizeIndex,
+                delegate(bool b) { optPiecesSizeIndex = b; SaveLauncherConfig(); }));
+            optPanel.Children.Add(MakeTitledToggleRow(
+                "Fast Command Staging",
+                "Enables stage_lists scratch reuse, 64 KiB Built keep cap, and standing-table fast path.",
+                "LARP_OPT_STAGE_FAST (Default: On)",
+                optStageFast,
+                delegate(bool b) { optStageFast = b; SaveLauncherConfig(); }));
+            optPanel.Children.Add(MakeTitledToggleRow(
+                "Frame-Bounded Shadow TLS Cache",
+                "Caches non-fed BUFFERS lookups per thread within the current frame (8 slots).",
+                "LARP_OPT_SHADOW_TLS (Default: On)",
+                optShadowTls,
+                delegate(bool b) { optShadowTls = b; SaveLauncherConfig(); }));
+            listPanel.Children.Add(MakeCard(optPanel));
+
+            StackPanel abPanel = new StackPanel();
+            abPanel.Children.Add(MakeSectionLabel("A/B TESTING & DIAGNOSTICS"));
+            abPanel.Children.Add(MakeTitledToggleRow(
+                "WC Upload Coalescing (Heap Merge Gap)",
+                "Coalesces fed-heap writes (4096 B gap) for A/B testing write-combined upload batching.",
+                "LARP_HEAP_MERGE_GAP=4096 when On (Default: Off)",
+                heapMergeGap,
+                delegate(bool b) { heapMergeGap = b; SaveLauncherConfig(); }));
+            abPanel.Children.Add(MakeTitledToggleRow(
+                "GPU Crash Breadcrumbs (DRED)",
+                "Records D3D12 device-removed diagnostics (synced with Advanced Engine Tuning).",
+                "LARP_D3D12_DRED (Default: Off)",
+                dredEnabled,
+                delegate(bool b)
+                {
+                    dredEnabled = b;
+                    SaveLauncherConfig();
+                    if (activeTab == "Settings")
+                        ShowSettingsCategory(activeSettingsGroup);
+                }));
+            listPanel.Children.Add(MakeCard(abPanel));
+        };
+        populateRows();
+
+        sv.Content = listPanel;
+        Grid.SetRow(sv, 1);
+        root.Children.Add(sv);
+
+        WrapPanel btns = new WrapPanel { Margin = new Thickness(0, 12, 0, 0), HorizontalAlignment = HorizontalAlignment.Right };
+        Button btnDefaults = MakeButton("Reset to Defaults", "BgInput", "FgPrimary", 140, 34, 12.5, false);
+        btnDefaults.Margin = new Thickness(0, 0, 10, 0);
+        btnDefaults.Click += delegate
+        {
+            optGiveBackRelief = true;
+            optPiecesSizeIndex = true;
+            optStageFast = true;
+            optShadowTls = true;
+            heapMergeGap = false;
+            dredEnabled = false;
+            SaveLauncherConfig();
+            populateRows();
+            if (activeTab == "Settings")
+                ShowSettingsCategory(activeSettingsGroup);
+        };
+        btns.Children.Add(btnDefaults);
+
+        Button btnClose = MakeButton("Close", "Accent", "AccentFg", 96, 34, 12.5, true);
+        btnClose.Click += delegate { dlg.Close(); };
+        btns.Children.Add(btnClose);
+        Grid.SetRow(btns, 2);
+        root.Children.Add(btns);
+
+        dlg.Content = root;
+        dlg.ShowDialog();
+    }
+
     private void ClearCache()
     {
         string cacheDir = System.IO.Path.Combine(baseDir, "cache");
@@ -11464,7 +11729,13 @@ public class SanLauncherWindow : Window
                 "gpu_upload_heaps=" + gpuUploadHeaps,
                 "card_give_back=" + cardGiveBack,
                 "stream_third_live=" + streamThirdLive,
-                "direct_reads=" + directReads
+                "direct_reads=" + directReads,
+                "cpu_profile=" + cpuProfile,
+                "opt_give_back_relief=" + (optGiveBackRelief ? "1" : "0"),
+                "opt_pieces_size_index=" + (optPiecesSizeIndex ? "1" : "0"),
+                "opt_stage_fast=" + (optStageFast ? "1" : "0"),
+                "opt_shadow_tls=" + (optShadowTls ? "1" : "0"),
+                "heap_merge_gap=" + (heapMergeGap ? "1" : "0")
             }, new UTF8Encoding(false));
         }
         catch { }
@@ -11596,6 +11867,12 @@ public class SanLauncherWindow : Window
                 else if (k == "card_give_back" && (v == "Auto" || v == "On" || v == "Off")) cardGiveBack = v;
                 else if (k == "stream_third_live" && (v == "Auto" || v == "On" || v == "Off")) streamThirdLive = v;
                 else if (k == "direct_reads" && (v == "Auto" || v == "On" || v == "Off")) directReads = v;
+                else if (k == "cpu_profile" && (v == "Auto" || v == "6-Core" || v == "8-Core" || v == "12+ Core")) cpuProfile = v;
+                else if (k == "opt_give_back_relief") optGiveBackRelief = (v != "0");
+                else if (k == "opt_pieces_size_index") optPiecesSizeIndex = (v != "0");
+                else if (k == "opt_stage_fast") optStageFast = (v != "0");
+                else if (k == "opt_shadow_tls") optShadowTls = (v != "0");
+                else if (k == "heap_merge_gap") heapMergeGap = (v == "1");
             }
 
             if (!hasThemeMode && hasLegacyDark)
