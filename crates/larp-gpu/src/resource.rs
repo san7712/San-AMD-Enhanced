@@ -1608,6 +1608,40 @@ pub(crate) fn give_back_pass(goal: u64) -> [u64; 5] {
     [n, gone_bytes, alike, alike_bytes, candidates]
 }
 
+/// Classifies live host-made textures into `give_back` eligible vs. rejected
+/// categories (`placed`, `uav_rt`, `pool`, `handle`) for throttled over-budget
+/// diagnostics without altering `made_again_whole`.
+pub(crate) fn give_back_audit() -> crate::give_back::Audit {
+    use std::sync::atomic::Ordering::Relaxed;
+    let pool = crate::regions::pool_ranges();
+    let mut audit = crate::give_back::Audit::default();
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: `at` stays in `textures()` while `all` is locked.
+        let r = unsafe { &*(at as *const Resource) };
+        let Ok(made) = r.host.made.try_lock() else { continue };
+        let Some((host, twin)) = made.as_ref() else { continue };
+        let bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
+        if matches!(r.backing, Backing::Handle(_)) {
+            audit.handle.add(bytes);
+        } else if r.host.placed.load(Relaxed) {
+            audit.placed.add(bytes);
+        } else if !fills(&r.desc) || r.host.host_written.load(Relaxed) || twin.is_some() {
+            audit.uav_rt.add(bytes);
+        } else if matches!(
+            r.backing,
+            Backing::Address(a) if pool.iter().any(|&(s, e)| s <= a as usize && (a as usize) < e)
+        ) {
+            audit.pool.add(bytes);
+        } else if made_again_whole(r, &pool) {
+            audit.eligible.add(bytes);
+        } else {
+            audit.placed.add(bytes);
+        }
+    }
+    audit
+}
+
 /// Whether `this` is a texture whose host copy is not made yet (and may
 /// still be; host copies are made on first use): a descriptor slot written
 /// with a view of it waits (`crate::descriptor::make_waiting`).

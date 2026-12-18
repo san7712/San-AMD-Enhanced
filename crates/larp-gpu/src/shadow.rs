@@ -3725,13 +3725,16 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// `from` to `until` the buffers that start at or below the address are the
 /// same ones in the same order, and those passed over before the holder end
 /// at or below `from`, so they hold no ask that begins there.
-struct Kept {
+struct KeptSlot<T> {
     opened: u64,
+    frame: u64,
     from: u64,
     until: u64,
     end: u64,
-    copy: std::rc::Rc<Arc<Shadow>>,
+    copy: std::rc::Rc<T>,
 }
+
+type Kept = KeptSlot<Arc<Shadow>>;
 
 /// A copy [`found`] gives. One a thread's kept answer gives ([`Kept`]) is
 /// counted on that thread alone: taking it and letting it go write nothing
@@ -3765,8 +3768,9 @@ impl Found {
     }
 }
 
-/// Answers a thread keeps at a time.
+/// Answers a thread keeps at a time (4 legacy, 8 under `LARP_OPT_SHADOW_TLS`).
 const KEPT: usize = 4;
+const KEPT_OPT: usize = 8;
 
 thread_local! {
     /// The thread's kept answers and the place of the next one.
@@ -3798,41 +3802,125 @@ pub(crate) fn kept_report(frames: f64) {
     );
 }
 
+#[inline]
+fn is_tls_cacheable_flags(has_object: bool, fed: bool, window: bool, opt_tls: bool) -> bool {
+    if opt_tls {
+        !has_object && !window
+    } else {
+        !has_object && fed
+    }
+}
+
+/// Retires uniquely owned evicted TLS `Shadow` copies via `retire` without
+/// running synchronous D3D12 COM `Drop` on a recording thread or holding
+/// `KEPT_ANSWERS` borrowed.
+fn release_evicted_with<T>(evicted: Vec<std::rc::Rc<Arc<T>>>, mut retire: impl FnMut(T)) {
+    for rc in evicted {
+        if let Some(arc) = std::rc::Rc::into_inner(rc)
+            && let Some(inner) = Arc::into_inner(arc)
+        {
+            retire(inner);
+        }
+    }
+}
+
+fn release_evicted(evicted: Vec<std::rc::Rc<Arc<Shadow>>>) {
+    release_evicted_with(evicted, crate::host::retire);
+}
+
+/// Single-pass lookup + stale eviction in a TLS `KeptSlot` cache.
+/// Returns `(found, evicted)` so callers release evicted entries outside the
+/// `KEPT_ANSWERS` borrow.
+fn kept_answer_in<T>(
+    kept: &mut Vec<KeptSlot<T>>,
+    address: u64,
+    end: u64,
+    opened: u64,
+    frame: u64,
+    opt_tls: bool,
+) -> (Option<std::rc::Rc<T>>, Vec<std::rc::Rc<T>>) {
+    let mut i = 0;
+    let mut found: Option<std::rc::Rc<T>> = None;
+    let mut evicted: Vec<std::rc::Rc<T>> = Vec::new();
+    while i < kept.len() {
+        let k = &kept[i];
+        if k.opened != opened || (opt_tls && k.frame != frame) {
+            evicted.push(kept.swap_remove(i).copy);
+            continue;
+        }
+        if found.is_none() && k.from <= address && address < k.until && end <= k.end {
+            found = Some(std::rc::Rc::clone(&k.copy));
+        }
+        i += 1;
+    }
+    (found, evicted)
+}
+
 /// Single-pass lookup + stale eviction in `KEPT_ANSWERS`.
 fn kept_answer(address: u64, end: u64) -> Option<std::rc::Rc<Arc<Shadow>>> {
     let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        let mut i = 0;
-        let mut found: Option<std::rc::Rc<Arc<Shadow>>> = None;
-        while i < kept.len() {
-            let k = &kept[i];
-            if k.opened != opened {
-                kept.swap_remove(i);
-                continue;
-            }
-            if found.is_none() && k.from <= address && address < k.until && end <= k.end {
-                found = Some(std::rc::Rc::clone(&k.copy));
-            }
+    let frame = crate::frame::current();
+    let opt_tls = crate::perf_flags::opt_shadow_tls();
+    let (found, evicted) = KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+        kept_answer_in(kept, address, end, opened, frame, opt_tls)
+    });
+    if !evicted.is_empty() {
+        release_evicted(evicted);
+    }
+    found
+}
+
+fn keep_in<T>(kept: &mut Vec<KeptSlot<T>>, next: &mut usize, answer: KeptSlot<T>, opt_tls: bool) -> Vec<std::rc::Rc<T>> {
+    let limit = if opt_tls { KEPT_OPT } else { KEPT };
+    let mut evicted = Vec::new();
+    let mut i = 0;
+    while i < kept.len() {
+        let k = &kept[i];
+        if k.opened != answer.opened || (opt_tls && k.frame != answer.frame) {
+            evicted.push(kept.swap_remove(i).copy);
+        } else {
             i += 1;
         }
-        found
-    })
+    }
+    if kept.len() < limit {
+        kept.push(answer);
+    } else {
+        *next %= limit;
+        let old = std::mem::replace(&mut kept[*next], answer);
+        evicted.push(old.copy);
+        *next = (*next + 1) % limit;
+    }
+    evicted
 }
 
 /// The calling thread keeps `answer`, and lets go the answers the table's
-/// change has ended, with their copies; with none ended and no place free,
-/// in the place of the oldest.
+/// change (or frame advance under `LARP_OPT_SHADOW_TLS`) has ended, with
+/// their copies; with none ended and no place free, in the place of the oldest.
 fn keep(answer: Kept) {
-    KEPT_ANSWERS.with_borrow_mut(|(kept, next)| {
-        kept.retain(|k| k.opened == answer.opened);
-        if kept.len() < KEPT {
-            kept.push(answer);
-        } else {
-            *next %= KEPT;
-            kept[*next] = answer;
-            *next = (*next + 1) % KEPT;
-        }
-    });
+    let opt_tls = crate::perf_flags::opt_shadow_tls();
+    let evicted = KEPT_ANSWERS.with_borrow_mut(|(kept, next)| keep_in(kept, next, answer, opt_tls));
+    if !evicted.is_empty() {
+        release_evicted(evicted);
+    }
+}
+
+fn clear_tls_cache_in<T>(kept: &mut Vec<KeptSlot<T>>, next: &mut usize) -> Vec<std::rc::Rc<T>> {
+    *next = 0;
+    if kept.is_empty() {
+        return Vec::new();
+    }
+    kept.drain(..).map(|k| k.copy).collect()
+}
+
+/// Releases all entries in the calling thread's `KEPT_ANSWERS` TLS cache
+/// outside any `RefCell` borrow and retires uniquely owned `Shadow` instances
+/// via `host::retire` so idle recording/worker threads do not pin shadows
+/// across frames or scenes.
+pub(crate) fn clear_tls_cache() {
+    let evicted = KEPT_ANSWERS.with_borrow_mut(|(kept, next)| clear_tls_cache_in(kept, next));
+    if !evicted.is_empty() {
+        release_evicted(evicted);
+    }
 }
 
 /// How the layer registers a title buffer (`crate::wcheap::registering`).
@@ -3888,55 +3976,61 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     // its range is told changed too.
     let mut told = end;
     {
-        let mut map = buffers_mut();
-        // Another buffer registered over a buffer object in its class: its
-        // entry is not the object's (counted, must be 0).
-        if !uploaded
-            && crate::bufobj::any()
-            && map
-                .range(..(end, 0))
-                .rev()
-                .take(256)
-                .any(|(_, e)| e.end > start && e.object.as_ref().is_some_and(|o| o.in_class()))
-        {
-            crate::bufobj::registered_over(start as usize, len as usize);
-        }
-        if take.is_some() || uploaded {
-            let over: Vec<(u64, usize)> = map
-                .range(..(end, 0))
-                .rev()
-                .take(256)
-                .filter(|(k, e)| e.end > start && (k.1 != resource || uploaded))
-                .map(|(k, _)| *k)
-                .collect();
-            for key in over {
-                let gone = map.remove(&key);
-                if let Some(entry) = &gone {
-                    crate::descriptor::stage::changed(key.0, entry.end);
+                let mut map = buffers_mut();
+                let mut pruned: Vec<u64> = Vec::new();
+                // Another buffer registered over a buffer object in its class: its
+                // entry is not the object's (counted, must be 0).
+                if !uploaded
+                    && crate::bufobj::any()
+                    && map
+                        .range(..(end, 0))
+                        .rev()
+                        .take(256)
+                        .any(|(_, e)| e.end > start && e.object.as_ref().is_some_and(|o| o.in_class()))
+                {
+                    crate::bufobj::registered_over(start as usize, len as usize);
                 }
-                let gone = gone.and_then(|e| e.shadow);
-                if take.is_some() {
-                    crate::wcheap::stale_entry(gone.is_some());
+                if take.is_some() || uploaded {
+                    let over: Vec<(u64, usize)> = map
+                        .range(..(end, 0))
+                        .rev()
+                        .take(256)
+                        .filter(|(k, e)| e.end > start && (k.1 != resource || uploaded))
+                        .map(|(k, _)| *k)
+                        .collect();
+                    for key in over {
+                        let gone = map.remove(&key);
+                        if let Some(entry) = &gone {
+                            crate::descriptor::stage::changed(key.0, entry.end);
+                            pruned.push(key.0);
+                        }
+                        let gone = gone.and_then(|e| e.shadow);
+                        if take.is_some() {
+                            crate::wcheap::stale_entry(gone.is_some());
+                        }
+                        stale.extend(gone);
+                    }
                 }
-                stale.extend(gone);
-            }
-        }
-        let (taken, upload, object) = match class {
-            Registered::Mirrored => (false, false, None),
-            Registered::Taken(data) => (true, data, None),
-            Registered::Uploaded(object) => (false, false, Some(object)),
-        };
-        insert_entry(
-            &mut map,
-            (start, resource),
-            Entry { end, shadow: None, taken, upload, object },
-            &mut told,
-            &mut stale,
-        );
-        // The buffer answers for its range from now on (and the one it
-        // replaced no more for its own). Told under the lock, as every
-        // other change is: no find sees the new map with the old count.
-        crate::descriptor::stage::changed(start, told);
+                let (taken, upload, object) = match class {
+                    Registered::Mirrored => (false, false, None),
+                    Registered::Taken(data) => (true, data, None),
+                    Registered::Uploaded(object) => (false, false, Some(object)),
+                };
+                let replaced = insert_entry(
+                    &mut map,
+                    (start, resource),
+                    Entry { end, shadow: None, taken, upload, object },
+                    &mut told,
+                    &mut stale,
+                );
+                if replaced || uploaded || take.is_some() {
+                    pruned.push(start);
+                }
+                prune_direct_state(&pruned);
+                // The buffer answers for its range from now on (and the one it
+                // replaced no more for its own). Told under the lock, as every
+                // other change is: no find sees the new map with the old count.
+                crate::descriptor::stage::changed(start, told);
     }
     for shadow in stale {
         crate::host::retire(shadow);
@@ -3965,13 +4059,19 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .filter(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
             .map(|(k, _)| *k)
             .collect();
-        keys.into_iter()
+        let removed_any = !keys.is_empty();
+        let gone: Vec<Arc<Shadow>> = keys
+            .into_iter()
             .filter_map(|k| map.remove(&k))
             .filter_map(|e| {
                 crate::descriptor::stage::changed(start, e.end);
                 e.shadow
             })
-            .collect()
+            .collect();
+        if removed_any && !map.range((start, 0)..=(start, usize::MAX)).any(|(_, e)| e.object.is_some()) {
+            prune_direct_state(&[start]);
+        }
+        gone
     };
     for shadow in gone {
         crate::host::retire(shadow);
@@ -4004,26 +4104,86 @@ fn can_demote_after_promotion(record: Option<PromotionRecord>, frame: u64) -> bo
 static DEMOTED: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
 static PROMOTIONS: Mutex<BTreeMap<u64, PromotionRecord>> = Mutex::new(BTreeMap::new());
 static HAS_DEMOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HAS_PROMOTIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MOVES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static DEMOTED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn has_demoted() -> bool {
     HAS_DEMOTED.load(Ordering::Relaxed)
+}
+
+fn prune_direct_state_in(
+    demoted: &mut std::collections::BTreeSet<u64>,
+    promotions: &mut BTreeMap<u64, PromotionRecord>,
+    has_demoted: &std::sync::atomic::AtomicBool,
+    has_promotions: &std::sync::atomic::AtomicBool,
+    addrs: &[u64],
+) {
+    if addrs.is_empty() {
+        return;
+    }
+    let mut removed_demoted = false;
+    let mut removed_promotions = false;
+    for &addr in addrs {
+        removed_demoted |= demoted.remove(&addr);
+        removed_promotions |= promotions.remove(&addr).is_some();
+    }
+    if removed_demoted {
+        has_demoted.store(!demoted.is_empty(), Ordering::Relaxed);
+    }
+    if removed_promotions {
+        has_promotions.store(!promotions.is_empty(), Ordering::Relaxed);
+    }
+}
+
+/// Removes freed or replaced buffer VAs from `DEMOTED` and `PROMOTIONS` and
+/// updates `HAS_DEMOTED` / `HAS_PROMOTIONS` so `direct_pass()`'s short-circuit
+/// can re-engage when `DEMOTED` becomes empty. Caller must hold `BUFFERS.write()`.
+fn prune_direct_state(addrs: &[u64]) {
+    if addrs.is_empty() || (!HAS_DEMOTED.load(Ordering::Relaxed) && !HAS_PROMOTIONS.load(Ordering::Relaxed)) {
+        return;
+    }
+    let mut demoted = DEMOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut promotions = PROMOTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    prune_direct_state_in(&mut demoted, &mut promotions, &HAS_DEMOTED, &HAS_PROMOTIONS, addrs);
 }
 
 pub(crate) fn direct_moves() -> [u64; 2] {
     std::array::from_fn(|i| MOVES[i].load(Ordering::Relaxed))
 }
 
+/// Cumulative `[count, bytes]` of cold `uploaded` buffer objects demoted to
+/// zero-copy `OpenExistingHeapFromAddress1` direct reads.
+pub(crate) fn direct_demoted_totals() -> [u64; 2] {
+    [MOVES[0].load(Ordering::Relaxed), DEMOTED_BYTES.load(Ordering::Relaxed)]
+}
+
 /// Demotes cold (`>= 64` frames idle, `>= 64 KiB`) buffer objects to zero-copy
 /// `OpenExistingHeapFromAddress1` direct reads under `room_short`, and promotes
-/// active (`>= HOT_FRAMES = 4`) or recovered objects back to VRAM.
-pub(crate) fn direct_pass() {
+/// active (`>= HOT_FRAMES = 4`) or recovered objects back to VRAM. Returns
+/// whether the pass scanned with `short = true` (used by the 1 Hz coordinator
+/// to skip a duplicate relief scan in the same tick).
+pub(crate) fn direct_pass() -> bool {
+    direct_pass_inner(false).1
+}
+
+/// Over-budget relief entry point for `give_back`: forces `short = true` when
+/// `LARP_DIRECT_READS` is not `Off` so cold `uploaded` buffers demote via the
+/// existing `OpenExistingHeapFromAddress1` zero-copy path. Returns `[count, bytes]`
+/// demoted in this pass.
+pub(crate) fn direct_pass_relief() -> [u64; 2] {
+    direct_pass_inner(true).0
+}
+
+fn direct_pass_inner(force_short: bool) -> ([u64; 2], bool) {
     let short = match crate::direct_reads::mode() {
-        crate::direct_reads::Mode::Off => return,
+        crate::direct_reads::Mode::Off => return ([0, 0], false),
         crate::direct_reads::Mode::Auto => {
-            if crate::direct_reads::auto_short_circuit() {
+            if force_short {
+                true
+            } else if crate::direct_reads::auto_short_circuit() {
                 if !has_demoted() {
-                    return;
+                    return ([0, 0], false);
                 }
                 false
             } else {
@@ -4056,11 +4216,13 @@ pub(crate) fn direct_pass() {
         cold.retain(|&(key, _)| can_demote_after_promotion(promotions.get(&key.0).copied(), frame));
     }
     if cold.is_empty() && hot.is_empty() {
-        return;
+        return ([0, 0], short);
     }
     cold.sort_unstable_by_key(|&(_, len)| std::cmp::Reverse(len));
     cold.truncate(PASS_MOST);
     hot.truncate(PASS_MOST);
+    let mut demoted_now = 0u64;
+    let mut demoted_bytes_now = 0u64;
     let gone: Vec<Arc<Shadow>> = {
         let mut map = buffers_mut();
         let mut demoted = DEMOTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -4071,6 +4233,10 @@ pub(crate) fn direct_pass() {
             let Some(shadow) = entry.shadow.take() else { continue };
             if moved_in {
                 demoted.insert(key.0);
+                let bytes = shadow.len.next_multiple_of(1 << 16);
+                demoted_now += 1;
+                demoted_bytes_now += bytes;
+                DEMOTED_BYTES.fetch_add(bytes, Ordering::Relaxed);
             } else {
                 demoted.remove(&key.0);
                 let rec = promotions.entry(key.0).or_default();
@@ -4082,11 +4248,13 @@ pub(crate) fn direct_pass() {
             gone.push(shadow);
         }
         HAS_DEMOTED.store(!demoted.is_empty(), Ordering::Relaxed);
+        HAS_PROMOTIONS.store(!promotions.is_empty(), Ordering::Relaxed);
         gone
     };
     for shadow in gone {
         crate::host::retire(shadow);
     }
+    ([demoted_now, demoted_bytes_now], short)
 }
 
 fn no_writes(card: &Card) -> bool {
@@ -4174,6 +4342,35 @@ pub(crate) fn give_back_pass(goal: u64) -> [u64; 4] {
     [moved, bytes, lowered, candidates]
 }
 
+/// Classifies live buffer shadows into `give_back` eligible vs. rejected
+/// VRAM consumer categories for throttled over-budget diagnostics.
+pub(crate) fn give_back_audit() -> crate::give_back::Audit {
+    let mut audit = crate::give_back::Audit::default();
+    let map = buffers();
+    for entry in map.values() {
+        let Some(shadow) = &entry.shadow else { continue };
+        if shadow.direct.is_some() {
+            audit.direct.add(shadow.len);
+        } else if shadow.uploaded.is_some() {
+            audit.uploaded.add(shadow.len.next_multiple_of(1 << 16));
+        } else if made_again_whole(shadow) {
+            audit.eligible.add(shadow.card.as_ref().map_or(0, |c| c.size));
+        } else if let Some(card) = &shadow.card {
+            audit.uav_rt.add(card.size);
+        } else if shadow.owned {
+            let size = shadow.len.next_multiple_of(1 << 16);
+            if shadow.fed || shadow.taken || shadow.readback.is_some() {
+                audit.uav_rt.add(size);
+            } else {
+                audit.pool.add(size);
+            }
+        } else if shadow.mapped {
+            audit.pool.add(shadow.len.next_multiple_of(1 << 16));
+        }
+    }
+    audit
+}
+
 /// A write lock on the buffer object `object` (`crate::bufobj`) closed:
 /// the whole object goes up from title memory to its copy, ordered before
 /// the next submission ([`owned_sends`]); before its first use nothing
@@ -4258,6 +4455,9 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
         let mut map = buffers_mut();
         let keys: Vec<(u64, usize)> =
             map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
+        if !keys.is_empty() {
+            prune_direct_state(&[start]);
+        }
         keys.into_iter()
             .filter_map(|k| map.remove(&k))
             .map(|e| {
@@ -4543,11 +4743,13 @@ fn insert_entry<S>(
     entry: Entry<S>,
     told: &mut u64,
     stale: &mut Vec<S>,
-) {
+) -> bool {
     if let Some(old) = map.insert(key, entry) {
         *told = (*told).max(old.end);
         stale.extend(old.shadow);
+        return true;
     }
+    false
 }
 
 fn unregister_from<'a, S: 'a>(
@@ -4578,7 +4780,10 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         buffers_mut,
         resource,
         start,
-        crate::descriptor::stage::changed,
+        |s, end| {
+            crate::descriptor::stage::changed(s, end);
+            prune_direct_state(&[s]);
+        },
         crate::host::retire,
     );
 }
@@ -4623,6 +4828,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     if let Some(copy) = kept_answer(address, end) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        note_small(&copy);
         return Some(Found::Kept(copy));
     }
     lookup(address, len, end).map(Found::Shared)
@@ -5046,20 +5252,27 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             };
             let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
-                // The fed heap, which is no buffer object's: its copy stands
-                // until the table is opened, and the thread keeps the answer
-                // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
+                // Under `LARP_OPT_SHADOW_TLS` (default on), cache non-fed `BUFFERS`
+                // entries without a `bufobj::Object` and never `LOOSE` windows;
+                // frame-bounded so idle threads do not pin VRAM across frames.
+                let to_keep = is_tls_cacheable_flags(
+                    entry.object.is_some(),
+                    shadow.fed,
+                    shadow.window,
+                    crate::perf_flags::opt_shadow_tls(),
+                )
+                .then(|| {
                     #[cfg(feature = "diagnostics")]
                     KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
-                    keep(Kept {
+                    Kept {
                         opened: OPENED.load(Ordering::Acquire),
+                        frame: crate::frame::current(),
                         from,
                         until,
                         end: entry.end,
                         copy: std::rc::Rc::new(shadow.clone()),
-                    });
-                }
+                    }
+                });
                 match &entry.object {
                     // A buffer object in its class: its copy as made.
                     Some(object) if object.in_class() => return Some(shadow.clone()),
@@ -5068,7 +5281,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     Some(_) if shadow.uploaded.is_some() => {}
                     _ => {
                         note_small(shadow);
-                        return Some(shadow.clone());
+                        let shadow = shadow.clone();
+                        drop(map);
+                        if let Some(k) = to_keep {
+                            keep(k);
+                        }
+                        return Some(shadow);
                     }
                 }
             }
@@ -5872,6 +6090,14 @@ mod retire_tests {
 #[cfg(test)]
 mod kept_tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn kept_answer_finds_hit_and_prunes_stale_entries_in_one_pass() {
@@ -5881,11 +6107,247 @@ mod kept_tests {
         });
         assert!(kept_answer(0x1000, 0x1010).is_none());
     }
+
+    #[test]
+    fn kept_answer_invalidates_on_opened_bump_and_frame_advance() {
+        let mut cache: Vec<KeptSlot<Arc<DropFlag>>> = Vec::new();
+        let mut next = 0;
+        let dropped_a = Arc::new(AtomicBool::new(false));
+        let dropped_b = Arc::new(AtomicBool::new(false));
+
+        assert!(
+            keep_in(
+                &mut cache,
+                &mut next,
+                KeptSlot {
+                    opened: 10,
+                    frame: 50,
+                    from: 0x1000,
+                    until: 0x2000,
+                    end: 0x4000,
+                    copy: std::rc::Rc::new(Arc::new(DropFlag(Arc::clone(&dropped_a)))),
+                },
+                true,
+            )
+            .is_empty()
+        );
+        assert!(
+            keep_in(
+                &mut cache,
+                &mut next,
+                KeptSlot {
+                    opened: 10,
+                    frame: 50,
+                    from: 0x5000,
+                    until: 0x6000,
+                    end: 0x8000,
+                    copy: std::rc::Rc::new(Arc::new(DropFlag(Arc::clone(&dropped_b)))),
+                },
+                true,
+            )
+            .is_empty()
+        );
+
+        // Same opened & frame hits in-range.
+        let (hit, evicted) = kept_answer_in(&mut cache, 0x1000, 0x4000, 10, 50, true);
+        assert!(hit.is_some() && evicted.is_empty());
+        drop(hit);
+        let (miss, evicted) = kept_answer_in(&mut cache, 0x1000, 0x4001, 10, 50, true);
+        assert!(miss.is_none() && evicted.is_empty());
+
+        // Frame advance invalidates and returns evicted entries without dropping them inline.
+        let (miss, evicted) = kept_answer_in(&mut cache, 0x1000, 0x1100, 10, 51, true);
+        assert!(miss.is_none());
+        assert!(cache.is_empty());
+        assert_eq!(evicted.len(), 2);
+        assert!(!dropped_a.load(Ordering::SeqCst));
+        assert!(!dropped_b.load(Ordering::SeqCst));
+        let mut retired = Vec::new();
+        release_evicted_with(evicted, |flag| retired.push(flag));
+        assert_eq!(retired.len(), 2);
+        assert!(!dropped_a.load(Ordering::SeqCst));
+        assert!(!dropped_b.load(Ordering::SeqCst));
+        drop(retired);
+        assert!(dropped_a.load(Ordering::SeqCst));
+        assert!(dropped_b.load(Ordering::SeqCst));
+
+        // Re-populate and verify opened bump also invalidates and evicts via release_evicted_with.
+        let dropped_c = Arc::new(AtomicBool::new(false));
+        assert!(
+            keep_in(
+                &mut cache,
+                &mut next,
+                KeptSlot {
+                    opened: 10,
+                    frame: 51,
+                    from: 0x1000,
+                    until: 0x2000,
+                    end: 0x4000,
+                    copy: std::rc::Rc::new(Arc::new(DropFlag(Arc::clone(&dropped_c)))),
+                },
+                true,
+            )
+            .is_empty()
+        );
+        let (miss, evicted) = kept_answer_in(&mut cache, 0x1000, 0x1100, 11, 51, true);
+        assert!(miss.is_none());
+        assert!(cache.is_empty());
+        assert_eq!(evicted.len(), 1);
+        assert!(!dropped_c.load(Ordering::SeqCst));
+        let mut retired_c = Vec::new();
+        release_evicted_with(evicted, |flag| retired_c.push(flag));
+        assert_eq!(retired_c.len(), 1);
+        drop(retired_c);
+        assert!(dropped_c.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn kept_answer_opt_uses_8_slots_and_legacy_uses_4_and_ignores_frame() {
+        let mut opt_cache: Vec<KeptSlot<u64>> = Vec::new();
+        let mut opt_next = 0;
+        for i in 0..8u64 {
+            let base = (i + 1) * 0x10000;
+            assert!(
+                keep_in(
+                    &mut opt_cache,
+                    &mut opt_next,
+                    KeptSlot {
+                        opened: 1,
+                        frame: 10,
+                        from: base,
+                        until: base + 0x1000,
+                        end: base + 0x2000,
+                        copy: std::rc::Rc::new(i),
+                    },
+                    true,
+                )
+                .is_empty()
+            );
+        }
+        assert_eq!(opt_cache.len(), 8);
+        for i in 0..8u64 {
+            let base = (i + 1) * 0x10000;
+            let (hit, evicted) = kept_answer_in(&mut opt_cache, base, base + 0x100, 1, 10, true);
+            assert!(evicted.is_empty());
+            assert_eq!(*hit.unwrap(), i);
+        }
+
+        // Legacy mode (opt_tls = false): 4 slots, survives frame advance, invalidates on opened bump.
+        let mut legacy_cache: Vec<KeptSlot<u64>> = Vec::new();
+        let mut legacy_next = 0;
+        let mut ring_evicted = Vec::new();
+        for i in 0..5u64 {
+            let base = (i + 1) * 0x10000;
+            ring_evicted.extend(keep_in(
+                &mut legacy_cache,
+                &mut legacy_next,
+                KeptSlot {
+                    opened: 1,
+                    frame: 10,
+                    from: base,
+                    until: base + 0x1000,
+                    end: base + 0x2000,
+                    copy: std::rc::Rc::new(i),
+                },
+                false,
+            ));
+        }
+        assert_eq!(legacy_cache.len(), 4);
+        assert_eq!(ring_evicted.len(), 1);
+        assert_eq!(*ring_evicted[0], 0);
+        let (miss, evicted) = kept_answer_in(&mut legacy_cache, 0x10000, 0x10100, 1, 99, false);
+        assert!(miss.is_none() && evicted.is_empty()); // slot 0 evicted
+        let (hit, evicted) = kept_answer_in(&mut legacy_cache, 0x50000, 0x50100, 1, 99, false);
+        assert!(evicted.is_empty());
+        assert_eq!(*hit.unwrap(), 4);
+        let (miss, evicted) = kept_answer_in(&mut legacy_cache, 0x50000, 0x50100, 2, 99, false);
+        assert!(miss.is_none());
+        assert_eq!(evicted.len(), 4);
+
+        // Cacheability rules: never object.is_some(), never window, non-fed only when opt_tls = true.
+        assert!(is_tls_cacheable_flags(false, true, false, true));
+        assert!(is_tls_cacheable_flags(false, false, false, true));
+        assert!(!is_tls_cacheable_flags(true, false, false, true));
+        assert!(!is_tls_cacheable_flags(false, false, true, true));
+        assert!(is_tls_cacheable_flags(false, true, false, false));
+        assert!(!is_tls_cacheable_flags(false, false, false, false));
+    }
+
+    #[test]
+    fn clear_tls_cache_drops_unique_refs_via_retire_and_leaves_shared_alive() {
+        let mut cache: Vec<KeptSlot<Arc<DropFlag>>> = Vec::new();
+        let mut next = 3;
+        let dropped_unique = Arc::new(AtomicBool::new(false));
+        let dropped_shared = Arc::new(AtomicBool::new(false));
+        let shared_arc = Arc::new(DropFlag(Arc::clone(&dropped_shared)));
+        let external_ref = Arc::clone(&shared_arc);
+
+        assert!(
+            keep_in(
+                &mut cache,
+                &mut next,
+                KeptSlot {
+                    opened: 1,
+                    frame: 1,
+                    from: 0x1000,
+                    until: 0x2000,
+                    end: 0x3000,
+                    copy: std::rc::Rc::new(Arc::new(DropFlag(Arc::clone(&dropped_unique)))),
+                },
+                true,
+            )
+            .is_empty()
+        );
+        assert!(
+            keep_in(
+                &mut cache,
+                &mut next,
+                KeptSlot {
+                    opened: 1,
+                    frame: 1,
+                    from: 0x4000,
+                    until: 0x5000,
+                    end: 0x6000,
+                    copy: std::rc::Rc::new(shared_arc),
+                },
+                true,
+            )
+            .is_empty()
+        );
+
+        let drained = clear_tls_cache_in(&mut cache, &mut next);
+        assert!(cache.is_empty());
+        assert_eq!(next, 0);
+        assert_eq!(drained.len(), 2);
+        assert!(!dropped_unique.load(Ordering::SeqCst));
+        assert!(!dropped_shared.load(Ordering::SeqCst));
+
+        let mut retired = Vec::new();
+        release_evicted_with(drained, |flag| retired.push(flag));
+        // Only the uniquely owned entry is handed to retire; the externally held one stays alive.
+        assert_eq!(retired.len(), 1);
+        assert!(!dropped_unique.load(Ordering::SeqCst));
+        assert!(!dropped_shared.load(Ordering::SeqCst));
+        drop(retired);
+        assert!(dropped_unique.load(Ordering::SeqCst));
+        assert!(!dropped_shared.load(Ordering::SeqCst));
+        drop(external_ref);
+        assert!(dropped_shared.load(Ordering::SeqCst));
+
+        // Calling clear_tls_cache() on empty TLS cache is a clean no-op.
+        clear_tls_cache();
+    }
 }
 
 #[cfg(test)]
 mod promotion_cooldown_tests {
-    use super::{MAX_PROMOTIONS_BEFORE_PIN, PROMOTE_COOLDOWN_FRAMES, PromotionRecord, can_demote_after_promotion};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::{
+        DEMOTED, HAS_DEMOTED, HAS_PROMOTIONS, MAX_PROMOTIONS_BEFORE_PIN, PROMOTE_COOLDOWN_FRAMES, PROMOTIONS,
+        PromotionRecord, can_demote_after_promotion, has_demoted, prune_direct_state, prune_direct_state_in,
+    };
 
     #[test]
     fn blocks_cold_demotion_for_600_frames_then_permanently_after_2_promotions() {
@@ -5902,6 +6364,76 @@ mod promotion_cooldown_tests {
         });
         assert!(!can_demote_after_promotion(second, 1_000));
         assert!(!can_demote_after_promotion(second, 1_000_000));
+    }
+
+    #[test]
+    fn pruning_freed_or_replaced_va_clears_both_maps_and_resets_has_demoted_when_empty() {
+        let mut demoted = BTreeSet::from([0x1000_0000, 0x2000_0000]);
+        let mut promotions = BTreeMap::from([(0x1000_0000, PromotionRecord { last_frame: 42, count: 2 })]);
+        let has_demoted_flag = AtomicBool::new(true);
+        let has_promotions_flag = AtomicBool::new(true);
+
+        // Pruning the first VA removes it from both maps while keeping has_demoted = true for the remaining entry.
+        prune_direct_state_in(
+            &mut demoted,
+            &mut promotions,
+            &has_demoted_flag,
+            &has_promotions_flag,
+            &[0x1000_0000],
+        );
+        assert!(!demoted.contains(&0x1000_0000));
+        assert!(demoted.contains(&0x2000_0000));
+        assert!(promotions.is_empty());
+        assert!(has_demoted_flag.load(Ordering::Relaxed));
+        assert!(!has_promotions_flag.load(Ordering::Relaxed));
+
+        // Pruning the last demoted VA empties DEMOTED and resets HAS_DEMOTED so direct_pass() short-circuits.
+        prune_direct_state_in(
+            &mut demoted,
+            &mut promotions,
+            &has_demoted_flag,
+            &has_promotions_flag,
+            &[0x2000_0000],
+        );
+        assert!(demoted.is_empty());
+        assert!(!has_demoted_flag.load(Ordering::Relaxed));
+
+        // Also verify module-static prune_direct_state updates DEMOTED, PROMOTIONS, and has_demoted().
+        let sentinel_a = 0xDEAD_BEEF_1000;
+        let sentinel_b = 0xDEAD_BEEF_2000;
+        let was_empty;
+        {
+            let mut d = DEMOTED.lock().unwrap();
+            let mut p = PROMOTIONS.lock().unwrap();
+            was_empty = d.is_empty();
+            d.insert(sentinel_a);
+            d.insert(sentinel_b);
+            p.insert(sentinel_a, PromotionRecord { last_frame: 10, count: 1 });
+            HAS_DEMOTED.store(true, Ordering::Relaxed);
+            HAS_PROMOTIONS.store(true, Ordering::Relaxed);
+        }
+        assert!(has_demoted());
+
+        prune_direct_state(&[sentinel_a]);
+        {
+            let d = DEMOTED.lock().unwrap();
+            let p = PROMOTIONS.lock().unwrap();
+            assert!(!d.contains(&sentinel_a));
+            assert!(d.contains(&sentinel_b));
+            assert!(!p.contains_key(&sentinel_a));
+        }
+        assert!(has_demoted());
+
+        prune_direct_state(&[sentinel_b]);
+        {
+            let d = DEMOTED.lock().unwrap();
+            let p = PROMOTIONS.lock().unwrap();
+            assert!(!d.contains(&sentinel_b));
+            assert!(!p.contains_key(&sentinel_b));
+        }
+        if was_empty {
+            assert!(!has_demoted());
+        }
     }
 }
 

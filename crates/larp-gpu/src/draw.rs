@@ -968,12 +968,14 @@ struct Scratch {
     starts: Vec<Placed>,
     selected: Vec<u32>,
     twins: Vec<(u32, crate::descriptor::View, crate::descriptor::View)>,
+    viewed: Vec<(u32, ResourceType)>,
+    kinds: Vec<Option<ResourceType>>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, twins } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, twins, viewed, kinds } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -983,6 +985,8 @@ impl Scratch {
         starts.reuse();
         selected.reuse();
         twins.reuse();
+        viewed.reuse();
+        kinds.reuse();
     }
 }
 
@@ -1285,15 +1289,30 @@ struct SlotTable {
 
 /// Max capacity kept per vector inside a [`Built`] across list resets.
 const BUILT_KEEP_BYTES: usize = 4 << 10;
+/// Raised keep cap under `LARP_OPT_STAGE_FAST` so tables >102 entries do not churn.
+const BUILT_KEEP_BYTES_FAST: usize = 64 << 10;
 /// Max recycled [`Built`] boxes kept per idle [`State`].
 const BUILT_POOL_MOST: usize = 8;
 
-fn reuse_built_vec<T>(v: &mut Vec<T>) {
-    if v.capacity().saturating_mul(std::mem::size_of::<T>()) > BUILT_KEEP_BYTES {
+#[inline]
+fn built_keep_bytes() -> usize {
+    if crate::perf_flags::opt_stage_fast() {
+        BUILT_KEEP_BYTES_FAST
+    } else {
+        BUILT_KEEP_BYTES
+    }
+}
+
+fn reuse_built_vec_with<T>(v: &mut Vec<T>, keep_bytes: usize) {
+    if v.capacity().saturating_mul(std::mem::size_of::<T>()) > keep_bytes {
         *v = Vec::new();
     } else {
         v.clear();
     }
+}
+
+fn reuse_built_vec<T>(v: &mut Vec<T>) {
+    reuse_built_vec_with(v, built_keep_bytes());
 }
 
 impl Built {
@@ -6391,16 +6410,23 @@ impl State {
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
+        let stage_fast = crate::perf_flags::opt_stage_fast();
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
+        let mut viewed = if stage_fast { std::mem::take(&mut self.scratch.viewed) } else { Vec::new() };
+        let mut kinds = if stage_fast { std::mem::take(&mut self.scratch.kinds) } else { Vec::new() };
         words.clear();
         starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
+        let lists = (&mut words, &mut starts, &mut selected, &mut viewed, &mut kinds);
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        if stage_fast {
+            self.scratch.viewed = viewed;
+            self.scratch.kinds = kinds;
+        }
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -6431,8 +6457,15 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        (words, starts, selected, viewed, kinds): (
+            &mut Vec<u32>,
+            &mut Vec<Placed>,
+            &mut Vec<u32>,
+            &mut Vec<(u32, ResourceType)>,
+            &mut Vec<Option<ResourceType>>,
+        ),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let stage_fast = crate::perf_flags::opt_stage_fast();
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let Some(heap) = (match self.heaps[0] {
@@ -6509,6 +6542,73 @@ impl State {
                 Described::Transient(_) => At::Slot(slot),
                 Described::Persistent(i) => At::Persistent(i),
             };
+            let mut fast_handled = false;
+            if stage_fast
+                && table_plan.half_dwords.is_empty()
+                && let Some((built_len, built_writes, built_chunk, built_offset, built_found_empty)) = self
+                    .built_try_ref(compute, at)
+                    .filter(|b| {
+                        b.made
+                            && b.part == self.part
+                            && b.list == list.id()
+                            && b.live == self.live.serial()
+                            && b.heap == heap_key
+                            && b.counts == now
+                            && b.owed == 0
+                            && b.bytes.is_empty()
+                    })
+                    .map(|b| (b.words.len(), b.writes, b.chunk, b.offset, b.found.is_empty()))
+            {
+                let fast_reach = if table_plan.indexed.is_empty() {
+                    match table_plan.halves.last().copied() {
+                        None => Some(table_plan.named.len() as u32),
+                        Some(k) if k < LIST_MOST => Some((table_plan.named.len() as u32).max(k + 1)),
+                        Some(_) => None,
+                    }
+                } else {
+                    let mut max_k = table_plan.halves.last().copied();
+                    let mut ok = max_k.is_none_or(|k| k < LIST_MOST);
+                    if ok {
+                        for index in &table_plan.indexed {
+                            let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+                            let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                            if k >= LIST_MOST {
+                                ok = false;
+                                break;
+                            }
+                            max_k = Some(max_k.map_or(k, |m| m.max(k)));
+                        }
+                    }
+                    ok.then(|| (table_plan.named.len() as u32).max(max_k.map_or(0, |k| k + 1)))
+                };
+                if let Some(reach) = fast_reach
+                    && reach as usize <= built_len
+                {
+                    let _table_guard = match described {
+                        Described::Persistent(i) => crate::list::table_reading(i),
+                        _ => None,
+                    };
+                    let writes = match described {
+                        Described::Persistent(i) => crate::tablefill::writes(i),
+                        _ => 0,
+                    };
+                    if built_writes == writes {
+                        debug_assert!(built_found_empty);
+                        drop(_table_guard);
+                        crate::tablefill::add(crate::tablefill::N::Found, 1);
+                        crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                        starts.push(Placed {
+                            slot,
+                            source: Source::Table(at),
+                            len: built_len,
+                            chunk: built_chunk,
+                            offset: built_offset,
+                        });
+                        fast_handled = true;
+                    }
+                }
+            }
+            if !fast_handled {
             // The entries the stage reads beside those it names: those it
             // selects by a root constant, those it moves halves through (a
             // range of several views names only its first).
@@ -6548,15 +6648,25 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            if stage_fast {
+                viewed.clear();
+            } else {
+                *viewed = Vec::new();
+            }
+            if !built.bytes.is_empty() {
+                viewed.extend(
+                    built
+                        .bytes
+                        .iter()
+                        .filter(|&&k| {
+                            let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                            (table_plan.every_slot || slot) && reads.has(u32::from(k))
+                        })
+                        .filter_map(|&k| {
+                            Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))
+                        }),
+                );
+            }
             if twins_len == 0 && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -6577,18 +6687,24 @@ impl State {
                 // the title wrote no record there, and it reads the null
                 // slot as in the table's list.
                 if twins_len > 0 {
-                    let kinds: Vec<Option<ResourceType>> = {
+                    if stage_fast {
+                        kinds.clear();
+                    } else {
+                        *kinds = Vec::new();
+                    }
+                    {
                         let built = self.built_ref(compute, at);
-                        self.scratch
-                            .twins
-                            .iter()
-                            .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e)))
-                            .collect()
-                    };
+                        kinds.extend(
+                            self.scratch
+                                .twins
+                                .iter()
+                                .map(|(k, ..)| built.entries.iter().find(|&&e| e & crate::tablefill::INDEX == *k).map(|&e| entry_kind(e))),
+                        );
+                    }
                     let twins = std::mem::take(&mut self.scratch.twins);
                     crate::halves::add(crate::halves::N::Fresh, 1);
                     let mut ok = true;
-                    for ((k, view, twin), kind) in twins.iter().zip(kinds) {
+                    for ((k, view, twin), &kind) in twins.iter().zip(kinds.iter()) {
                         let Some(kind) = kind else {
                             continue;
                         };
@@ -6623,7 +6739,7 @@ impl State {
                             built.byte_views.clear();
                         }
                     }
-                    for (k, kind) in viewed {
+                    for &(k, kind) in viewed.iter() {
                         let handle = table + u64::from(k) * 32;
                         let cached = {
                             let built = self.built_ref(compute, at);
@@ -6649,6 +6765,7 @@ impl State {
                     }
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
+            }
             }
             // Diagnostics: the constant views in the heap view this stage
             // reads past their size (`crate::constcheck::read_past`).
@@ -6794,6 +6911,12 @@ impl State {
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
+        if crate::perf_flags::opt_stage_fast() && stands && built.counts == now && built.owed == 0 {
+            debug_assert!(built.found.is_empty());
+            tablefill::add(N::Found, 1);
+            tablefill::add(N::Skipped, 1);
+            return Some(());
+        }
         // The entries with a record: those in the heap ([`entries_in`]).
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
@@ -7176,6 +7299,14 @@ impl State {
         match at {
             At::Slot(slot) => &self.table_slots[usize::from(compute)][usize::from(slot)].built,
             At::Persistent(i) => &self.persistent[&i],
+        }
+    }
+
+    #[inline]
+    fn built_try_ref(&self, compute: bool, at: At) -> Option<&Built> {
+        match at {
+            At::Slot(slot) => self.table_slots[usize::from(compute)].get(usize::from(slot)).map(|s| &*s.built),
+            At::Persistent(i) => self.persistent.get(&i).map(|b| &**b),
         }
     }
 
@@ -9448,5 +9579,26 @@ mod heap_pass_tests {
             assert_eq!(actual, expected);
             assert_eq!(table.views as usize, naive.len());
         }
+    }
+
+    #[test]
+    fn reuse_built_vec_respects_keep_bytes_cap() {
+        // `Option<[u64; 4]>` is 40 bytes on 64-bit targets: 256 elements = 10,240 B (> 4 KiB, <= 64 KiB).
+        let mut mid = Vec::<Option<[u64; 4]>>::with_capacity(256);
+        mid.push(Some([1; 4]));
+        super::reuse_built_vec_with(&mut mid, super::BUILT_KEEP_BYTES_FAST);
+        assert!(mid.is_empty());
+        assert!(mid.capacity() >= 256, "64 KiB cap should retain 10 KiB buffer");
+
+        mid.push(Some([2; 4]));
+        super::reuse_built_vec_with(&mut mid, super::BUILT_KEEP_BYTES);
+        assert!(mid.is_empty());
+        assert_eq!(mid.capacity(), 0, "4 KiB cap should drop 10 KiB buffer");
+
+        let mut huge = Vec::<Option<[u64; 4]>>::with_capacity(2048);
+        huge.push(Some([3; 4]));
+        super::reuse_built_vec_with(&mut huge, super::BUILT_KEEP_BYTES_FAST);
+        assert!(huge.is_empty());
+        assert_eq!(huge.capacity(), 0, "64 KiB cap should drop >80 KiB buffer");
     }
 }

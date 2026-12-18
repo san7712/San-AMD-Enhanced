@@ -275,6 +275,36 @@ pub(crate) fn memory_look_aside() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_pieces_size_index() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_PIECES_SIZE_INDEX",
+        "O(log N) best-fit size index for pieces free-list",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_stage_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_STAGE_FAST",
+        "stage_lists scratch reuse, 64 KiB Built keep cap, and standing-table fast path",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_shadow_tls() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_SHADOW_TLS",
+        "frame-bounded TLS lookup cache for non-fed BUFFERS entries",
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpillTrimMode {
     Auto,
@@ -563,6 +593,17 @@ pub(crate) fn pacing_smooth() -> bool {
         &ON,
         "LARP_PACING_SMOOTH",
         "post-hitch rebound frame pacing smoothing",
+    )
+}
+
+/// Safe VRAM over-budget relief in `give_back` (`LARP_OPT_GIVE_BACK_RELIEF`, default ON).
+#[inline]
+pub(crate) fn opt_give_back_relief() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_GIVE_BACK_RELIEF",
+        "safe VRAM over-budget give-back relief",
     )
 }
 

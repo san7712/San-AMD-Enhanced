@@ -1810,6 +1810,14 @@ struct Store {
 }
 
 static EMERGENCY_TRIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Optional kept-mip byte cap applied by `give_back` under sustained over-budget
+/// VRAM pressure (`u64::MAX` = inactive / normal `kept_limit`).
+static RELIEF_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn relief_limit() -> Option<u64> {
+    let v = RELIEF_LIMIT.load(Relaxed);
+    (v != u64::MAX).then_some(v)
+}
 
 /// Signals `Store::trim` to flush excess kept mip textures proactively
 /// on the next store touch when a VRAM allocation fails under pressure.
@@ -1817,7 +1825,34 @@ pub(crate) fn request_emergency_trim() {
     EMERGENCY_TRIM.store(true, Relaxed);
 }
 
+/// Lowers the kept mip-texture ceiling to `Some(cap)` under sustained
+/// over-budget VRAM pressure (trimming excess kept textures immediately and
+/// returning the bytes dropped), or restores the normal ceiling when `None`.
+pub(crate) fn set_relief_limit(limit: Option<u64>) -> u64 {
+    RELIEF_LIMIT.store(limit.unwrap_or(u64::MAX), Relaxed);
+    let target = crate::cardmem::figures().map(|f| f.target());
+    let cap = kept_cap();
+    let frame = crate::frame::current();
+    with_mips(|m| m.store.apply_relief_limit(limit, target, cap, frame))
+}
+
 impl Store {
+    fn apply_relief_limit(&mut self, limit: Option<u64>, target: Option<u64>, cap: Option<u64>, frame: u64) -> u64 {
+        let base = kept_limit(target, cap);
+        match limit {
+            Some(relief_cap) => {
+                let before = self.kept_bytes;
+                self.limit = base.min(relief_cap);
+                self.trim_to_limit(frame);
+                before.saturating_sub(self.kept_bytes)
+            }
+            None => {
+                self.limit = base;
+                self.looked = None;
+                0
+            }
+        }
+    }
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
@@ -1944,11 +1979,11 @@ impl Store {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
             });
-            self.limit = kept_limit(None, kept_cap());
+            self.limit = effective_kept_limit(None, kept_cap(), relief_limit());
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
+        self.limit = effective_kept_limit(Some(f.target()), kept_cap(), relief_limit());
         self.trim_to_limit(frame);
         if self.kept.is_empty() {
             return;
@@ -2007,6 +2042,14 @@ fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     }
 }
 
+fn effective_kept_limit(target: Option<u64>, cap: Option<u64>, relief: Option<u64>) -> u64 {
+    let base = kept_limit(target, cap);
+    match relief {
+        Some(limit) => base.min(limit),
+        None => base,
+    }
+}
+
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -2027,7 +2070,7 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{Store, effective_kept_limit, kept_limit, parse_kept_cap};
 
     #[test]
     fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
@@ -2051,6 +2094,42 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(None, None), 0);
         assert_eq!(kept_limit(None, Some(256 << 20)), 256 << 20);
+    }
+
+    #[test]
+    fn relief_limit_clamps_kept_mip_ceiling_and_restores_cleanly() {
+        let target = Some(15u64 << 30);
+        let normal = kept_limit(target, None);
+        assert_eq!(effective_kept_limit(target, None, None), normal);
+        assert_eq!(effective_kept_limit(target, None, Some(64 << 20)), 64 << 20);
+        assert_eq!(effective_kept_limit(target, None, Some(0)), 0);
+        // Never raises above an explicit lower user cap.
+        assert_eq!(effective_kept_limit(target, Some(32 << 20), Some(64 << 20)), 32 << 20);
+        assert_eq!(effective_kept_limit(target, None, None), normal);
+    }
+
+    #[test]
+    fn apply_relief_limit_none_immediately_restores_store_limit() {
+        let target = Some(15u64 << 30);
+        let normal = kept_limit(target, None);
+        let mut store = Store { looked: Some(123), limit: normal, ..Default::default() };
+
+        assert_eq!(store.apply_relief_limit(Some(64 << 20), target, None, 123), 0);
+        assert_eq!(store.limit, 64 << 20);
+        assert_eq!(store.apply_relief_limit(Some(0), target, None, 124), 0);
+        assert_eq!(store.limit, 0);
+
+        // Restoring with None immediately recomputes store.limit from base cap instead of keeping 0.
+        assert_eq!(store.apply_relief_limit(None, target, None, 125), 0);
+        assert_eq!(store.limit, normal);
+        assert_eq!(store.looked, None);
+
+        // With an explicit lower user cap, restoring with None restores to that cap.
+        assert_eq!(store.apply_relief_limit(Some(0), target, Some(32 << 20), 126), 0);
+        assert_eq!(store.limit, 0);
+        assert_eq!(store.apply_relief_limit(None, target, Some(32 << 20), 127), 0);
+        assert_eq!(store.limit, 32 << 20);
+        assert_eq!(store.looked, None);
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
